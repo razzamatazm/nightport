@@ -410,6 +410,23 @@ device numbers. That tone read 0.0354, 0.0707 and 0.1414 at gains of 0.5, 1
 and 2. The microphone indicator in the menu bar cannot be read from a test:
 `--mic-meter` reports that the app closed its stream, not what macOS shows.
 
+## A card unplugged mid-recording
+
+No flag does this: start a long window recording and pull the cable.
+
+    RUST_LOG=arcade=info target/release/arcade --ui-shot /tmp/x.png --1080 --rec --rec-seconds 50
+
+The run should print `notice: Capture stopped: The device was
+disconnected`, then the recording as saved, and the picture should be the
+card's again once it is plugged back in. On a Mac with a ShadowCast 3,
+unplugged ten seconds in: the notice, a file of 8.27 s with 8.17 s of
+sound that plays, another camera two seconds later (the Device setting
+was Auto), and the card again a second after the cable went back.
+
+Before the Mac reported the unplugging itself, the device watcher moved
+the session to the next camera a second later with the recording still
+running, and the file was never finished ("moov atom not found").
+
 ## Permissions
 
 A binary run from a terminal borrows the terminal app's camera and

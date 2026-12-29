@@ -4,6 +4,7 @@
 //! instead of a preset, and asks the data output for whatever pixel format the
 //! device delivers natively, so uncompressed modes reach the GPU untouched.
 
+use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -16,8 +17,9 @@ use objc2_av_foundation::{
     AVAuthorizationStatus, AVCaptureAudioDataOutput, AVCaptureAudioDataOutputSampleBufferDelegate, AVCaptureConnection,
     AVCaptureDevice, AVCaptureDeviceDiscoverySession, AVCaptureDeviceInput, AVCaptureDevicePosition,
     AVCaptureDeviceType, AVCaptureDeviceTypeBuiltInWideAngleCamera, AVCaptureDeviceTypeContinuityCamera,
-    AVCaptureDeviceTypeExternal, AVCaptureOutput, AVCaptureSession, AVCaptureVideoDataOutput,
-    AVCaptureVideoDataOutputSampleBufferDelegate, AVMediaType, AVMediaTypeAudio, AVMediaTypeVideo,
+    AVCaptureDeviceTypeExternal, AVCaptureDeviceWasDisconnectedNotification, AVCaptureOutput, AVCaptureSession,
+    AVCaptureVideoDataOutput, AVCaptureVideoDataOutputSampleBufferDelegate, AVMediaType, AVMediaTypeAudio,
+    AVMediaTypeVideo,
 };
 use objc2_avf_audio::{
     AVFormatIDKey, AVLinearPCMBitDepthKey, AVLinearPCMIsBigEndianKey, AVLinearPCMIsFloatKey,
@@ -36,7 +38,7 @@ use objc2_core_video::{
     CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
     CVPixelBufferUnlockBaseAddress,
 };
-use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString};
+use objc2_foundation::{NSArray, NSDictionary, NSNotification, NSNotificationCenter, NSNumber, NSString};
 
 use super::{
     ColorMatrix, Failed, FourCc, FrameInfo, FrameSlot, Negotiated, Permission, PixelLayout, Plane, StartRequest,
@@ -420,6 +422,8 @@ pub(super) struct Session {
     audio_out: Option<Retained<AVCaptureAudioDataOutput>>,
     _delegate: Retained<SampleDelegate>,
     _queue: DispatchRetained<DispatchQueue>,
+    /// Listens for the device being unplugged.
+    gone: Retained<ProtocolObject<dyn NSObjectProtocol>>,
 }
 
 impl Drop for Session {
@@ -427,6 +431,8 @@ impl Drop for Session {
         // SAFETY: the session, outputs and device are alive; this undoes what `open` set up, including
         // the configuration lock it left held.
         unsafe {
+            let gone: &ProtocolObject<dyn NSObjectProtocol> = &self.gone;
+            NSNotificationCenter::defaultCenter().removeObserver(&*(gone as *const _ as *const AnyObject));
             self.video_out.setSampleBufferDelegate_queue(None, None);
             if let Some(a) = &self.audio_out {
                 a.setSampleBufferDelegate_queue(None, None);
@@ -446,13 +452,15 @@ pub(super) fn scope<R>(work: impl FnOnce() -> R) -> R {
     autoreleasepool(|_| work())
 }
 
-/// A device that goes away or fails once running is noticed by the device
-/// watcher, so nothing is reported through `_failed`.
+/// A device that is unplugged once running is reported through `failed`,
+/// at once. Left to the device watcher, which looks once a second and
+/// only then moves the session on, a recording went on into whatever
+/// device came next and its file was never finished.
 pub(super) fn open(
     req: &StartRequest,
     slot: &Arc<FrameSlot>,
     tap: &Option<Arc<dyn SampleTap>>,
-    _failed: Failed,
+    failed: Failed,
 ) -> Result<(Session, Negotiated), String> {
     // SAFETY: AVFoundation calls on objects created or looked up here. The device is locked before its
     // format is set, and every early return after that releases the lock.
@@ -571,6 +579,14 @@ pub(super) fn open(
 
         let negotiated =
             Negotiated { width: dims.width as u32, height: dims.height as u32, fps, signal: Some(req.mode.signal()) };
-        Ok((Session { session, device, video_out, audio_out, _delegate: delegate, _queue: queue }, negotiated))
+        let unplugged = RcBlock::new(move |_: NonNull<NSNotification>| failed("The device was disconnected".into()));
+        let device_object: &AnyObject = &device;
+        let gone = NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+            Some(AVCaptureDeviceWasDisconnectedNotification),
+            Some(device_object),
+            None,
+            &unplugged,
+        );
+        Ok((Session { session, device, video_out, audio_out, _delegate: delegate, _queue: queue, gone }, negotiated))
     }
 }
