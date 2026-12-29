@@ -2,6 +2,7 @@ mod app;
 mod audio;
 mod capture;
 mod inset;
+mod latency;
 mod power;
 mod record;
 mod selftest;
@@ -62,6 +63,9 @@ fn main() -> eframe::Result {
             std::process::exit(1);
         }
         return Ok(());
+    }
+    if args.iter().any(|a| a == "--latency") {
+        std::process::exit(latency::run());
     }
     if let Some(i) = args.iter().position(|a| a == "--snapshot") {
         let Some(out) = args.get(i + 1).cloned() else {

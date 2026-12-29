@@ -114,6 +114,8 @@ These run headless and exit.
         [--describe]
     arcade --record out.mp4 [--mode ...] [--seconds N] [--mic NAME] [--aspect 43:18]
     arcade --audio-test shadowcast        # run the monitor and print buffer stats
+    arcade --latency [--mode ...] [--samples N]   # time a flash through the card; needs
+                                          # this Mac's video output cabled into it
 
 `scripts/check.sh` runs formatting, clippy and the tests; the pre-commit
 hook (`git config core.hooksPath .githooks`) and CI run the same script. CI runs
@@ -139,3 +141,4 @@ recording level fix and the inset's colour conversion and placement.
     src/power.rs     keeps the display awake while live
     src/settings.rs  persisted settings
     src/selftest.rs  the diagnostics above
+    src/latency.rs   the loopback latency test

@@ -99,10 +99,72 @@ its signature.
   twice, about 15 code values washed out, and carry no colour matrix tag.
   Uncompressed frames are tagged. `levels_for` uses the missing tag to apply
   `Levels::LimitedTwice`; recordings get the same fix on the CPU.
+- Fed a 1080p signal at 120 Hz, the compressed modes deliver 44 fps at
+  1440p120 and 20 fps at 4K60. At 60 Hz in they deliver the full rate. A Mac
+  cabled into the card defaults to 120 Hz.
 - H.264 hardware encoding skips about 7% of frames at 4K60, and a burst of
   frames at 1440p120 when a screenshot is saved. With Codec on Automatic, recordings
   above 300 million pixels a second (`needs_hevc` in `src/record.rs`) use HEVC,
   which skips none.
+
+## Measuring latency
+
+`--latency` times a flash from this Mac's screen through the card and back
+into the app. It opens a window, so it is not headless.
+
+1. Cable this Mac's HDMI or USB-C video output into the card's input, with
+   the card on USB as usual. The card then shows up as one more display in
+   System Settings, Displays (as "HDMI TO USB"). Leave it extended, not
+   mirrored, and set it to 1920x1080 at 60 Hz. macOS picks 120 Hz by default,
+   and at 120 Hz in the card's compressed modes deliver 44 fps (1440p120) and
+   20 fps (4K60) instead of their full rate. The test prints a warning when
+   the delivered rate is that far off.
+2. Close any copy of the app that has the card open.
+3. Run one mode at a time:
+
+       target/release/arcade --latency --mode 1920x1080@60 --signal yuvs
+       target/release/arcade --latency --mode 1920x1080@60 --signal 420v
+       target/release/arcade --latency --mode 2560x1440@120
+       target/release/arcade --latency --mode 3840x2160@60
+
+Every display goes black, each flashes white in turn until the capture sees
+one, and that display then flips between black and white 100 times
+(`--samples N` changes that) at random intervals of 250 to 650 ms. It prints
+minimum, median, 95th percentile and maximum, and exits with code 2 if no
+display reaches the card.
+
+Each sample runs from the moment the app draws the flip to the arrival of
+the first captured frame whose centre shows it. That covers macOS
+compositing the flip and scanning it out (zero to one refresh of the looped
+display, so the spread is at least that wide), the card, USB, and for the
+MJPEG modes the system decoder. It leaves out the app's own upload and draw,
+which the stats overlay reports, and the viewer's panel. Compare modes on
+the median, with the looped display at the same refresh rate for each run.
+
+Measured on a ShadowCast 3 from an M2 Pro's HDMI output at 1080p60, 200
+flips a run, two runs each, in milliseconds:
+
+| Capture mode | Min | Median | p95 |
+| --- | --- | --- | --- |
+| 1080p60 uncompressed 4:2:2 (YUY2) | 22, 25 | 41.9, 40.1 | 52, 62 |
+| 1080p60 uncompressed 4:2:0 (NV12) | 34, 36 | 49.7, 48.4 | 64, 72 |
+| 1440p120 MJPEG | 35, 37 | 59.5, 61.2 | 101, 89 |
+| 4K60 MJPEG | 30, 31 | 53.4, 53.6 | 85, 88 |
+
+Medians repeat within 2 ms. The maximum is not worth comparing: single
+samples reached 110 to 240 ms in every mode. About 8 ms of each median is
+the wait for the looped display's next 60 Hz refresh, which a console
+source does not add. So the compressed modes cost roughly 12 to 20 ms over
+uncompressed 1080p60, and 4:2:0 costs 8 ms over 4:2:2 at the same size. The
+card has no MJPEG mode at 1080p60 and no uncompressed mode at 1440p120 or
+4K60, so the two cannot be compared at one size and rate. 4K60 delivered 55
+to 56 fps during the test against 60 in `--snapshot`; the flashing windows
+were competing with the decoder.
+
+For the part the loop cannot see, film the source screen and the app's
+window side by side with a phone at 240 frames a second while the source
+shows a running millisecond timer, and read the difference between the two
+off single frames. That is good to about 4 ms and includes both panels.
 
 ## Measuring colour error
 

@@ -11,14 +11,14 @@ use eframe::egui_wgpu::wgpu;
 use crate::capture::{self, Capture, CaptureState, ColorMatrix, Permission, StartRequest};
 use crate::video::{self, Effect, Gpu, Levels, Look, Source};
 
-fn arg(name: &str) -> Option<String> {
+pub fn arg(name: &str) -> Option<String> {
     let args: Vec<String> = std::env::args().collect();
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
 }
 
 /// The mode named by `--mode WxH@FPS` (1080p60 if absent), `--signal` and
 /// `--index N`, with the frame rate to run it at.
-fn mode_arg(dev: &capture::VideoDevice) -> Result<(capture::VideoMode, f64), String> {
+pub fn mode_arg(dev: &capture::VideoDevice) -> Result<(capture::VideoMode, f64), String> {
     let (w, h, fps) = match arg("--mode") {
         Some(m) => {
             let (res, fps) = m.split_once('@').ok_or("mode is WxH@FPS")?;
@@ -52,7 +52,8 @@ fn aspect_arg() -> Option<f64> {
     Some(n.parse::<f64>().ok()? / d.parse::<f64>().ok()?)
 }
 
-pub fn run(out: &str) -> Result<(), String> {
+/// Ask for camera access if it has never been asked, and fail without it.
+pub fn camera_access() -> Result<(), String> {
     if capture::camera_permission() == Permission::NotDetermined {
         println!("requesting camera access; approve the system prompt");
         let (tx, rx) = std::sync::mpsc::channel();
@@ -64,6 +65,11 @@ pub fn run(out: &str) -> Result<(), String> {
     if capture::camera_permission() != Permission::Granted {
         return Err("camera access not granted".into());
     }
+    Ok(())
+}
+
+pub fn run(out: &str) -> Result<(), String> {
+    camera_access()?;
 
     let devices = capture::video_devices();
     let want = arg("--device").unwrap_or_else(|| "shadowcast".into()).to_lowercase();
