@@ -116,7 +116,8 @@ These run headless and exit.
     arcade --audio-test shadowcast        # run the monitor and print buffer stats
 
 `scripts/check.sh` runs formatting, clippy and the tests; the pre-commit
-hook (`git config core.hooksPath .githooks`) and CI run the same script.
+hook (`git config core.hooksPath .githooks`) and CI run the same script. CI runs
+it for pull requests and pushes to main that touch `native/`.
 `docs/verifying.md` covers testing against a real card, including the
 `--ui-shot` flags that drive the actual window. `ARCADE_DATA_DIR` moves
 settings, screenshots and recordings under one directory.
