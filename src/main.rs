@@ -1,6 +1,7 @@
 mod app;
 mod audio;
 mod capture;
+mod folder;
 mod inset;
 mod latency;
 mod power;

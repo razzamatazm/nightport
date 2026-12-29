@@ -2,7 +2,9 @@
 
 use egui::{vec2, Align2, FontId, RichText, Sense};
 
-use super::{fps_label, panel_frame, App, FG, MAX_INSET_ZOOM, MUTED};
+use std::path::{Path, PathBuf};
+
+use super::{fps_label, panel_frame, App, Folder, CORAL, FG, MAX_INSET_ZOOM, MUTED};
 use crate::settings::{self, Aspect, Codec, InsetShape, LevelsMode, Quality};
 use crate::video::Scaling;
 
@@ -13,12 +15,17 @@ impl App {
         let audio = self.devices.audio.clone();
         let recording = self.recorder.elapsed().is_some();
         let max_height = (ctx.content_rect().height() - 130.0).max(160.0);
+        let mut choose = None;
         egui::Area::new(egui::Id::unique("settings"))
             .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -84.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 panel_frame(1.0).inner_margin(egui::Margin::same(16)).show(ui, |ui| {
-                egui::ScrollArea::vertical().max_height(max_height).show(ui, |ui| {
+                let mut scroll = egui::ScrollArea::vertical().max_height(max_height);
+                if let Some(offset) = self.test_scroll {
+                    scroll = scroll.vertical_scroll_offset(offset);
+                }
+                scroll.show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
                 ui.set_width(380.0);
                 let s = &mut self.settings;
@@ -261,18 +268,29 @@ impl App {
                     ui.label(RichText::new(note).size(11.5).color(MUTED));
                 });
 
+                section(ui, "Folders");
+                let folders = [
+                    (Folder::Recordings, "Recordings", &mut s.recordings_dir, settings::movies_dir(None).path),
+                    (Folder::Screenshots, "Screenshots", &mut s.screenshots_dir, settings::pictures_dir(None).path),
+                ];
+                for (which, label, chosen, default) in folders {
+                    if folder_rows(ui, label, chosen, &default) {
+                        choose = Some(which);
+                    }
+                }
+
                 section(ui, "General");
                 row(ui, "", |ui| {
                     ui.checkbox(&mut s.auto_start, "Start capturing when the app opens");
                 });
                 row(ui, "", |ui| {
                     if ui.button("Open screenshots").clicked() {
-                        let dir = settings::pictures_dir();
+                        let dir = settings::pictures_dir(s.screenshots_dir.as_deref()).path;
                         let _ = std::fs::create_dir_all(&dir);
                         let _ = std::process::Command::new("open").arg(dir).spawn();
                     }
                     if ui.button("Open recordings").clicked() {
-                        let dir = settings::movies_dir();
+                        let dir = settings::movies_dir(s.recordings_dir.as_deref()).path;
                         let _ = std::fs::create_dir_all(&dir);
                         let _ = std::process::Command::new("open").arg(dir).spawn();
                     }
@@ -280,7 +298,50 @@ impl App {
                 });
                 });
             });
+        if let Some(which) = choose {
+            self.choose_folder(which, ctx);
+        }
     }
+}
+
+/// The rows for one save folder: where it points, a button for the system
+/// chooser and one to go back to the default. Returns true when the chooser
+/// was asked for.
+fn folder_rows(ui: &mut egui::Ui, label: &str, chosen: &mut Option<PathBuf>, default: &Path) -> bool {
+    let mut choose = false;
+    // A stat a frame while the panel is open; the write test is left for the save itself.
+    let missing = chosen.as_deref().is_some_and(|dir| !dir.is_dir());
+    row(ui, label, |ui| {
+        let full = settings::display_path(chosen.as_deref().unwrap_or(default));
+        let color = if missing { CORAL } else { MUTED };
+        ui.add(egui::Label::new(RichText::new(shorten(&full, 38)).size(12.5).color(color)).truncate())
+            .on_hover_text(full);
+    });
+    if missing {
+        row(ui, "", |ui| {
+            let note = format!("Not available. Saves go to {}.", settings::display_path(default));
+            ui.label(RichText::new(note).size(11.5).color(CORAL));
+        });
+    }
+    row(ui, "", |ui| {
+        choose = ui.button("Choose…").clicked();
+        if ui.add_enabled(chosen.is_some(), egui::Button::new("Use default")).clicked() {
+            *chosen = None;
+        }
+    });
+    choose
+}
+
+/// `text` cut to `max` characters by dropping its middle, which keeps the
+/// volume at the front of a path and the folder's own name at the end.
+fn shorten(text: &str, max: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max {
+        return text.to_string();
+    }
+    let keep = max - 1;
+    let (head, tail) = (keep / 3, keep - keep / 3);
+    chars[..head].iter().chain(['…'].iter()).chain(&chars[chars.len() - tail..]).collect()
 }
 
 fn section(ui: &mut egui::Ui, title: &str) {
@@ -298,4 +359,17 @@ fn row(ui: &mut egui::Ui, label: &str, content: impl FnOnce(&mut egui::Ui)) {
 
 fn combo(ui: &mut egui::Ui, id: &str, current: &str, content: impl FnOnce(&mut egui::Ui)) {
     egui::ComboBox::from_id_salt(id).selected_text(current).width(260.0).show_ui(ui, content);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shorten;
+
+    #[test]
+    fn long_paths_lose_their_middle() {
+        assert_eq!(shorten("~/Movies/Genki Arcade", 38), "~/Movies/Genki Arcade");
+        let cut = shorten("/Volumes/Capture Drive/Projects/2026/Clips/Genki Arcade", 38);
+        assert_eq!(cut.chars().count(), 38);
+        assert!(cut.starts_with("/Volumes/Cap") && cut.ends_with("/Clips/Genki Arcade") && cut.contains('…'), "{cut}");
+    }
 }

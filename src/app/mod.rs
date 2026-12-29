@@ -105,10 +105,22 @@ struct MonitorKey {
     default_output: Option<String>,
 }
 
+/// The two save folders that Settings can move.
+#[derive(Clone, Copy, PartialEq)]
+enum Folder {
+    Recordings,
+    Screenshots,
+}
+
 enum Event {
-    Saved(PathBuf),
+    Saved {
+        path: PathBuf,
+        /// The folder chosen in Settings, when the save could not go there.
+        instead_of: Option<PathBuf>,
+    },
     Failed(String),
     PermissionChanged,
+    FolderChosen(Folder, PathBuf),
 }
 
 struct Toast {
@@ -142,6 +154,8 @@ pub struct App {
     awake: Option<crate::power::Awake>,
     /// Shape the picture had when the current recording began.
     rec_aspect: Option<f32>,
+    /// The chosen folder the current recording could not be written to.
+    rec_instead_of: Option<PathBuf>,
     monitor_error: Option<String>,
     level: f32,
 
@@ -169,6 +183,8 @@ pub struct App {
     ephemeral: bool,
     test_step: u8,
     test_extra: Duration,
+    /// Test hook (`--settings-scroll N`): how far down the settings panel is scrolled.
+    test_scroll: Option<f32>,
 }
 
 impl App {
@@ -233,6 +249,7 @@ impl App {
             monitor_key: None,
             awake: None,
             rec_aspect: None,
+            rec_instead_of: None,
             monitor_error: None,
             level: 0.0,
             recorder,
@@ -253,6 +270,7 @@ impl App {
             ephemeral: false,
             test_step: 0,
             test_extra: Duration::ZERO,
+            test_scroll: None,
         };
         if app.apply_test_args() {
             return app;
@@ -329,7 +347,12 @@ impl App {
     }
 
     fn notify(&mut self, text: impl Into<String>, path: Option<PathBuf>, error: bool) {
-        self.toast = Some(Toast { text: text.into(), path, error, at: Instant::now() });
+        let text = text.into();
+        if self.ephemeral {
+            // Test runs cannot see the window, so they print what it said.
+            println!("notice: {}", text.replace('\n', " "));
+        }
+        self.toast = Some(Toast { text, path, error, at: Instant::now() });
     }
 
     fn set_effect(&mut self, effect: Effect) {
@@ -352,14 +375,23 @@ impl App {
         }
         while let Ok(event) = self.events_rx.try_recv() {
             match event {
-                Event::Saved(path) => {
+                Event::Saved { path, instead_of } => {
                     if self.ephemeral {
                         // Test runs report where their output went.
                         println!("saved {}", path.display());
                     }
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    self.notify(format!("Saved {name}"), Some(path), false);
+                    match instead_of {
+                        Some(lost) => {
+                            let lost = settings::display_path(&lost);
+                            let text = format!("Saved {name} in the default folder.\n{lost} is not available.");
+                            self.notify(text, Some(path), true);
+                        }
+                        None => self.notify(format!("Saved {name}"), Some(path), false),
+                    }
                 }
+                Event::FolderChosen(Folder::Recordings, path) => self.settings.recordings_dir = Some(path),
+                Event::FolderChosen(Folder::Screenshots, path) => self.settings.screenshots_dir = Some(path),
                 Event::Failed(e) => self.notify(e, None, true),
                 Event::PermissionChanged => {
                     self.permission.set((capture::camera_permission(), Instant::now()));

@@ -24,7 +24,7 @@ frames low.
 Opens the app, waits four seconds, saves the window contents to OUT.png and
 quits. Settings start from defaults and are not saved; output goes to
 `$ARCADE_DATA_DIR`, or `$TMPDIR/arcade-test` when unset. Each saved file is
-printed as `saved PATH`.
+printed as `saved PATH`, and each notice the window shows as `notice: TEXT`.
 
 | Flag | Effect |
 | --- | --- |
@@ -37,7 +37,10 @@ printed as `saved PATH`.
 | `--mic NAME` | Mix a microphone into the recording. |
 | `--h264`, `--hevc` | Force the recording codec (the Codec setting). |
 | `--quality compact`, `--quality high` | The Quality setting. |
+| `--rec-dir PATH`, `--shot-dir PATH` | The two folder settings. Ignored, as in any test run, unless `--use-folders` is given. |
+| `--use-folders` | Let the folder settings take effect, to test them. The test directory then stands in for the default folders, so a fallback still lands in scratch space. Only pass scratch paths. |
 | `--settings`, `--stats`, `--idle` | Settings panel open, stats overlay on, do not start capture. |
+| `--settings-scroll N` | Scroll the settings panel down N points, to see its lower sections. |
 | `--crt`, `--sharpen` | Effect. |
 
 Mouse and keyboard input cannot be driven this way. Say so when a change

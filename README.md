@@ -51,6 +51,11 @@ Certificates, add "Apple Development". Check with
   recording where it sits on screen, and a microphone can be mixed over the
   game sound (Settings, Audio, Microphone). Effects, picture adjustments and
   mirror are not baked into recordings. Screenshots include everything.
+- Saves recordings to `~/Movies/Genki Arcade` and screenshots to
+  `~/Pictures/Genki Arcade`, or to folders chosen in Settings, Folders. If a
+  chosen folder is missing or cannot be written to when a save starts (a
+  drive that was unplugged), the save goes to the default folder and a
+  notice says so.
 - Shows a picture at a shape other than the card's 16:9 (Settings, Shape).
   See "Ultrawide" below.
 
@@ -83,8 +88,8 @@ picture shows with bars at the sides; nothing is cropped.
 | F | Fullscreen (Esc leaves) |
 | , | Settings |
 | I | Stats overlay |
-| S | Screenshot to `~/Pictures/Genki Arcade` |
-| R or Space | Start or stop recording to `~/Movies/Genki Arcade` |
+| S | Screenshot to `~/Pictures/Genki Arcade`, or the folder set in Settings |
+| R or Space | Start or stop recording to `~/Movies/Genki Arcade`, or the folder set in Settings |
 | A | Audio on or off |
 | Up / Down | Volume |
 | M | Mirror |
@@ -125,7 +130,8 @@ hook (`git config core.hooksPath .githooks`) and CI run the same script. CI runs
 it for pull requests and pushes to main that touch `native/`.
 `docs/verifying.md` covers testing against a real card, including the
 `--ui-shot` flags that drive the actual window. `ARCADE_DATA_DIR` moves
-settings, screenshots and recordings under one directory.
+settings, screenshots and recordings under one directory, and overrides the
+folders chosen in Settings.
 
 `cargo test` covers mode selection, the colour maths, the resampler, the
 recording level fix and the inset's colour conversion and placement.
@@ -142,6 +148,7 @@ recording level fix and the inset's colour conversion and placement.
                      engines), saving.rs (screenshots, recordings), overlay.rs (bars, inset,
                      stats), settings_panel.rs, test_hook.rs
     src/power.rs     keeps the display awake while live
+    src/folder.rs    the system folder chooser
     src/settings.rs  persisted settings
     src/selftest.rs  the diagnostics above
     src/latency.rs   the loopback latency test

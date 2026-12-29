@@ -1,6 +1,6 @@
 //! User settings, kept as JSON in the platform config directory.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -166,6 +166,10 @@ pub struct Settings {
     pub mic_gain: f32,
     pub codec: Codec,
     pub quality: Quality,
+    /// Folders chosen for recordings and screenshots. `None` is "Genki
+    /// Arcade" in the Movies or Pictures folder.
+    pub recordings_dir: Option<PathBuf>,
+    pub screenshots_dir: Option<PathBuf>,
     pub mirror: bool,
     pub effect: Effect,
     pub scaling: Scaling,
@@ -208,6 +212,8 @@ impl Default for Settings {
             mic_gain: 1.0,
             codec: Codec::Auto,
             quality: Quality::Standard,
+            recordings_dir: None,
+            screenshots_dir: None,
             mirror: false,
             effect: Effect::None,
             scaling: Scaling::Smooth,
@@ -271,21 +277,125 @@ impl Settings {
     }
 }
 
-/// Where stills and recordings go.
-pub fn pictures_dir() -> PathBuf {
-    match data_dir() {
-        Some(dir) => dir.join("Pictures"),
-        None => dirs::picture_dir().unwrap_or_else(std::env::temp_dir).join(APP_DIR),
+/// The folder a save goes to.
+#[derive(Debug, PartialEq)]
+pub struct SaveDir {
+    pub path: PathBuf,
+    /// The folder chosen in Settings, when it could not be used and the
+    /// default stands in for it.
+    pub unavailable: Option<PathBuf>,
+}
+
+/// The order every save follows: a test run's directory, then the folder
+/// chosen in Settings if it can be used, then the default.
+fn resolve(test: Option<PathBuf>, chosen: Option<&Path>, default: PathBuf, usable: impl Fn(&Path) -> bool) -> SaveDir {
+    if let Some(path) = test {
+        return SaveDir { path, unavailable: None };
+    }
+    match chosen {
+        Some(dir) if usable(dir) => SaveDir { path: dir.to_path_buf(), unavailable: None },
+        Some(dir) => SaveDir { path: default, unavailable: Some(dir.to_path_buf()) },
+        None => SaveDir { path: default, unavailable: None },
     }
 }
 
-pub fn movies_dir() -> PathBuf {
-    match data_dir() {
-        Some(dir) => dir.join("Movies"),
-        None => dirs::video_dir().unwrap_or_else(std::env::temp_dir).join(APP_DIR),
+/// True if files can be created in `dir` right now. A folder on a drive
+/// that was unplugged is missing; one on a read-only volume is there but
+/// refuses the file.
+fn writable(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let probe = dir.join(format!(".genki-arcade-{}", std::process::id()));
+    let made = std::fs::File::create(&probe).is_ok();
+    let _ = std::fs::remove_file(&probe);
+    made
+}
+
+/// Resolve a save folder: `sub` under a test run's directory, else
+/// `chosen`, else the app's folder inside `system`.
+///
+/// A test run ignores `chosen`, so it never writes to a folder the user
+/// picked. `--use-folders` is the one exception, for testing the folder
+/// settings themselves against paths given on the command line; the test
+/// directory then stands in for the default.
+fn save_dir(sub: &str, chosen: Option<&Path>, system: Option<PathBuf>) -> SaveDir {
+    let test = data_dir().map(|dir| dir.join(sub));
+    let default = || system.unwrap_or_else(std::env::temp_dir).join(APP_DIR);
+    match test {
+        Some(dir) if std::env::args().any(|a| a == "--use-folders") => resolve(None, chosen, dir, writable),
+        Some(dir) => resolve(Some(dir), chosen, PathBuf::new(), writable),
+        None => resolve(None, chosen, default(), writable),
+    }
+}
+
+/// Where screenshots go. `chosen` is the folder from Settings.
+pub fn pictures_dir(chosen: Option<&Path>) -> SaveDir {
+    save_dir("Pictures", chosen, dirs::picture_dir())
+}
+
+/// Where recordings go. `chosen` is the folder from Settings.
+pub fn movies_dir(chosen: Option<&Path>) -> SaveDir {
+    save_dir("Movies", chosen, dirs::video_dir())
+}
+
+/// A path as shown to the user, with the home folder written as `~`.
+pub fn display_path(path: &Path) -> String {
+    match dirs::home_dir().and_then(|home| path.strip_prefix(home).ok().map(Path::to_path_buf)) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
     }
 }
 
 pub fn stamp() -> String {
     chrono::Local::now().format("%Y-%m-%d at %H.%M.%S").to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_folders_resolve_in_order() {
+        let (test, chosen, default) = (PathBuf::from("/test/Movies"), Path::new("/chosen"), PathBuf::from("/default"));
+        let dir = |path: &str, unavailable: Option<&str>| SaveDir {
+            path: path.into(),
+            unavailable: unavailable.map(PathBuf::from),
+        };
+        // A test run's directory beats everything, usable folder or not.
+        assert_eq!(resolve(Some(test.clone()), Some(chosen), default.clone(), |_| true), dir("/test/Movies", None));
+        assert_eq!(resolve(Some(test.clone()), Some(chosen), default.clone(), |_| false), dir("/test/Movies", None));
+        assert_eq!(resolve(Some(test), None, default.clone(), |_| true), dir("/test/Movies", None));
+        // Then the chosen folder, while it can be written to.
+        assert_eq!(resolve(None, Some(chosen), default.clone(), |_| true), dir("/chosen", None));
+        // A chosen folder that cannot be used falls back, and says which folder it was.
+        assert_eq!(resolve(None, Some(chosen), default.clone(), |_| false), dir("/default", Some("/chosen")));
+        // With nothing chosen the default is used and never probed.
+        assert_eq!(resolve(None, None, default, |_| panic!("probed")), dir("/default", None));
+    }
+
+    #[test]
+    fn a_missing_or_read_only_folder_is_not_writable() {
+        let dir = std::env::temp_dir().join(format!("arcade-writable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!writable(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(writable(&dir));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "the probe file is removed");
+        // A file is not a folder.
+        let file = dir.join("file");
+        std::fs::write(&file, b"").unwrap();
+        assert!(!writable(&file));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn settings_from_before_the_new_fields_still_load() {
+        let old: Settings = serde_json::from_str(r#"{"volume": 0.5, "codec": "Hevc"}"#).unwrap();
+        assert_eq!(old.volume, 0.5);
+        assert_eq!(old.codec, Codec::Hevc);
+        assert_eq!(old.quality, Quality::Standard);
+        assert_eq!((old.recordings_dir, old.screenshots_dir), (None, None));
+    }
 }

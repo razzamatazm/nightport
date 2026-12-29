@@ -31,6 +31,7 @@ impl App {
         self.settings = crate::settings::Settings::default();
         let has = |flag: &str| args.iter().any(|a| a == flag);
         self.settings_open = has("--settings");
+        self.test_scroll = crate::selftest::arg("--settings-scroll").and_then(|n| n.parse().ok());
         self.want_running = !has("--idle");
         self.settings.pip_on = has("--pip");
         self.settings.show_stats = has("--stats");
@@ -55,6 +56,10 @@ impl App {
             self.settings.codec = crate::settings::Codec::Hevc;
         }
         self.settings.quality = crate::selftest::quality_arg();
+        // The folder settings. They only take effect with `--use-folders`:
+        // without it a test run's own directory wins, as `ARCADE_DATA_DIR` does.
+        self.settings.recordings_dir = crate::selftest::arg("--rec-dir").map(Into::into);
+        self.settings.screenshots_dir = crate::selftest::arg("--shot-dir").map(Into::into);
         if has("--ultrawide") {
             self.settings.aspect = Aspect::Ultrawide;
         }
