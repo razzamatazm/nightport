@@ -207,8 +207,9 @@ struct Shared {
 /// Frames the encoder may hold at once before it counts as behind.
 /// Measured on an M2 Pro at 4K60 and 1440p120: it holds one to four when
 /// keeping pace, and up to ten for its first second, which it then works
-/// off without losing any.
-const BEHIND: u32 = 16;
+/// off without losing any. At fourteen the encoder stops taking frames and
+/// makes the caller wait instead, which the capture queue must never do.
+const BEHIND: u32 = 12;
 
 /// One session of the hardware encoder.
 struct Encoder {

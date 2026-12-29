@@ -256,6 +256,8 @@ enum State {
         path: PathBuf,
         options: Options,
         since: Instant,
+        /// The recording's own encoder, while it opens on another thread.
+        opening: Option<Opened<Arc<Feed>>>,
     },
     Writing(Writer),
     /// Stopped: no more picture, sound still arriving for the last frames.
@@ -269,6 +271,9 @@ enum State {
 }
 
 type Done = Box<dyn FnOnce(Result<PathBuf, String>) + Send>;
+
+/// Where a thread leaves what it opened, for the capture queue to pick up.
+type Opened<T> = Arc<Mutex<Option<Result<T, String>>>>;
 
 /// How long a stopped recording waits for its sound to reach the last frame.
 const AUDIO_CATCH_UP: Duration = Duration::from_millis(1200);
@@ -642,12 +647,6 @@ fn spec_of(
     }
 }
 
-/// A time just before `pts`, for the frame that primes an encoder.
-fn just_before(pts: CMTime) -> CMTime {
-    // SAFETY: arithmetic on plain time values.
-    unsafe { pts.subtract(CMTime::new(1, 1000)) }
-}
-
 fn bitrate(w: usize, h: usize, fps: f64, hevc: bool, quality: Quality) -> i32 {
     // About 0.12 bits per pixel for H.264 (15 Mbps at 1080p60); HEVC needs
     // roughly two thirds of that (40 Mbps at 4K60). The quality setting
@@ -875,22 +874,18 @@ impl Writer {
         }
     }
 
-    /// Leave the picture out of the file from the frame taken at `pts`.
-    fn pause(&mut self, pts: CMTime) {
-        self.timeline.pause(pts);
-    }
-
-    /// Take the picture again from the frame taken at `pts`. Returns how
-    /// much was left out, in seconds.
-    fn resume(&mut self, pts: CMTime) -> f64 {
-        let left_out = self.timeline.resume(pts);
+    /// Leave the picture out of the file from the frame taken at `pts`
+    /// while `paused`, and take it again from the first frame after.
+    /// Returns how much a pause that ended here left out, in seconds.
+    fn follow(&mut self, paused: bool, pts: CMTime) -> Option<f64> {
+        let left_out = self.timeline.follow(paused, pts)?;
         if let (Role::Recording(id), Some(tap)) = (self.role, &mut self.feed.taps().recording) {
             if tap.id == id {
                 tap.cuts.push(self.timeline.last().cut);
             }
         }
         self.needs_key = true;
-        left_out
+        Some(left_out)
     }
 
     /// Where this writer sits on its feed, for the frame about to go in.
@@ -1130,7 +1125,7 @@ impl Recorder {
             }
             self.written.store(0, Ordering::Relaxed);
             self.skipped.store(0, Ordering::Relaxed);
-            *state = State::Armed { path, options, since: Instant::now() };
+            *state = State::Armed { path, options, since: Instant::now(), opening: None };
             self.want_paused.store(false, Ordering::Relaxed);
             *self.started.lock() = Some(Stopwatch { since: Instant::now(), paused: Duration::ZERO, paused_at: None });
         }
@@ -1418,7 +1413,7 @@ impl Recorder {
     /// buffer that was running on another is let go: `open_replay` starts
     /// it again on the recording's, since two encoders at once cost frames.
     fn open_recording(&self, state: &mut State, replay: &mut Replay, buf: &CVPixelBuffer, pts: CMTime) {
-        let State::Armed { options, since, .. } = &*state else {
+        let State::Armed { options, since, opening, .. } = &mut *state else {
             return;
         };
         let audio_format = if options.with_audio { *self.audio_format.lock() } else { None };
@@ -1427,20 +1422,59 @@ impl Recorder {
         if options.with_audio && audio_format.is_none() && since.elapsed() < Duration::from_millis(700) {
             return;
         }
-        let State::Armed { path, options, .. } = std::mem::replace(state, State::Idle) else {
-            return;
-        };
         let size = (CVPixelBufferGetWidth(buf), CVPixelBufferGetHeight(buf), CVPixelBufferGetPixelFormatType(buf));
         let began = Instant::now();
         let spec = spec_of(size, options.fps, options.codec, options.quality, options.display_aspect);
         let shared = replay.buffer.as_ref().map(|buffer| &buffer.writer.feed).filter(|feed| feed.spec == spec).cloned();
-        if shared.is_none() && replay.buffer.is_some() {
-            log::info!("replay buffer starts again: the recording asks for a different stream");
-            *self.replay_ring.lock() = None;
-            close_later(replay.buffer.take());
-        }
-        let on = if shared.is_some() { "the replay buffer's encoder" } else { "an encoder of its own" };
-        let feed = shared.map_or_else(|| Feed::open(spec, just_before(pts), self.counts()), Ok);
+        let (feed, on) = match (opening.take(), shared) {
+            (Some(slot), _) => {
+                let Some(opened) = slot.lock().take() else {
+                    *opening = Some(slot);
+                    return;
+                };
+                // The frames changed size while it opened: open another.
+                if opened.as_ref().is_ok_and(|feed| feed.spec != spec) {
+                    drop_later(opened);
+                    return;
+                }
+                (opened, "an encoder of its own")
+            }
+            (None, Some(feed)) => (Ok(feed), "the replay buffer's encoder"),
+            (None, None) => {
+                if replay.buffer.is_some() {
+                    log::info!("replay buffer starts again: the recording asks for a different stream");
+                    *self.replay_ring.lock() = None;
+                    close_later(replay.buffer.take());
+                }
+                // A buffer still opening would be on an encoder of its own.
+                // It starts again on the recording's.
+                if let Some(theirs) = replay.opening.take() {
+                    drop_later(theirs);
+                }
+                // An encoder takes a tenth of a second and more to open, at
+                // 4K half a second, and the capture queue must not wait for
+                // it. The recording begins with the first frame after.
+                let (slot, counts) = (Opened::default(), self.counts());
+                let result = slot.clone();
+                let spawned = std::thread::Builder::new().name("recording-open".into()).spawn(move || {
+                    let began = Instant::now();
+                    // Every frame to come is later than the one that asked for it.
+                    let feed = Feed::open(spec, pts, counts);
+                    log::info!("recording's encoder opened in {} ms", began.elapsed().as_millis());
+                    *result.lock() = Some(feed);
+                });
+                match spawned {
+                    Ok(_) => {
+                        *opening = Some(slot);
+                        return;
+                    }
+                    Err(e) => (Err(e.to_string()), "an encoder of its own"),
+                }
+            }
+        };
+        let State::Armed { path, .. } = std::mem::replace(state, State::Idle) else {
+            return;
+        };
         let id = self.recordings.fetch_add(1, Ordering::Relaxed) % Route::IDS;
         let role = Role::Recording(id);
         match feed.and_then(|feed| Writer::open(Output::File(path), feed, role, audio_format, Some(pts))) {
@@ -1486,6 +1520,11 @@ impl Recorder {
             State::Writing(writer) => Some(&writer.feed),
             _ => None,
         };
+        // A recording about to open may bring an encoder of its own, and
+        // the buffer then goes on that one.
+        if matches!(state, State::Armed { .. }) && replay.buffer.is_none() && replay.opening.is_none() {
+            return;
+        }
         let wanted = replay.want.as_ref().map(|w| spec_of(size, w.fps, w.codec, w.quality, w.display_aspect));
         let outlived = |buffer: &Buffer| recording.is_none() && wanted.as_ref() != Some(&buffer.writer.feed.spec);
         if replay.want.is_some() && replay.buffer.as_ref().is_some_and(outlived) {
@@ -1590,18 +1629,18 @@ impl SampleTap for Recorder {
             State::Writing(w) => Some(w),
             _ => None,
         };
+        // The encoder of a paused recording.
+        let mut idle = None;
         if let Some(w) = recording.as_deref_mut() {
             w.seen_video = at;
             // A pause begins and ends on a frame, so the sound can be cut at
             // the same two instants. See `Timeline`.
             let paused = self.want_paused.load(Ordering::Relaxed);
-            if paused && !w.timeline.paused() {
-                w.pause(pts);
-            } else if !paused && w.timeline.paused() {
-                let left_out = w.resume(pts);
+            if let Some(left_out) = w.follow(paused, pts) {
                 log::info!("recording resumed, {left_out:.4} s left out");
             }
             if paused {
+                idle = Some(w.feed.clone());
                 recording = None;
             }
         }
@@ -1610,6 +1649,14 @@ impl SampleTap for Recorder {
             w.seen_video = at;
         }
         if recording.is_none() && buffer.is_none() {
+            // A paused recording's encoder is kept turning over, on frames
+            // that go nowhere. Left idle, it falls behind for a second once
+            // frames come again: a 4K60 recording lost one frame in eight
+            // there, and the capture queue waited on it long enough to
+            // lose sound as well.
+            if let Some(feed) = idle.filter(|feed| !feed.behind()) {
+                feed.encode(&buf, pts, false, Route { recording: None, replay: None });
+            }
             // Nothing is written, so nothing is edited either.
             return false;
         }
@@ -1931,10 +1978,10 @@ mod tests {
             }
             if let Some(writer) = recording.as_mut() {
                 if i == pauses {
-                    writer.pause(pts);
+                    writer.follow(true, pts);
                 }
                 if i == resumes {
-                    writer.resume(pts);
+                    writer.follow(false, pts);
                 }
             }
             if i == stops {
