@@ -482,8 +482,10 @@ Ten-second recordings, sound included:
 | 4K60 | MJPEG | 598, 0 |
 | 4K60 with the replay buffer on, two replays saved | MJPEG | 600, 0; the buffer skipped 0 |
 
-The capture dropped no frame in the plain runs. With recording, buffer and
-saves together it dropped 1 of 1127.
+| 1440p120 with the replay buffer on, one replay saved | MJPEG | 1200, 0; the buffer skipped 0 |
+
+The capture dropped no frame in the plain runs or the last. With recording,
+buffer and two saves at 4K60 it dropped 1 of 1127.
 
 Colour, mean difference over blocks of 16x16 pixels in RGB code values, on a
 picture that did not move. ffmpeg read the same modes raw, and its frames
@@ -521,8 +523,16 @@ The tests that need the encoder:
 out. Flashes belong on frames 60, 90 and 150 and clicks on samples 48000,
 72000 and 120000; both files read exactly that. Once, in the first runs and
 with a compiler on every core, this group ended in an access violation that
-165 random recordings and repeated runs under load did not bring back. If it
-returns, get a stack.
+165 random recordings and repeated runs under load did not bring back. The
+likeliest cause is the program ending while an encoder was still being shut
+down, which `wait_until_finished` now waits for. If it returns, get a stack.
+
+Picture against sound, end to end: 98 presses on the PS5's home screen in a
+65 second recording at 1080p60. The click began a median 42.6 ms after the
+first frame in which the highlight moved, half of them between 39.3 and
+49.7 ms, with 2 ms between the first third and the last. That includes
+whatever the console itself puts between the two, which this cannot tell
+apart; the flash and click test above shows that the recorder adds none.
 
 Sound in a replay clip against a recording of the same moment, by
 correlation: within 20 samples (0.4 ms).

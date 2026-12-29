@@ -98,7 +98,10 @@ and a ShadowCast 3; the numbers are in `docs/verifying.md`.
   `%APPDATA%\Genki Arcade\settings.json`.
 - The compressed modes are decoded by the app itself, so their levels are
   right as delivered and there is nothing for Auto to undo.
-- The replay buffer keeps every frame while a recording is written.
+- The replay buffer keeps every frame while a recording is written, unless
+  the encoder falls behind: then it gives its turn to the recording.
+- The app runs above normal priority, so that other busy programs do not
+  cost it frames.
 - HEVC needs an encoder in the graphics hardware. Without one, Automatic
   records H.264, and picking HEVC by hand reports that there is none.
 - `Genki Arcade.exe` is one file that needs nothing installed. It is not
@@ -154,8 +157,8 @@ is encoded once and the compressed frames go to both the file and the
 buffer. A recording therefore begins and resumes on a keyframe asked for
 at that frame, which the buffer gets as well, and while the buffer is on a
 recording has a keyframe every second, as the buffer does, instead of
-every two. On Windows the buffer has an encoder of its own and also
-keeps every frame.
+every two. On Windows the buffer has an encoder of its own and keeps
+every frame while the hardware can carry both.
 
 While a recording is being written the buffer holds the recording's
 stream and no other. If the codec, the quality or the shape differ from

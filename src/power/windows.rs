@@ -20,8 +20,9 @@ impl Awake {
         // live one until it is closed in `drop`.
         let request = unsafe {
             PowerCreateRequest(&reason).and_then(|request| {
-                PowerSetRequest(request, PowerRequestDisplayRequired)?;
-                PowerSetRequest(request, PowerRequestSystemRequired)?;
+                PowerSetRequest(request, PowerRequestDisplayRequired)
+                    .and_then(|()| PowerSetRequest(request, PowerRequestSystemRequired))
+                    .inspect_err(|_| drop(CloseHandle(request)))?;
                 Ok(request)
             })
         };

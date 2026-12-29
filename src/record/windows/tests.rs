@@ -205,3 +205,30 @@ fn a_pause_is_left_out_of_the_timeline() {
     drop(recording.finish());
     let _ = std::fs::remove_file(path);
 }
+
+#[test]
+fn a_change_of_resolution_ends_the_recording() {
+    let recorder = Recorder::new();
+    let path = std::env::temp_dir().join(format!("arcade-shape-{}.mp4", std::process::id()));
+    recorder.start(path.clone(), Options { fps: 60.0, ..Default::default() });
+    recorder.video(&frame(0, 60, (640, 480), |_| 128));
+    recorder.video(&frame(1, 60, (1280, 720), |_| 128));
+    assert_eq!(recorder.take_failure().as_deref(), Some("the resolution changed"));
+    assert!(recorder.elapsed().is_none());
+    recorder.wait_until_finished(Duration::from_secs(10));
+    let _ = std::fs::remove_file(path);
+}
+
+/// A codec that cannot be had leaves no file behind. No encoder takes a
+/// picture this small, so this holds with or without one.
+#[test]
+fn a_recording_that_never_began_leaves_no_file() {
+    let recorder = Recorder::new();
+    let path = std::env::temp_dir().join(format!("arcade-none-{}.mp4", std::process::id()));
+    recorder.start(path.clone(), Options { fps: 60.0, ..Default::default() });
+    recorder.video(&frame(0, 60, (2, 2), |_| 128));
+    let (tx, rx) = channel();
+    recorder.stop(move |result| drop(tx.send(result)));
+    assert!(rx.recv_timeout(Duration::from_secs(20)).unwrap().is_err());
+    assert!(!path.exists());
+}

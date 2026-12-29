@@ -853,27 +853,36 @@ fn listen(id: &str, tap: &dyn SampleTap, stopping: &AtomicBool) -> windows::core
         let capture: IAudioCaptureClient = client.GetService()?;
         client.Start()?;
         let mut next = Ticks::ZERO;
-        while !stopping.load(Ordering::Relaxed) {
-            if WaitForSingleObject(ready.0, 100) != WAIT_OBJECT_0 {
-                continue;
+        let mut listen = || -> windows::core::Result<()> {
+            while !stopping.load(Ordering::Relaxed) {
+                if WaitForSingleObject(ready.0, 100) != WAIT_OBJECT_0 {
+                    continue;
+                }
+                while capture.GetNextPacketSize()? > 0 {
+                    let (mut data, mut frames, mut flags, mut stamp) = (std::ptr::null_mut(), 0u32, 0u32, 0u64);
+                    capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut stamp))?;
+                    let count = frames as usize * AUDIO_CHANNELS;
+                    let samples = if data.is_null() || flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
+                        vec![0.0; count]
+                    } else {
+                        std::slice::from_raw_parts(data.cast::<f32>(), count).to_vec()
+                    };
+                    capture.ReleaseBuffer(frames)?;
+                    let stamped = flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0;
+                    let time = if stamped || next.is_zero() { Ticks(stamp as i64) } else { next };
+                    next = time.plus(Ticks(i64::from(frames) * 10_000_000 / i64::from(AUDIO_RATE)));
+                    tap.audio(AudioBlock { time, samples });
+                }
             }
-            while capture.GetNextPacketSize()? > 0 {
-                let (mut data, mut frames, mut flags, mut stamp) = (std::ptr::null_mut(), 0u32, 0u32, 0u64);
-                capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut stamp))?;
-                let count = frames as usize * AUDIO_CHANNELS;
-                let samples = if data.is_null() || flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
-                    vec![0.0; count]
-                } else {
-                    std::slice::from_raw_parts(data.cast::<f32>(), count).to_vec()
-                };
-                capture.ReleaseBuffer(frames)?;
-                let stamped = flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0;
-                let time = if stamped || next.is_zero() { Ticks(stamp as i64) } else { next };
-                next = time.plus(Ticks(i64::from(frames) * 10_000_000 / i64::from(AUDIO_RATE)));
-                tap.audio(AudioBlock { time, samples });
-            }
-        }
-        client.Stop()
+            Ok(())
+        };
+        // Stopped whichever way that ended, before the event it signals is closed.
+        let result = listen();
+        let _ = client.Stop();
+        drop(capture);
+        drop(client);
+        drop(ready);
+        result
     }
 }
 

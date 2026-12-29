@@ -223,7 +223,16 @@ impl App {
     // -- engines -------------------------------------------------------------
 
     pub(super) fn sync_engines(&mut self) {
-        let desired = self.desired_main();
+        // A session that was showing a picture has stopped by itself. The recording is
+        // finished with what it has, and the session tried again in a moment: by then a
+        // card that was unplugged has left the list, and is waited for.
+        if let (true, CaptureState::Failed(reason)) = (self.main_src.size().is_some(), self.main.state()) {
+            self.stop_recording();
+            self.notify(format!("Capture stopped: {reason}"), None, true);
+            self.main_retry = Some(Instant::now() + Duration::from_secs(2));
+        }
+        let waiting = self.main_retry.is_some_and(|at| Instant::now() < at);
+        let desired = if waiting { None } else { self.desired_main() };
         if desired != self.main_active {
             match &desired {
                 Some(req) => self.main.start(req.clone()),

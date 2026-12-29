@@ -219,11 +219,17 @@ fn ends(block: &AudioBlock) -> f64 {
     block.time.seconds() + (block.samples.len() / AUDIO_CHANNELS) as f64 / f64::from(AUDIO_RATE)
 }
 
+/// Why a file is not whole, and whether there is anything in it.
+struct Unwritten {
+    reason: String,
+    empty: bool,
+}
+
 /// A recording on its way to a file.
 struct Recording {
     stream: Stream,
     /// The thread that writes the file. It ends once the stream is gone.
-    writer: JoinHandle<Result<(), String>>,
+    writer: JoinHandle<Result<(), Unwritten>>,
     path: PathBuf,
 }
 
@@ -235,11 +241,14 @@ impl Recording {
         let stream = Stream::open(plan, shape, start, sink)?;
         let failure = stream.failure.clone();
         let write = move || {
-            let mut result = Ok(());
+            let (mut result, mut empty) = (Ok(()), true);
             for item in rx {
                 if result.is_ok() {
                     result = match item {
-                        Item::Picture(frame) => file.picture(frame.time, frame.key, &frame.data),
+                        Item::Picture(frame) => {
+                            empty = false;
+                            file.picture(frame.time, frame.key, &frame.data)
+                        }
                         Item::Sound(packet) => file.sound(&packet),
                     }
                     .map_err(|e| e.to_string());
@@ -248,7 +257,7 @@ impl Recording {
                     }
                 }
             }
-            result.and_then(|()| file.finish().map_err(|e| e.to_string()))
+            result.and_then(|()| file.finish().map_err(|e| e.to_string())).map_err(|reason| Unwritten { reason, empty })
         };
         let writer = std::thread::Builder::new().name("file".into()).spawn(write).map_err(|e| e.to_string())?;
         Ok(Self { stream, writer, path })
@@ -263,11 +272,17 @@ impl Recording {
     fn finish(self) -> Result<PathBuf, String> {
         let failure = self.stream.failure.clone();
         self.stream.close();
-        let written = self.writer.join().unwrap_or_else(|_| Err("writing the file failed".into()));
+        let written = self
+            .writer
+            .join()
+            .unwrap_or_else(|_| Err(Unwritten { reason: "writing the file failed".into(), empty: false }));
+        if written.as_ref().is_err_and(|e| e.empty) {
+            let _ = std::fs::remove_file(&self.path);
+        }
         let stopped = failure.lock().take();
         match (written, stopped) {
             (Ok(()), None) => Ok(self.path),
-            (_, Some(e)) | (Err(e), None) => Err(e),
+            (_, Some(reason)) | (Err(Unwritten { reason, .. }), None) => Err(reason),
         }
     }
 }
@@ -314,6 +329,8 @@ pub struct Recorder {
     failure: Mutex<Option<String>>,
     /// Stopped recordings not yet whole on disk.
     finishing: AtomicUsize,
+    /// Streams being shut down on threads of their own.
+    closing: Arc<AtomicUsize>,
     /// When the newest sound ended, in seconds on the capture clock.
     heard: Mutex<f64>,
     /// Buffers for prepared frames. Only the capture's thread takes this.
@@ -322,26 +339,35 @@ pub struct Recorder {
     /// The same counts for the replay buffer.
     pub replay_frames: AtomicU32,
     pub replay_skipped: AtomicU32,
-    /// Frames the buffer left to a recording. Always none here: the
-    /// encoders of current graphics hardware carry both.
+    /// Frames the buffer left to a recording whose encoder was behind.
     pub replay_yielded: AtomicU32,
     replay_failure: Mutex<Option<String>>,
     replay_saving: Arc<AtomicBool>,
 }
 
-/// Finish a replay stream on another thread: that waits for its encoder.
-fn close_later(buffer: Option<Buffer>) {
-    if let Some(buffer) = buffer {
+impl Recorder {
+    /// Do what waits for an encoder on another thread. Counted, because the
+    /// program must not end while an encoder is still being shut down.
+    fn later(&self, work: impl FnOnce() + Send + 'static) {
+        self.closing.fetch_add(1, Ordering::SeqCst);
+        let closing = self.closing.clone();
         std::thread::spawn(move || {
-            buffer.stream.close();
-            buffer.tape.close();
+            work();
+            closing.fetch_sub(1, Ordering::SeqCst);
         });
     }
-}
 
-impl Recorder {
+    fn close_later(&self, buffer: Option<Buffer>) {
+        if let Some(buffer) = buffer {
+            self.later(move || {
+                buffer.stream.close();
+                buffer.tape.close();
+            });
+        }
+    }
+
     pub fn new() -> Arc<Self> {
-        Arc::new(Self {
+        let recorder = Arc::new(Self {
             written: AtomicU32::new(0),
             skipped: AtomicU32::new(0),
             state: Mutex::new(State::Idle),
@@ -353,6 +379,7 @@ impl Recorder {
             mic: Mutex::new(None),
             failure: Mutex::new(None),
             finishing: AtomicUsize::new(0),
+            closing: Arc::default(),
             heard: Mutex::new(0.0),
             pictures: Mutex::default(),
             replay: Mutex::default(),
@@ -361,7 +388,12 @@ impl Recorder {
             replay_yielded: AtomicU32::new(0),
             replay_failure: Mutex::new(None),
             replay_saving: Arc::default(),
-        })
+        });
+        // Asked once, now, so that the first frame of a recording does not wait for the answer.
+        recorder.later(|| {
+            let _ = encoder::has_hevc();
+        });
+        recorder
     }
 
     /// Keep recordings on the same levels as the live picture.
@@ -402,7 +434,7 @@ impl Recorder {
                 replay.buffer.take()
             }
         };
-        close_later(dropped);
+        self.close_later(dropped);
     }
 
     /// How much the replay buffer holds, while it runs.
@@ -563,6 +595,11 @@ impl Recorder {
         while (self.busy() || self.replay_saving()) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
+        // The replay buffer goes too: ending the program under a running encoder can crash in its driver.
+        self.set_replay(None);
+        while self.closing.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Time recorded so far, while recording. Pauses are not counted.
@@ -583,7 +620,7 @@ impl Recorder {
         let reason = recording.stream.failure.lock().clone()?;
         if let State::Writing(recording) = std::mem::replace(&mut *state, State::Idle) {
             // What reached the disk before this may still make a file that plays.
-            std::thread::spawn(move || drop(recording.finish()));
+            self.later(move || drop(recording.finish()));
         }
         *self.started.lock() = None;
         self.forget_inset();
@@ -627,7 +664,7 @@ impl Recorder {
     fn open_replay(&self, replay: &mut Replay, frame: &Frame) {
         let shape = shape_of(frame);
         if replay.buffer.as_ref().is_some_and(|buffer| buffer.stream.shape != shape) {
-            close_later(replay.buffer.take());
+            self.close_later(replay.buffer.take());
         }
         let failed = replay.buffer.as_ref().and_then(|buffer| buffer.stream.failure.lock().take());
         if let Some(reason) = failed {
@@ -650,6 +687,7 @@ impl Recorder {
             Ok(stream) => {
                 self.replay_frames.store(0, Ordering::Relaxed);
                 self.replay_skipped.store(0, Ordering::Relaxed);
+                self.replay_yielded.store(0, Ordering::Relaxed);
                 replay.buffer = Some(Buffer { stream, tape });
             }
             Err(e) => self.lose_replay(replay, e),
@@ -658,7 +696,7 @@ impl Recorder {
 
     fn lose_replay(&self, replay: &mut Replay, reason: String) {
         log::error!("replay buffer: {reason}");
-        close_later(replay.buffer.take());
+        self.close_later(replay.buffer.take());
         replay.broken = true;
         *self.replay_failure.lock() = Some(reason);
     }
@@ -736,7 +774,12 @@ impl Recorder {
             return false;
         }
         // An encoder that is behind skips the frame, before it is paid for.
-        let taken = stream.shape == shape_of(frame) && stream.encoder.ready();
+        if stream.shape != shape_of(frame) {
+            // Nothing after this can go in, so the file ends here. It keeps what it has.
+            stream.failure.lock().get_or_insert_with(|| "the resolution changed".into());
+            return false;
+        }
+        let taken = stream.encoder.ready();
         if !taken {
             self.skipped.fetch_add(1, Ordering::Relaxed);
         }
@@ -748,12 +791,15 @@ impl SampleTap for Recorder {
     fn video(&self, frame: &Frame) {
         // The locks are not held while the frame is made ready: the UI asks
         // for the recorder's state every frame it draws.
-        let to_file = {
+        let (to_file, strained) = {
             let mut state = self.state.lock();
             self.open_recording(&mut state, frame);
             match &mut *state {
-                State::Writing(recording) => self.wants(&mut recording.stream, frame),
-                _ => false,
+                // Hardware that cannot carry both gives the recording what it has.
+                State::Writing(recording) => {
+                    (self.wants(&mut recording.stream, frame), recording.stream.encoder.behind())
+                }
+                _ => (false, false),
             }
         };
         let to_replay = {
@@ -761,6 +807,10 @@ impl SampleTap for Recorder {
             self.open_replay(&mut replay, frame);
             replay.buffer.as_mut().is_some_and(|buffer| {
                 buffer.stream.seen = frame.time.seconds();
+                if strained {
+                    self.replay_yielded.fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
                 let ready = buffer.stream.encoder.ready();
                 if !ready {
                     self.replay_skipped.fetch_add(1, Ordering::Relaxed);

@@ -84,7 +84,8 @@ pub fn list() -> Vec<Display> {
         };
         // SAFETY: each header states the size of the structure it heads and which one it is.
         let read = unsafe {
-            DisplayConfigGetDeviceInfo(&mut source.header) == 0 && DisplayConfigGetDeviceInfo(&mut target.header) == 0
+            DisplayConfigGetDeviceInfo((&raw mut source).cast()) == 0
+                && DisplayConfigGetDeviceInfo((&raw mut target).cast()) == 0
         };
         // A display that mirrors another shares its picture, and so is no second place to go.
         let device = text(&source.viewGdiDeviceName);

@@ -150,6 +150,8 @@ pub struct App {
     main: Capture,
     main_src: Source,
     main_active: Option<StartRequest>,
+    /// When to try again after a session stopped by itself.
+    main_retry: Option<Instant>,
     pip: Capture,
     pip_src: Source,
     pip_active: Option<StartRequest>,
@@ -280,6 +282,7 @@ impl App {
             devices,
             main,
             main_active: None,
+            main_retry: None,
             pip,
             pip_active: None,
             want_running: false,
@@ -596,7 +599,8 @@ impl App {
         if pressed(Key::Comma) {
             self.toggle_settings();
         }
-        if pressed(Key::Escape) && !egui::Popup::is_any_open(ctx) {
+        let covered = egui::Popup::is_any_open(ctx) || ctx.memory(|m| m.top_modal_layer().is_some());
+        if pressed(Key::Escape) && !covered {
             if self.settings_open {
                 self.settings_open = false;
             } else if self.fullscreen {

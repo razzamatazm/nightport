@@ -75,6 +75,11 @@ impl Encoder {
         Ok(Self { tx, queued, room, thread: Some(thread) })
     }
 
+    /// True if it is so far behind that it may soon have no room.
+    pub fn behind(&self) -> bool {
+        self.queued.load(Ordering::Relaxed) * 4 > self.room * 3
+    }
+
     /// True if there is room for a frame.
     pub fn ready(&self) -> bool {
         self.queued.load(Ordering::Relaxed) < self.room
@@ -125,7 +130,8 @@ pub fn bytes_of(sample: &IMFSample) -> windows::core::Result<Vec<u8>> {
         let buffer = sample.ConvertToContiguousBuffer()?;
         let (mut start, mut length) = (std::ptr::null_mut(), 0);
         buffer.Lock(&mut start, None, Some(&mut length))?;
-        let bytes = std::slice::from_raw_parts(start, length as usize).to_vec();
+        let bytes =
+            if start.is_null() { Vec::new() } else { std::slice::from_raw_parts(start, length as usize).to_vec() };
         buffer.Unlock()?;
         Ok(bytes)
     }
@@ -264,17 +270,18 @@ impl Open {
     fn new(activate: &IMFActivate, format: &Format, bitrate: u32) -> windows::core::Result<Self> {
         // SAFETY: Media Foundation calls on objects created here.
         unsafe {
-            let transform: IMFTransform = activate.ActivateObject()?;
-            let mut events = None;
+            // Held from the start by what shuts it down, since any step below can fail.
+            let mut open = Self { transform: activate.ActivateObject()?, codec: None, events: None };
+            let transform = open.transform.clone();
             if let Ok(attributes) = transform.GetAttributes() {
                 if attributes.GetUINT32(&MF_TRANSFORM_ASYNC).unwrap_or(0) != 0 {
                     attributes.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
-                    events = Some(transform.cast()?);
+                    open.events = Some(transform.cast()?);
                 }
                 let _ = attributes.SetUINT32(&MF_LOW_LATENCY, 1);
             }
-            let codec: Option<ICodecAPI> = transform.cast().ok();
-            if let Some(codec) = &codec {
+            open.codec = transform.cast().ok();
+            if let Some(codec) = &open.codec {
                 // Each of these is a wish. An encoder without one still makes a good file.
                 let pixels = (format.width * format.height) as f64 / format.frame;
                 let speed = (CODECAPI_AVEncCommonQualityVsSpeed, FAST);
@@ -306,7 +313,7 @@ impl Open {
             transform.SetInputType(0, &input, 0)?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-            Ok(Self { transform, codec, events })
+            Ok(open)
         }
     }
 
