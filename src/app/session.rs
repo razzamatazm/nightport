@@ -1,0 +1,221 @@
+//! Which devices are in use, and keeping the capture engines in step with that.
+
+use super::*;
+
+impl App {
+    pub(super) fn camera_permission(&self) -> Permission {
+        let (cached, at) = self.permission.get();
+        // A grant never reverts while the app runs. Anything else is
+        // rechecked now and then, in case it changed in System Settings.
+        if cached == Permission::Granted || at.elapsed() < Duration::from_millis(500) {
+            return cached;
+        }
+        let now = capture::camera_permission();
+        self.permission.set((now, Instant::now()));
+        now
+    }
+
+    // -- device resolution ---------------------------------------------------
+
+    /// The capture device in use. A device the user chose is waited for when
+    /// unplugged; with no choice, a capture card is preferred.
+    pub(super) fn main_device(&self) -> Option<&VideoDevice> {
+        let list = &self.devices.video;
+        if let Some(id) = &self.settings.video_device {
+            return list.iter().find(|d| &d.id == id);
+        }
+        list.iter()
+            .find(|d| {
+                let n = d.name.to_lowercase();
+                n.contains("shadowcast") || n.contains("genki")
+            })
+            .or_else(|| list.iter().find(|d| is_capture_card(&d.name)))
+            .or_else(|| list.iter().find(|d| !is_virtual(&d.name)))
+            .or_else(|| list.first())
+    }
+
+    /// Resolution and rate to ask this device for.
+    pub(super) fn resolved_mode(&self, dev: &VideoDevice) -> (u32, u32, f64) {
+        let s = &self.settings;
+        let resolutions = dev.resolutions();
+        let (w, h) = if resolutions.contains(&(s.width, s.height)) {
+            (s.width, s.height)
+        } else if resolutions.contains(&(1920, 1080)) {
+            (1920, 1080)
+        } else {
+            resolutions.first().copied().unwrap_or((1920, 1080))
+        };
+        let rates = dev.frame_rates(w, h);
+        let fps =
+            if rates.iter().any(|r| (r - s.fps).abs() < 0.01) { s.fps } else { rates.first().copied().unwrap_or(60.0) };
+        (w, h, fps)
+    }
+
+    /// Audio input to monitor. Follows the capture device by name unless the
+    /// user chose one. Never falls back to a microphone: that would feed the
+    /// room back through the speakers.
+    pub(super) fn audio_input(&self) -> Option<&AudioDevice> {
+        let inputs = &self.devices.audio.inputs;
+        if let Some(id) = &self.settings.audio_input {
+            return inputs.iter().find(|d| &d.id == id);
+        }
+        // Only a capture card's own sound is followed. A webcam picked as
+        // the picture would otherwise bring its microphone with it.
+        let name = &self.main_device().filter(|d| is_capture_card(&d.name))?.name;
+        inputs.iter().find(|d| &d.name == name).or_else(|| {
+            let lower = name.to_lowercase();
+            inputs.iter().find(|d| {
+                let n = d.name.to_lowercase();
+                n.contains(&lower) || lower.contains(&n)
+            })
+        })
+    }
+
+    pub(super) fn desired_main(&self) -> Option<StartRequest> {
+        if !self.want_running || self.camera_permission() != Permission::Granted {
+            return None;
+        }
+        let dev = self.main_device()?;
+        let (w, h, fps) = self.resolved_mode(dev);
+        let mode = dev.pick_mode(w, h, fps, self.settings.format.as_deref())?;
+        Some(StartRequest {
+            device_id: dev.id.clone(),
+            fps: fps.min(mode.max_fps),
+            mode: mode.clone(),
+            audio_device_id: self.audio_input().map(|a| a.id.clone()),
+        })
+    }
+
+    pub(super) fn pip_device(&self) -> Option<&VideoDevice> {
+        let main_id = self.main_device().map(|d| d.id.as_str());
+        let others = || self.devices.video.iter().filter(move |d| Some(d.id.as_str()) != main_id);
+        if let Some(id) = &self.settings.pip_device {
+            if let Some(d) = others().find(|d| &d.id == id) {
+                return Some(d);
+            }
+        }
+        others().find(|d| !is_virtual(&d.name) && !is_capture_card(&d.name)).or_else(|| others().next())
+    }
+
+    pub(super) fn desired_pip(&self) -> Option<StartRequest> {
+        if !self.settings.pip_on || self.main_active.is_none() {
+            return None;
+        }
+        let dev = self.pip_device()?;
+        let mode = dev.pick_mode(1280, 720, 30.0, None)?;
+        Some(StartRequest {
+            device_id: dev.id.clone(),
+            fps: mode.max_fps.min(30.0),
+            mode: mode.clone(),
+            audio_device_id: None,
+        })
+    }
+
+    // -- engines -------------------------------------------------------------
+
+    pub(super) fn sync_engines(&mut self) {
+        let desired = self.desired_main();
+        if desired != self.main_active {
+            match &desired {
+                Some(req) => self.main.start(req.clone()),
+                None => {
+                    self.main.stop();
+                    self.main_src.clear();
+                    self.frame_info = None;
+                }
+            }
+            self.main_active = desired;
+        }
+
+        let desired = self.desired_pip();
+        if desired != self.pip_active {
+            match &desired {
+                Some(req) => self.pip.start(req.clone()),
+                None => self.pip.stop(),
+            }
+            self.pip_src.clear();
+            self.pip_active = desired;
+        }
+
+        // Audio follows the picture: on once frames are flowing.
+        let running = matches!(self.main.state(), CaptureState::Running(_));
+        if running != self.awake.is_some() {
+            self.awake = running.then(crate::power::Awake::hold);
+        }
+        let key = if running {
+            self.audio_input().map(|input| {
+                // A chosen output that is unplugged drops out of the list,
+                // which falls back to the default; it is taken up again
+                // when the list shows it once more.
+                let audio = &self.devices.audio;
+                let chosen_output =
+                    self.settings.audio_output.clone().filter(|id| audio.outputs.iter().any(|d| &d.id == id));
+                // The default's id comes from the device watcher's list.
+                // Asking the system here would cost a call every frame.
+                let default_output = if chosen_output.is_none() { audio.default_output.clone() } else { None };
+                MonitorKey { input: input.id.clone(), chosen_output, default_output }
+            })
+        } else {
+            None
+        };
+        // A stream that lost its device stays silent until it is reopened.
+        if self.monitor.as_ref().is_some_and(Monitor::needs_restart) {
+            self.monitor_key = None;
+        }
+        if key != self.monitor_key {
+            self.monitor = None;
+            self.monitor_error = None;
+            if let Some(key) = &key {
+                // The default is opened as the default, not by its id, so
+                // the system carries the sound across a change by itself
+                // until the watcher notices and the monitor is reopened.
+                match Monitor::start(Some(&key.input), key.chosen_output.as_deref(), self.audio_shared.clone()) {
+                    Ok(m) => self.monitor = Some(m),
+                    Err(e) => self.monitor_error = Some(e),
+                }
+            }
+            self.monitor_key = key;
+        }
+        // The microphone stays open until the file has its last sound.
+        if self.mic.is_some() && self.recorder.elapsed().is_none() && !self.recorder.busy() {
+            self.mic = None;
+        }
+        self.recorder.set_levels(self.settings.levels);
+        self.recorder.set_inset(self.inset_spec());
+        self.mic_gain.store(self.settings.mic_gain.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        if let Some(reason) = self.recorder.take_failure() {
+            self.mic = None;
+            self.notify(format!("Recording stopped: {reason}"), None, true);
+        }
+        self.audio_shared.set_volume(self.settings.volume);
+        self.audio_shared.set_muted(!self.settings.audio_on);
+    }
+
+    pub(super) fn start_session(&mut self) {
+        self.want_running = true;
+        match self.camera_permission() {
+            Permission::NotDetermined => {
+                let tx = self.events_tx.clone();
+                capture::request_camera(move |_| {
+                    let _ = tx.send(Event::PermissionChanged);
+                });
+            }
+            Permission::Granted => self.ask_for_audio(),
+            Permission::Denied => {}
+        }
+    }
+
+    pub(super) fn ask_for_audio(&self) {
+        if capture::microphone_permission() == Permission::NotDetermined {
+            let tx = self.events_tx.clone();
+            capture::request_microphone(move |_| {
+                let _ = tx.send(Event::PermissionChanged);
+            });
+        }
+    }
+
+    pub(super) fn end_session(&mut self) {
+        self.stop_recording();
+        self.want_running = false;
+    }
+}

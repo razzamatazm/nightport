@@ -133,6 +133,9 @@ recording level fix and the inset's colour conversion and placement.
     src/audio.rs     low-latency passthrough
     src/record.rs    AVAssetWriter recording, microphone mix
     src/inset.rs     the webcam inset as drawn into recordings
-    src/app/         the UI: mod.rs (window, session logic), settings_panel.rs, test_hook.rs
+    src/app/         the UI: mod.rs (window, frame loop, hotkeys), session.rs (devices and
+                     engines), saving.rs (screenshots, recordings), overlay.rs (bars, inset,
+                     stats), settings_panel.rs, test_hook.rs
+    src/power.rs     keeps the display awake while live
     src/settings.rs  persisted settings
     src/selftest.rs  the diagnostics above
