@@ -52,6 +52,31 @@ fn aspect_arg() -> Option<f64> {
     Some(n.parse::<f64>().ok()? / d.parse::<f64>().ok()?)
 }
 
+/// `--quality compact|high`, for `--record` and `--ui-shot`.
+pub fn quality_arg() -> crate::settings::Quality {
+    match arg("--quality").as_deref() {
+        Some("compact") => crate::settings::Quality::Compact,
+        Some("high") => crate::settings::Quality::High,
+        _ => crate::settings::Quality::Standard,
+    }
+}
+
+/// `--pause AT:FOR[,AT:FOR...]`: stretches to pause a test recording for,
+/// in seconds from its start. One that runs past the end stops the
+/// recording while paused.
+pub fn pauses_arg() -> Vec<(f32, f32)> {
+    let parse = |part: &str| {
+        let (at, len) = part.split_once(':')?;
+        Some((at.parse().ok()?, len.parse().ok()?))
+    };
+    arg("--pause").map(|list| list.split(',').filter_map(parse).collect()).unwrap_or_default()
+}
+
+/// Whether a test recording `t` seconds old should be paused.
+pub fn paused_at(pauses: &[(f32, f32)], t: f32) -> bool {
+    pauses.iter().any(|(at, len)| t >= *at && t < at + len)
+}
+
 /// Ask for camera access if it has never been asked, and fail without it.
 pub fn camera_access() -> Result<(), String> {
     if capture::camera_permission() == Permission::NotDetermined {
@@ -245,10 +270,33 @@ pub fn record(out: &str) -> Result<(), String> {
     };
     recorder.start(
         out.into(),
-        crate::record::Options { with_audio: audio.is_some(), fps, mic: source, display_aspect, codec },
+        crate::record::Options {
+            with_audio: audio.is_some(),
+            fps,
+            mic: source,
+            display_aspect,
+            codec,
+            quality: quality_arg(),
+        },
     );
     let seconds = arg("--seconds").and_then(|s| s.parse().ok()).unwrap_or(4);
-    std::thread::sleep(Duration::from_secs(seconds));
+    let (pauses, began) = (pauses_arg(), Instant::now());
+    while began.elapsed() < Duration::from_secs(seconds) {
+        let t = began.elapsed().as_secs_f32();
+        if paused_at(&pauses, t) != recorder.paused() {
+            if recorder.paused() {
+                recorder.resume();
+                println!("resumed at {t:.2} s");
+            } else {
+                recorder.pause();
+                println!("paused at {t:.2} s");
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    if let Some(recorded) = recorder.elapsed() {
+        println!("timer reads {:.2} s{}", recorded.as_secs_f32(), if recorder.paused() { ", paused" } else { "" });
+    }
     println!(
         "measured {:.2} fps; encoder took {} frames, skipped {}",
         capture.slot.measured_fps(),

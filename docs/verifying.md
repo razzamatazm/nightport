@@ -24,19 +24,28 @@ frames low.
 Opens the app, waits four seconds, saves the window contents to OUT.png and
 quits. Settings start from defaults and are not saved; output goes to
 `$ARCADE_DATA_DIR`, or `$TMPDIR/arcade-test` when unset. Each saved file is
-printed as `saved PATH`.
+printed as `saved PATH`, and each notice the window shows as `notice: TEXT`.
 
 | Flag | Effect |
 | --- | --- |
 | `--rec` | Record about 1.8 s and take a screenshot, through the same code as the buttons. Prints frames recorded and skipped, and frames the capture dropped. |
 | `--rec-seconds N` | Lengthen that recording. |
+| `--pause AT:FOR[,AT:FOR]` | Pause that recording AT seconds in, for FOR seconds, through the same call as the K key and the toolbar button. A pause that outlasts the recording stops it while paused. Also works with `--record`. |
+| `--rec-leave` | Leave the recording running when the window is saved, so the shot shows it recording or paused. Quitting finishes the file. |
 | `--1080`, `--1440`, `--4k` | Capture resolution (1440p picks 120 fps, 4K picks 60). |
 | `--pip` | Webcam inset on. Needed to test the inset in recordings. |
 | `--circle`, `--square` | Inset outline. `--circle` also zooms 2.2x off-centre. |
 | `--ultrawide` | Shape set to 21:9. |
-| `--mic NAME` | Mix a microphone into the recording. |
+| `--mic NAME` | Select a microphone: mixed into the recording, and metered while the settings panel is open. |
+| `--mic-gain X` | The Mic level setting. |
+| `--mic-meter` | Print whether the microphone is open at the end, and the loudest level its meter showed. |
+| `--settings-close` | Close the settings panel a second before the end. The meter's microphone should close with it. |
 | `--h264`, `--hevc` | Force the recording codec (the Codec setting). |
+| `--quality compact`, `--quality high` | The Quality setting. |
+| `--rec-dir PATH`, `--shot-dir PATH` | The two folder settings. Ignored, as in any test run, unless `--use-folders` is given. |
+| `--use-folders` | Let the folder settings take effect, to test them. The test directory then stands in for the default folders, so a fallback still lands in scratch space. Only pass scratch paths. |
 | `--settings`, `--stats`, `--idle` | Settings panel open, stats overlay on, do not start capture. |
+| `--settings-scroll N` | Scroll the settings panel down N points, to see its lower sections. |
 | `--crt`, `--sharpen` | Effect. |
 | `--menu-dump` | Print the menu bar as built: every title, shortcut, check mark and disabled item. |
 | `--menu-click PATH` | Choose a menu item as a click would, for example `"View>Stats Overlay"`. The application menu is `App`. Repeatable; they run 1.5 s apart from the first second, and the run lengthens to fit them. |
@@ -86,6 +95,71 @@ counts between runs.
 
 In zsh, pass flags as separate words. A variable holding several
 (`$args`) is passed as one word and silently ignored.
+
+## Pause and resume
+
+`--pause AT:FOR` pauses a test recording, with `--record` or with
+`--ui-shot --rec`. `RUST_LOG=arcade=info` prints how much each pause left
+out of the picture, and `arcade=debug` where the sound was cut on either
+side.
+
+To measure whether the sound was cut where the picture was, give the
+recording a microphone that ticks: play a click every 100 ms into a
+loopback device and mix that device in.
+
+    ffmpeg -f lavfi -i "aevalsrc='if(lt(mod(n\,4800)\,24)\,0.8*sin(2*PI*2000*t)\,0)':s=48000:d=40" \
+        -ac 2 -f audiotoolbox -audio_device_index N - &
+    RUST_LOG=arcade=info target/release/arcade --record /tmp/p.mp4 --mode 1920x1080@60 \
+        --seconds 15 --pause 5:5 --mic blackhole
+
+In the file the clicks stay 100 ms apart except across a join, where the
+spacing shows how much sound was cut, modulo 100 ms. That must equal what
+the log says was left out of the picture, modulo 100 ms. Do not pass `-re`
+to ffmpeg: it then feeds the device unevenly and the clicks drift by a few
+milliseconds over a pause.
+
+Measured on a ShadowCast 3, sound cut against picture cut at each join:
+
+| Recording | Frames written, skipped | File length | Picture cut | Sound cut (mod 100 ms) |
+| --- | --- | --- | --- | --- |
+| 1080p60, 5 s, pause 5 s, 5 s | 600, 0 | 10.04 s | 5.0167 s | 16.67 ms |
+| 1080p60, pauses of 2.03 s and 1.47 s | 510, 0 | 8.57 s | 2.0333 s, 1.4667 s | 33.35 ms, 66.67 ms |
+| 1080p120, three pauses of one to three frames | 711, 0 | 5.97 s | 16.7, 25.0, 16.7 ms | 16.67, 25.00, 16.67 ms |
+| 4K60, 5 s, pause 5 s, 5 s | 491, 0 | 10.12 s | 5.0000 s | 97.56 ms |
+| 4K60, pauses of 2 s and 1.5 s | 469, 0 | 8.69 s | 1.9833 s, 1.4833 s | 83.31 ms, 83.31 ms |
+
+That is within 0.03 ms in every run but one: the 4K60 run with the long
+pause read 2.4 ms short, and its clicks sat 100.02 ms apart, so the
+microphone's own resampler was drifting in that run. The frame interval
+across each join is one frame, the same as anywhere else in the file.
+Stopping while paused gave a whole file at both sizes (5.07 s at 1080p60,
+5.06 s at 4K60), as did quitting while paused.
+
+The 4K60 counts are low because the card had no HDMI signal and the Mac
+was busy during these runs: the card delivered 45 to 56 frames a second,
+to this build and to the one before it alike (460 and 491 frames in ten
+seconds unpaused, against 452 and 490), and the encoder skipped none.
+1440p120 unpaused wrote 1178 and 1188 frames with none skipped, against
+1183 and 1188 before. Repeat the 4K60 row with a console at 60 Hz when
+one is connected; it should read 600.
+
+On this card the sound for a moment arrives before its picture, by a few
+blocks at 1080p60 and more at 4K60. The recorder holds each block until
+the picture has passed it (`Writer::hold` in `src/record.rs`), because
+only then is it known whether a pause falls inside it. Cutting sound as
+it arrives put the cut up to 9 ms from the picture's.
+
+To test the microphone meter against a known level, play a tone into a
+loopback device (BlackHole here) and pick that device as the microphone:
+
+    ffmpeg -re -f lavfi -i "sine=frequency=440:sample_rate=48000,volume=0.8" -ac 2 \
+        -f audiotoolbox -audio_device_index N - &
+    target/release/arcade --ui-shot /tmp/m.png --settings --idle --mic blackhole --mic-gain 2 --mic-meter
+
+`ffmpeg -f lavfi -i sine -f audiotoolbox -list_devices true -` lists the
+device numbers. That tone read 0.0354, 0.0707 and 0.1414 at gains of 0.5, 1
+and 2. The microphone indicator in the menu bar cannot be read from a test:
+`--mic-meter` reports that the app closed its stream, not what macOS shows.
 
 ## Permissions
 

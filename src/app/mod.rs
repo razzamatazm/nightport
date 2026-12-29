@@ -107,10 +107,22 @@ struct MonitorKey {
     default_output: Option<String>,
 }
 
+/// The two save folders that Settings can move.
+#[derive(Clone, Copy, PartialEq)]
+enum Folder {
+    Recordings,
+    Screenshots,
+}
+
 enum Event {
-    Saved(PathBuf),
+    Saved {
+        path: PathBuf,
+        /// The folder chosen in Settings, when the save could not go there.
+        instead_of: Option<PathBuf>,
+    },
     Failed(String),
     PermissionChanged,
+    FolderChosen(Folder, PathBuf),
 }
 
 struct Toast {
@@ -144,13 +156,26 @@ pub struct App {
     awake: Option<crate::power::Awake>,
     /// Shape the picture had when the current recording began.
     rec_aspect: Option<f32>,
+    /// The chosen folder the current recording could not be written to.
+    rec_instead_of: Option<PathBuf>,
     monitor_error: Option<String>,
     level: f32,
 
     recorder: Arc<Recorder>,
-    /// The microphone, open only while a recording wants it.
+    /// The microphone, open while a recording mixes it in or the settings
+    /// panel shows its level.
     mic: Option<audio::Mic>,
+    /// The device `mic` was opened for, or the last one that failed to open.
+    mic_for: Option<String>,
+    mic_error: Option<String>,
+    /// True while the current recording is the one holding `mic` open.
+    rec_has_mic: bool,
+    mic_level: f32,
     mic_gain: Arc<std::sync::atomic::AtomicU32>,
+    /// Microphone access, cached like `permission`.
+    mic_access: std::cell::Cell<(Permission, Instant)>,
+    /// Access was asked for from the settings panel; once is enough.
+    mic_asked: bool,
     events_tx: Sender<Event>,
     events_rx: Receiver<Event>,
     toast: Option<Toast>,
@@ -175,6 +200,12 @@ pub struct App {
     test_step: u8,
     test_clicks: usize,
     test_extra: Duration,
+    /// When the test recording began, for `--pause`.
+    test_rec_began: Option<Instant>,
+    /// Test hook (`--settings-scroll N`): how far down the settings panel is scrolled.
+    test_scroll: Option<f32>,
+    /// Test hook (`--mic-meter`): the highest level the microphone meter reached.
+    test_mic_peak: f32,
 }
 
 impl App {
@@ -239,10 +270,17 @@ impl App {
             monitor_key: None,
             awake: None,
             rec_aspect: None,
+            rec_instead_of: None,
             monitor_error: None,
             level: 0.0,
             recorder,
             mic: None,
+            mic_for: None,
+            mic_error: None,
+            rec_has_mic: false,
+            mic_level: 0.0,
+            mic_access: std::cell::Cell::new((capture::microphone_permission(), Instant::now())),
+            mic_asked: false,
             mic_gain: Arc::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits())),
             events_tx,
             events_rx,
@@ -262,6 +300,9 @@ impl App {
             test_step: 0,
             test_clicks: 0,
             test_extra: Duration::ZERO,
+            test_rec_began: None,
+            test_scroll: None,
+            test_mic_peak: 0.0,
         };
         if app.apply_test_args() {
             return app;
@@ -338,7 +379,12 @@ impl App {
     }
 
     fn notify(&mut self, text: impl Into<String>, path: Option<PathBuf>, error: bool) {
-        self.toast = Some(Toast { text: text.into(), path, error, at: Instant::now() });
+        let text = text.into();
+        if self.ephemeral {
+            // Test runs cannot see the window, so they print what it said.
+            println!("notice: {}", text.replace('\n', " "));
+        }
+        self.toast = Some(Toast { text, path, error, at: Instant::now() });
     }
 
     fn set_effect(&mut self, effect: Effect) {
@@ -379,7 +425,7 @@ impl App {
                 Command::Screenshot if self.main_active.is_some() => self.take_screenshot(ctx),
                 Command::Record if self.main_active.is_some() => self.toggle_recording(ctx),
                 Command::Screenshot | Command::Record => {}
-                Command::ShowRecordings => saving::show_recordings(),
+                Command::ShowRecordings => saving::show_recordings(self.settings.recordings_dir.as_deref()),
                 Command::Fullscreen => self.toggle_fullscreen(ctx),
                 Command::FullscreenOn(display) => self.settings.fullscreen_display = display,
                 Command::Stats => self.toggle_stats(),
@@ -415,14 +461,23 @@ impl App {
         }
         while let Ok(event) = self.events_rx.try_recv() {
             match event {
-                Event::Saved(path) => {
+                Event::Saved { path, instead_of } => {
                     if self.ephemeral {
                         // Test runs report where their output went.
                         println!("saved {}", path.display());
                     }
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    self.notify(format!("Saved {name}"), Some(path), false);
+                    match instead_of {
+                        Some(lost) => {
+                            let lost = settings::display_path(&lost);
+                            let text = format!("Saved {name} in the default folder.\n{lost} is not available.");
+                            self.notify(text, Some(path), true);
+                        }
+                        None => self.notify(format!("Saved {name}"), Some(path), false),
+                    }
                 }
+                Event::FolderChosen(Folder::Recordings, path) => self.settings.recordings_dir = Some(path),
+                Event::FolderChosen(Folder::Screenshots, path) => self.settings.screenshots_dir = Some(path),
                 Event::Failed(e) => self.notify(e, None, true),
                 Event::PermissionChanged => {
                     self.permission.set((capture::camera_permission(), Instant::now()));
@@ -475,6 +530,14 @@ impl App {
 
         let peak = self.audio_shared.take_peak();
         self.level = peak.max(self.level * 0.85);
+        match &self.mic {
+            Some(mic) => self.mic_level = mic.take_peak().max(self.mic_level * 0.85),
+            None => self.mic_level = 0.0,
+        }
+        if self.settings_open && self.mic.is_some() {
+            // Keeps the meter moving on the idle screen, where nothing else repaints.
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
 
         if !self.ephemeral && self.settings != self.saved && self.saved_at.elapsed() > Duration::from_secs(1) {
             self.settings.save();
@@ -523,6 +586,9 @@ impl App {
         }
         if pressed(Key::R) || pressed(Key::Space) {
             self.toggle_recording(ctx);
+        }
+        if pressed(Key::K) {
+            self.toggle_pause();
         }
         if pressed(Key::M) {
             self.settings.mirror = !self.settings.mirror;
@@ -655,6 +721,12 @@ fn panel_frame(alpha: f32) -> egui::Frame {
         .stroke(Stroke::new(1.0, BORDER.gamma_multiply(alpha)))
         .corner_radius(CornerRadius::same(14))
         .inner_margin(egui::Margin::symmetric(10, 8))
+}
+
+/// A level meter's bar: the left `level` (0..1) of `rect`.
+fn level_bar(painter: &egui::Painter, rect: Rect, level: f32) {
+    let bar = Rect::from_min_size(rect.min, vec2(rect.width() * level.clamp(0.0, 1.0), rect.height()));
+    painter.rect_filled(bar, 1.0, TEAL);
 }
 
 fn tool(ui: &mut egui::Ui, glyph: &str, tip: &str, active: bool, tint: Color32) -> egui::Response {

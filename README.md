@@ -45,10 +45,25 @@ Certificates, add "Apple Development". Check with
   follows a capture card's sound, never a microphone; picking an input by
   hand in Settings overrides that.
 - Recordings are the source feed at source resolution and frame rate: H.264
-  up to 1440p60 and 1080p120, HEVC for 1440p120 and 4K (Settings, Recording, Codec forces either), AAC audio. The webcam inset is drawn into the
+  up to 1440p60 and 1080p120, HEVC for 1440p120 and 4K (Settings, Recording,
+  Codec forces either), AAC audio. Settings, Recording, Quality sets the
+  video bitrate: Standard (15 Mbps at 1080p60, 40 Mbps at 4K60), High at 1.5
+  times that, Compact at 0.6 times. The webcam inset is drawn into the
   recording where it sits on screen, and a microphone can be mixed over the
-  game sound (Settings, Audio, Microphone). Effects, picture adjustments and
-  mirror are not baked into recordings. Screenshots include everything.
+  game sound (Settings, Audio, Microphone). While the settings panel is open
+  a meter under the picker shows the microphone's level after its gain, so
+  a silent one is caught before recording; the microphone is closed again
+  when the panel closes. Effects, picture adjustments and mirror are not
+  baked into recordings. Screenshots include everything.
+- A recording can be paused and resumed (K, or the button beside Record).
+  Only the file waits: the picture and the sound stay live. The paused
+  stretch is left out of both tracks at the same instant, so the file plays
+  straight through with sound and picture still together.
+- Saves recordings to `~/Movies/Genki Arcade` and screenshots to
+  `~/Pictures/Genki Arcade`, or to folders chosen in Settings, Folders. If a
+  chosen folder is missing or cannot be written to when a save starts (a
+  drive that was unplugged), the save goes to the default folder and a
+  notice says so.
 - Shows a picture at a shape other than the card's 16:9 (Settings, Shape).
   See "Ultrawide" below.
 
@@ -81,8 +96,9 @@ picture shows with bars at the sides; nothing is cropped.
 | F | Fullscreen (Esc leaves) |
 | , | Settings |
 | I | Stats overlay |
-| S | Screenshot to `~/Pictures/Genki Arcade` |
-| R or Space | Start or stop recording to `~/Movies/Genki Arcade` |
+| S | Screenshot to `~/Pictures/Genki Arcade`, or the folder set in Settings |
+| R or Space | Start or stop recording to `~/Movies/Genki Arcade`, or the folder set in Settings |
+| K | Pause or resume the recording |
 | A | Audio on or off |
 | Up / Down | Volume |
 | M | Mirror |
@@ -129,6 +145,7 @@ These run headless and exit.
         [--levels full|limited|twice] [--matrix 601|709] [--effect crt|sharpen]
         [--describe]
     arcade --record out.mp4 [--mode ...] [--seconds N] [--mic NAME] [--aspect 43:18]
+        [--codec h264|hevc] [--quality compact|high] [--pause 5:5,12:1]
     arcade --audio-test shadowcast        # run the monitor and print buffer stats
     arcade --latency [--mode ...] [--samples N]   # time a flash through the card; needs
                                           # this Mac's video output cabled into it
@@ -138,10 +155,13 @@ hook (`git config core.hooksPath .githooks`) and CI run the same script. CI runs
 it for pull requests and pushes to main that touch `native/`.
 `docs/verifying.md` covers testing against a real card, including the
 `--ui-shot` flags that drive the actual window. `ARCADE_DATA_DIR` moves
-settings, screenshots and recordings under one directory.
+settings, screenshots and recordings under one directory, and overrides the
+folders chosen in Settings.
 
 `cargo test` covers mode selection, the colour maths, the resampler, the
-recording level fix and the inset's colour conversion and placement.
+recording level fix, the bitrate at each quality, where a pause cuts the
+picture and the sound, the order save folders resolve in, and the inset's
+colour conversion and placement.
 
 ## Layout
 
@@ -156,6 +176,7 @@ recording level fix and the inset's colour conversion and placement.
                      stats), settings_panel.rs, menu.rs (the menu bar), displays.rs (the
                      fullscreen display), test_hook.rs
     src/power.rs     keeps the display awake while live
+    src/folder.rs    the system folder chooser
     src/settings.rs  persisted settings
     src/selftest.rs  the diagnostics above
     src/latency.rs   the loopback latency test

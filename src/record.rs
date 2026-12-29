@@ -4,10 +4,17 @@
 //! sample buffers, so the file carries the device's frames and timestamps
 //! with no trip through the screen. Audio comes from the same session and
 //! shares its clock, which keeps sound and picture locked.
+//!
+//! A pause leaves a stretch of that clock out of the file. Both tracks are
+//! cut at the same two instants (the first frame not written and the first
+//! frame written again) and everything after is moved earlier by the length
+//! of the cut, so the file plays straight through with the tracks still
+//! locked. See `Timeline`.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::ptr::NonNull;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -30,8 +37,8 @@ use objc2_core_audio_types::{
     kAudioFormatFlagIsBigEndian, kAudioFormatFlagIsFloat, kAudioFormatFlagIsNonInterleaved, kAudioFormatLinearPCM,
     kAudioFormatMPEG4AAC,
 };
-use objc2_core_foundation::CFRetained;
-use objc2_core_media::{CMAudioFormatDescriptionGetStreamBasicDescription, CMSampleBuffer, CMTime};
+use objc2_core_foundation::{CFRange, CFRetained};
+use objc2_core_media::{CMAudioFormatDescriptionGetStreamBasicDescription, CMSampleBuffer, CMSampleTimingInfo, CMTime};
 use objc2_core_video::{
     kCVPixelBufferHeightKey, kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey, CVPixelBuffer,
     CVPixelBufferGetBaseAddress, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRow,
@@ -44,7 +51,7 @@ use parking_lot::Mutex;
 use crate::audio::MicSource;
 use crate::capture::{ColorMatrix, Locked, PixelLayout, SampleTap};
 use crate::inset::{self, InsetFeed, InsetSpec, Want};
-use crate::settings::{Codec, LevelsMode};
+use crate::settings::{Codec, LevelsMode, Quality};
 
 struct Writer {
     writer: Retained<AVAssetWriter>,
@@ -55,9 +62,125 @@ struct Writer {
     audio: Option<Retained<AVAssetWriterInput>>,
     mic: Option<MicSource>,
     start: CMTime,
-    /// Time of the newest picture written, in seconds.
+    /// Time of the newest picture written, in seconds on the capture clock.
     last_video: f64,
+    /// Which stretches of the capture clock are in the file.
+    timeline: Timeline,
+    /// Time of the newest picture seen, written or not.
+    seen_video: f64,
+    /// Sound waiting for the picture to pass it. See `hold`.
+    held: VecDeque<CFRetained<CMSampleBuffer>>,
     path: PathBuf,
+}
+
+/// One stretch of a recording between pauses.
+#[derive(Clone, Copy)]
+struct Span {
+    /// Where it begins and ends on the capture clock, in seconds. The end
+    /// is infinite until a pause sets it.
+    from: f64,
+    to: f64,
+    /// Paused time before it: how much earlier its samples sit in the file.
+    cut: CMTime,
+}
+
+/// The stretches of the capture clock a recording keeps. Pictures and sound
+/// are both placed by it, which is what holds them together across a pause:
+/// a frame or a sample is in the file if its time falls inside a span, and
+/// is moved earlier by that span's `cut`.
+///
+/// Sound reaches the recorder a little after the picture it belongs to, so
+/// by the time a block arrives the recording may have been paused, or
+/// paused and resumed. The spans are kept so that the block is still cut
+/// where the picture was.
+struct Timeline {
+    spans: Vec<Span>,
+    /// Time of the first frame left out, while paused.
+    paused_at: Option<CMTime>,
+}
+
+/// Part of a block of sound that belongs in the file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Piece {
+    first: usize,
+    count: usize,
+    /// Index of the span it falls in.
+    span: usize,
+}
+
+impl Timeline {
+    fn new(start: CMTime) -> Self {
+        // Room for a few pauses up front, so the capture queue rarely allocates for one.
+        let mut spans = Vec::with_capacity(16);
+        // SAFETY: reading a plain time value and a constant the framework never changes.
+        let (from, cut) = unsafe { (start.seconds(), objc2_core_media::kCMTimeZero) };
+        spans.push(Span { from, to: f64::INFINITY, cut });
+        Self { spans, paused_at: None }
+    }
+
+    fn last(&self) -> Span {
+        self.spans[self.spans.len() - 1]
+    }
+
+    fn paused(&self) -> bool {
+        self.paused_at.is_some()
+    }
+
+    /// Stop keeping at `at`, the time of the first frame left out.
+    fn pause(&mut self, at: CMTime) {
+        if self.paused_at.is_none() {
+            let last = self.spans.len() - 1;
+            // SAFETY: reading a plain time value.
+            self.spans[last].to = unsafe { at.seconds() };
+            self.paused_at = Some(at);
+        }
+    }
+
+    /// Keep again from `at`, the time of the first frame written after the
+    /// pause. Returns how much was left out, in seconds.
+    fn resume(&mut self, at: CMTime) -> f64 {
+        let Some(paused_at) = self.paused_at.take() else {
+            return 0.0;
+        };
+        // SAFETY: arithmetic on plain time values from one clock.
+        let (from, left_out) = unsafe { (at.seconds(), at.subtract(paused_at)) };
+        // SAFETY: as above.
+        let cut = unsafe { self.last().cut.add(left_out) };
+        self.spans.push(Span { from, to: f64::INFINITY, cut });
+        // SAFETY: reading a plain time value.
+        unsafe { left_out.seconds() }
+    }
+
+    /// Where a frame taken at `pts` goes in the file.
+    fn place(&self, pts: CMTime) -> CMTime {
+        let cut = self.last().cut;
+        if cut.value == 0 {
+            return pts;
+        }
+        // SAFETY: arithmetic on plain time values from one clock.
+        unsafe { pts.subtract(cut) }
+    }
+
+    /// The parts of a block of `samples` at `rate`, starting at `starts`,
+    /// that fall inside spans. Edges round the same way at both ends of a
+    /// pause, so what is cut from the sound is the length of the pause to
+    /// within a sample.
+    fn pieces(&self, starts: f64, samples: usize, rate: f64, mut each: impl FnMut(Piece)) {
+        let index = |time: f64| (((time - starts) * rate - 1e-6).ceil().max(0.0) as usize).min(samples);
+        let ends = starts + samples as f64 / rate;
+        // The newest span is nearly always the one, so look from that end,
+        // then hand the pieces over oldest first: the file wants its sound in order.
+        let first = self.spans.iter().rposition(|s| s.to <= starts).map_or(0, |i| i + 1);
+        for (span, s) in self.spans.iter().enumerate().skip(first) {
+            if s.from >= ends {
+                break;
+            }
+            let (first, end) = (index(s.from), index(s.to));
+            if end > first {
+                each(Piece { first, count: end - first, span });
+            }
+        }
+    }
 }
 
 /// What a recording should hold besides the picture.
@@ -71,6 +194,7 @@ pub struct Options {
     /// Shape the picture is shown at, when not the shape of its pixels.
     pub display_aspect: Option<f64>,
     pub codec: Codec,
+    pub quality: Quality,
 }
 
 // SAFETY: the writer has one user at a time. While recording it sits behind
@@ -101,7 +225,9 @@ type Done = Box<dyn FnOnce(Result<PathBuf, String>) + Send>;
 const AUDIO_CATCH_UP: Duration = Duration::from_millis(1200);
 
 /// Close the file and report how it went.
-fn finish(w: Writer, done: Done, finishing: Arc<std::sync::atomic::AtomicU32>) {
+fn finish(mut w: Writer, done: Done, finishing: Arc<std::sync::atomic::AtomicU32>) {
+    // No more frames will come, so nothing queued has a pause still to wait for.
+    w.release(f64::INFINITY, HELD_BLOCKS);
     // SAFETY: the caller took the writer out of the recorder's state, so nothing else can reach it.
     unsafe {
         if let Some(a) = &w.audio {
@@ -129,26 +255,147 @@ fn finish(w: Writer, done: Done, finishing: Arc<std::sync::atomic::AtomicU32>) {
     }
 }
 
-/// Append a block of capture sound, with the microphone mixed in. Returns
-/// the time the block ends at, or `None` if it was not wanted.
-fn append_audio(w: &mut Writer, sample: &CMSampleBuffer) -> Option<f64> {
-    let input = w.audio.as_ref()?;
-    // SAFETY: plain accessors on a sample buffer that stays alive for this call, and an append to a
-    // live writer input on the only queue that writes audio.
+/// `count` samples of a block of sound from `first`, as a buffer of their own.
+fn slice(sample: &CMSampleBuffer, first: usize, count: usize) -> Option<CFRetained<CMSampleBuffer>> {
+    let range = CFRange { location: first as isize, length: count as isize };
+    let mut out: *mut CMSampleBuffer = std::ptr::null_mut();
+    // SAFETY: `out` is a valid place for the result and the range lies inside the buffer.
+    let status = unsafe { CMSampleBuffer::copy_sample_buffer_for_range(None, sample, range, NonNull::from(&mut out)) };
+    if status != 0 {
+        log::warn!("could not cut a block of sound: {status}");
+    }
+    // SAFETY: on success the call handed back an owned reference, which `CFRetained` takes over.
+    Some(unsafe { CFRetained::from_raw(NonNull::new(out).filter(|_| status == 0)?) })
+}
+
+/// The same sound, `cut` earlier. The samples themselves are shared.
+fn moved_earlier(sample: &CMSampleBuffer, cut: CMTime) -> Option<CFRetained<CMSampleBuffer>> {
+    // SAFETY: reading a constant the framework never changes.
+    let invalid = unsafe { objc2_core_media::kCMTimeInvalid };
+    let mut timing = CMSampleTimingInfo { duration: invalid, presentationTimeStamp: invalid, decodeTimeStamp: invalid };
+    let mut out: *mut CMSampleBuffer = std::ptr::null_mut();
+    // SAFETY: `timing` and `out` are valid places for the results; uncompressed sound has one timing
+    // entry for the whole buffer. On success the copy is an owned reference, which `CFRetained` takes over.
     unsafe {
-        let starts = sample.presentation_time_stamp().seconds();
-        // Sound from before the first picture would open the file with a gap.
-        if starts < w.start.seconds() {
+        if sample.sample_timing_info(0, NonNull::from(&mut timing)) != 0 {
             return None;
         }
-        if let Some(mic) = &mut w.mic {
+        timing.presentationTimeStamp = timing.presentationTimeStamp.subtract(cut);
+        let status = CMSampleBuffer::create_copy_with_new_timing(None, sample, 1, &timing, NonNull::from(&mut out));
+        Some(CFRetained::from_raw(NonNull::new(out).filter(|_| status == 0)?))
+    }
+}
+
+/// How many blocks of sound wait for the picture at most: over half a
+/// second of them, where a few is usual.
+const HELD_BLOCKS: usize = 64;
+
+/// When a block of sound starts and ends on the capture clock, in seconds.
+fn span_of(sample: &CMSampleBuffer) -> (f64, f64) {
+    // SAFETY: plain accessors on a live sample buffer.
+    let (starts, length) = unsafe { (sample.presentation_time_stamp().seconds(), sample.duration().seconds()) };
+    (starts, starts + length)
+}
+
+impl Writer {
+    /// Take in a block of capture sound: mix the microphone into it and
+    /// queue it. Returns the time the block ends at, or `None` when the
+    /// file has no sound.
+    ///
+    /// Nothing is written yet. Sound and picture for the same moment arrive
+    /// in either order, and a pause is only placed once its frame arrives,
+    /// so a block waits in `held` until the picture has passed it. Only
+    /// then is it certain which of its samples the file keeps.
+    fn hold(&mut self, sample: &CMSampleBuffer) -> Option<f64> {
+        self.audio.as_ref()?;
+        let (_, ends) = span_of(sample);
+        // Sound from before the first picture never reaches the file.
+        if ends <= self.timeline.spans[0].from {
+            return Some(ends);
+        }
+        // Mixed on arrival, paused or not, so the microphone keeps its
+        // place against the capture's sound.
+        if let Some(mic) = &mut self.mic {
             mix_microphone(sample, mic);
         }
-        if input.isReadyForMoreMediaData() {
-            input.appendSampleBuffer(sample);
+        if self.held.len() >= HELD_BLOCKS {
+            // The picture has stalled. Place the oldest block as things stand.
+            self.release(f64::INFINITY, 1);
         }
-        Some(starts + sample.duration().seconds())
+        // SAFETY: the reference is live, and retaining it keeps it so for as long as it is queued.
+        self.held.push_back(unsafe { CFRetained::retain(NonNull::from(sample)) });
+        Some(ends)
     }
+
+    /// Write out queued sound that ends at or before `until`, at most `limit` blocks.
+    fn release(&mut self, until: f64, limit: usize) {
+        for _ in 0..limit {
+            if !self.held.front().is_some_and(|block| span_of(block).1 <= until) {
+                return;
+            }
+            if let Some(block) = self.held.pop_front() {
+                self.append_audio(&block);
+            }
+        }
+    }
+
+    /// Append the parts of a block of sound that the recording keeps, each
+    /// moved earlier by the pauses before it.
+    fn append_audio(&self, sample: &CMSampleBuffer) {
+        let Some(input) = self.audio.as_ref() else {
+            return;
+        };
+        let (starts, ends) = span_of(sample);
+        // SAFETY: a plain accessor on a live sample buffer.
+        let samples = unsafe { sample.num_samples() };
+        if samples <= 0 || ends <= starts {
+            return;
+        }
+        let (samples, rate) = (samples as usize, samples as f64 / (ends - starts));
+        self.timeline.pieces(starts, samples, rate, |piece| {
+            let cut = self.timeline.spans[piece.span].cut;
+            let whole = piece.count == samples;
+            // SAFETY: a readiness read and an append on a live writer input, on the only queue that
+            // writes audio. Each buffer appended is alive for the call.
+            unsafe {
+                if !input.isReadyForMoreMediaData() {
+                    return;
+                }
+                // Until the first pause this is every block but the first: appended as it came.
+                if whole && cut.value == 0 {
+                    input.appendSampleBuffer(sample);
+                    return;
+                }
+                let part = if whole { None } else { slice(sample, piece.first, piece.count) };
+                if !whole && part.is_none() {
+                    return;
+                }
+                let part = part.as_deref().unwrap_or(sample);
+                if !whole {
+                    // The edges of a pause, and the first block of the file.
+                    let from = part.presentation_time_stamp().subtract(cut).subtract(self.start).seconds();
+                    log::debug!(
+                        "sound cut: {} samples kept, {from:.5} to {:.5} s",
+                        piece.count,
+                        from + piece.count as f64 / rate
+                    );
+                }
+                if cut.value == 0 {
+                    input.appendSampleBuffer(part);
+                } else if let Some(moved) = moved_earlier(part, cut) {
+                    input.appendSampleBuffer(&moved);
+                }
+            }
+        });
+    }
+}
+
+/// Wall-clock time a recording has run, less its pauses. For the timer on
+/// screen; the file is timed by the capture clock.
+struct Stopwatch {
+    since: Instant,
+    paused: Duration,
+    paused_at: Option<Instant>,
 }
 
 pub struct Recorder {
@@ -156,7 +403,10 @@ pub struct Recorder {
     pub written: std::sync::atomic::AtomicU32,
     pub skipped: std::sync::atomic::AtomicU32,
     state: Mutex<State>,
-    started: Mutex<Option<Instant>>,
+    started: Mutex<Option<Stopwatch>>,
+    /// Asked to pause. Takes effect on the next frame, which is where the
+    /// file is cut.
+    want_paused: AtomicBool,
     levels: Mutex<LevelsMode>,
     inset: Mutex<Option<InsetSpec>>,
     feed: Arc<InsetFeed>,
@@ -209,10 +459,11 @@ fn needs_hevc(w: usize, h: usize, fps: f64) -> bool {
     (w * h) as f64 * fps > 300e6
 }
 
-fn bitrate(w: usize, h: usize, fps: f64, hevc: bool) -> i32 {
+fn bitrate(w: usize, h: usize, fps: f64, hevc: bool, quality: Quality) -> i32 {
     // About 0.12 bits per pixel for H.264 (15 Mbps at 1080p60); HEVC needs
-    // roughly two thirds of that (40 Mbps at 4K60).
-    let per_pixel = if hevc { 0.08 } else { 0.12 };
+    // roughly two thirds of that (40 Mbps at 4K60). The quality setting
+    // scales that, inside the same limits.
+    let per_pixel = if hevc { 0.08 } else { 0.12 } * quality.scale();
     ((w * h) as f64 * fps.clamp(24.0, 120.0) * per_pixel).clamp(4e6, 90e6) as i32
 }
 
@@ -239,7 +490,7 @@ impl Writer {
                 Codec::H264 => false,
                 Codec::Hevc => true,
             };
-            let rate = NSNumber::new_i32(bitrate(w, h, fps, hevc));
+            let rate = NSNumber::new_i32(bitrate(w, h, fps, hevc, options.quality));
             let expected = NSNumber::new_f64(fps);
             let keyframe = NSNumber::new_f64(2.0);
             // No B-frames: the encoder keeps pace with a live source, and
@@ -352,6 +603,11 @@ impl Writer {
                 start,
                 // SAFETY: reading a plain time value.
                 last_video: start.seconds(),
+                timeline: Timeline::new(start),
+                // SAFETY: reading a plain time value.
+                seen_video: start.seconds(),
+                // Full size from the start: the capture queue never grows it.
+                held: VecDeque::with_capacity(HELD_BLOCKS),
                 path,
             })
         }
@@ -400,6 +656,7 @@ impl Recorder {
             skipped: Default::default(),
             state: Mutex::new(State::Idle),
             started: Mutex::new(None),
+            want_paused: AtomicBool::new(false),
             levels: Mutex::new(LevelsMode::Auto),
             inset: Mutex::new(None),
             feed: Arc::new(InsetFeed::default()),
@@ -450,8 +707,32 @@ impl Recorder {
             self.written.store(0, Ordering::Relaxed);
             self.skipped.store(0, Ordering::Relaxed);
             *state = State::Armed { path, options, since: Instant::now() };
-            *self.started.lock() = Some(Instant::now());
+            self.want_paused.store(false, Ordering::Relaxed);
+            *self.started.lock() = Some(Stopwatch { since: Instant::now(), paused: Duration::ZERO, paused_at: None });
         }
+    }
+
+    /// Leave what follows out of the file until `resume`. The live picture
+    /// and sound carry on; only the file waits.
+    pub fn pause(&self) {
+        if let Some(watch) = &mut *self.started.lock() {
+            watch.paused_at.get_or_insert_with(Instant::now);
+            self.want_paused.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub fn resume(&self) {
+        if let Some(watch) = &mut *self.started.lock() {
+            if let Some(at) = watch.paused_at.take() {
+                watch.paused += at.elapsed();
+            }
+            self.want_paused.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// True while a recording is paused.
+    pub fn paused(&self) -> bool {
+        self.started.lock().as_ref().is_some_and(|watch| watch.paused_at.is_some())
     }
 
     /// Finish the file. `done` runs once it is playable, or with the reason
@@ -519,9 +800,12 @@ impl Recorder {
         }
     }
 
-    /// Time since recording began, while recording.
+    /// Time recorded so far, while recording. Pauses are not counted.
     pub fn elapsed(&self) -> Option<Duration> {
-        self.started.lock().map(|t| t.elapsed())
+        let started = self.started.lock();
+        let watch = started.as_ref()?;
+        let until = watch.paused_at.unwrap_or_else(Instant::now);
+        Some(until.duration_since(watch.since).saturating_sub(watch.paused))
     }
 
     /// Why a recording stopped on its own: the file would not open, or a
@@ -731,6 +1015,21 @@ impl SampleTap for Recorder {
         let State::Writing(w) = &mut *state else {
             return false;
         };
+        // SAFETY: reading a plain time value.
+        w.seen_video = unsafe { pts.seconds() };
+
+        // A pause begins and ends on a frame, so the sound can be cut at
+        // the same two instants. See `Timeline`.
+        let paused = self.want_paused.load(Ordering::Relaxed);
+        if paused && !w.timeline.paused() {
+            w.timeline.pause(pts);
+        } else if !paused && w.timeline.paused() {
+            log::info!("recording resumed, {:.4} s left out", w.timeline.resume(pts));
+        }
+        if paused {
+            // Nothing is written, so nothing is edited either.
+            return false;
+        }
 
         let fix = match *self.levels.lock() {
             LevelsMode::Standard => false,
@@ -752,7 +1051,7 @@ impl SampleTap for Recorder {
         let composed = self.with_inset(w, &buf);
         let frame: &CVPixelBuffer = composed.as_deref().unwrap_or(&buf);
         // SAFETY: a live pixel buffer appended to a live adaptor, on the only queue that writes video.
-        if unsafe { w.adaptor.appendPixelBuffer_withPresentationTime(frame, pts) } {
+        if unsafe { w.adaptor.appendPixelBuffer_withPresentationTime(frame, w.timeline.place(pts)) } {
             // SAFETY: reading a plain time value.
             w.last_video = unsafe { pts.seconds() };
             self.written.fetch_add(1, Ordering::Relaxed);
@@ -777,11 +1076,15 @@ impl SampleTap for Recorder {
                 }
             },
             State::Writing(w) => {
-                append_audio(w, sample);
+                w.hold(sample);
+                w.release(w.seen_video, HELD_BLOCKS);
             }
             State::Draining { writer, .. } => {
+                // No more frames are coming, so nothing has to wait.
+                let ends = writer.hold(sample);
+                writer.release(f64::INFINITY, HELD_BLOCKS);
                 // The sound has reached the last picture: the file is whole.
-                let caught_up = append_audio(writer, sample).is_some_and(|ends| ends >= writer.last_video);
+                let caught_up = ends.is_some_and(|ends| ends >= writer.last_video);
                 if caught_up {
                     self.finish_draining(&mut state);
                 }
@@ -793,6 +1096,184 @@ impl SampleTap for Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quality_scales_the_bitrate() {
+        // Standard is the rate recordings had before the setting existed.
+        assert_eq!(bitrate(1920, 1080, 60.0, false, Quality::Standard), 14_929_920);
+        assert_eq!(bitrate(3840, 2160, 60.0, true, Quality::Standard), 39_813_120);
+        for (w, h, fps, hevc) in [(1920, 1080, 60.0, false), (2560, 1440, 120.0, true), (3840, 2160, 60.0, true)] {
+            let standard = bitrate(w, h, fps, hevc, Quality::Standard) as f64;
+            let ratio = |q| bitrate(w, h, fps, hevc, q) as f64 / standard;
+            assert!((ratio(Quality::High) - 1.5).abs() < 1e-6, "{w}x{h} high");
+            assert!((ratio(Quality::Compact) - 0.6).abs() < 1e-6, "{w}x{h} compact");
+        }
+        // The limits hold at every quality: 4K60 H.264 on High would ask
+        // for 90 Mbps and a small picture on Compact for under 4.
+        assert_eq!(bitrate(3840, 2160, 120.0, false, Quality::High), 90_000_000);
+        assert_eq!(bitrate(640, 480, 30.0, false, Quality::Compact), 4_000_000);
+    }
+
+    /// Encodes five seconds of 1080p60 noise at each quality and checks the
+    /// files come out near 0.6 : 1 : 1.5. Needs the hardware encoder, so it
+    /// is not part of the ordinary run:
+    /// `cargo test --release -- --ignored --nocapture quality_reaches_the_file`.
+    #[test]
+    #[ignore]
+    fn quality_reaches_the_file() {
+        let (w, h, fps, frames) = (1920usize, 1080usize, 60.0, 300);
+        let format = u32::from_be_bytes(*b"420v");
+        let encode = |quality: Quality| -> f64 {
+            let path = std::env::temp_dir().join(format!("arcade-quality-{}-{quality:?}.mp4", std::process::id()));
+            let _ = std::fs::remove_file(&path);
+            let options = Options { fps, quality, codec: Codec::H264, ..Default::default() };
+            // SAFETY: reading a constant the framework never changes.
+            let zero = unsafe { objc2_core_media::kCMTimeZero };
+            let writer = Writer::open(path.clone(), w, h, format, options, None, Some(zero)).expect("writer opens");
+            let mut seed = 0x2545_f491_4f6c_dd1du64;
+            for i in 0..frames {
+                // SAFETY: this thread is the writer's only user. Each buffer comes fresh from the pool,
+                // is locked while its planes are filled within their strides, and is appended once.
+                unsafe {
+                    let pool = writer.adaptor.pixelBufferPool().expect("pool");
+                    let mut out = std::ptr::null_mut();
+                    CVPixelBufferPool::create_pixel_buffer(None, &pool, NonNull::from(&mut out));
+                    let frame = CFRetained::from_raw(NonNull::new(out).expect("buffer"));
+                    {
+                        let _lock = Locked::write(&frame).expect("lock");
+                        for plane in 0..2 {
+                            let stride = CVPixelBufferGetBytesPerRowOfPlane(&frame, plane);
+                            let rows = CVPixelBufferGetHeightOfPlane(&frame, plane);
+                            let base = CVPixelBufferGetBaseAddressOfPlane(&frame, plane) as *mut u8;
+                            for y in 0..rows {
+                                for v in std::slice::from_raw_parts_mut(base.add(y * stride), w) {
+                                    seed ^= seed << 13;
+                                    seed ^= seed >> 7;
+                                    seed ^= seed << 17;
+                                    // Light noise over a mid grey: busy enough that the encoder spends
+                                    // every bit it is allowed.
+                                    *v = 120 + (seed >> 60) as u8;
+                                }
+                            }
+                        }
+                    }
+                    while !writer.video.isReadyForMoreMediaData() {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    assert!(writer.adaptor.appendPixelBuffer_withPresentationTime(&frame, CMTime::new(i, 60)));
+                    if i + 1 == frames {
+                        writer.video.markAsFinished();
+                    }
+                }
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let done: Done = Box::new(move |r| drop(tx.send(r)));
+            finish(writer, done, Arc::new(std::sync::atomic::AtomicU32::new(1)));
+            rx.recv_timeout(Duration::from_secs(20)).expect("finished").expect("file is whole");
+            let bits = std::fs::metadata(&path).expect("file").len() as f64 * 8.0;
+            let _ = std::fs::remove_file(&path);
+            bits / (frames as f64 / fps)
+        };
+        let rates = Quality::ALL.map(|q| (q, encode(q)));
+        let standard = rates[1].1;
+        for (q, rate) in rates {
+            let asked = bitrate(w, h, fps, false, q) as f64;
+            println!("{q:?}: {:.2} Mbps, asked {:.2}, {:.2} of Standard", rate / 1e6, asked / 1e6, rate / standard);
+            assert!((rate / asked - 1.0).abs() < 0.2, "{q:?} came out at {rate}, asked {asked}");
+        }
+    }
+
+    fn seconds(s: f64) -> CMTime {
+        // SAFETY: making a plain time value.
+        unsafe { CMTime::with_seconds(s, 1_000_000) }
+    }
+
+    fn pieces_of(t: &Timeline, starts: f64, samples: usize) -> Vec<Piece> {
+        let mut all = Vec::new();
+        t.pieces(starts, samples, 48_000.0, |p| all.push(p));
+        all
+    }
+
+    #[test]
+    fn a_pause_moves_later_frames_earlier_by_its_length() {
+        let mut t = Timeline::new(seconds(100.0));
+        assert!(!t.paused());
+        // Until a pause, times pass through untouched.
+        let (placed, given) = (t.place(seconds(104.0)), seconds(104.0));
+        assert_eq!({ placed.value }, { given.value });
+        t.pause(seconds(105.0));
+        assert!(t.paused());
+        t.resume(seconds(110.0));
+        assert!(!t.paused());
+        // The first frame after the pause lands where the first one left out would have.
+        // SAFETY: reading plain time values.
+        let at = |s: f64| unsafe { t.place(seconds(s)).seconds() };
+        assert!((at(110.0) - 105.0).abs() < 1e-9);
+        // A second pause adds to the first.
+        t.pause(seconds(112.0));
+        t.resume(seconds(112.5));
+        // SAFETY: reading plain time values.
+        let at = |s: f64| unsafe { t.place(seconds(s)).seconds() };
+        assert!((at(112.5) - 107.0).abs() < 1e-9);
+        assert!((at(120.0) - 114.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sound_is_cut_where_the_picture_was() {
+        let block = 480; // 10 ms at 48 kHz
+        let mut t = Timeline::new(seconds(100.0));
+        let whole = |span| vec![Piece { first: 0, count: block, span }];
+        // Before the first picture: nothing, then the part from the first picture on.
+        assert_eq!(pieces_of(&t, 99.98, block), vec![]);
+        assert_eq!(pieces_of(&t, 99.995, block), vec![Piece { first: 240, count: 240, span: 0 }]);
+        assert_eq!(pieces_of(&t, 100.0, block), whole(0));
+        assert_eq!(pieces_of(&t, 103.0, block), whole(0));
+
+        // Paused at 105.0025: a block across that instant keeps its first quarter.
+        t.pause(seconds(105.0025));
+        assert_eq!(pieces_of(&t, 104.99, block), whole(0));
+        assert_eq!(pieces_of(&t, 105.0, block), vec![Piece { first: 0, count: 120, span: 0 }]);
+        assert_eq!(pieces_of(&t, 105.01, block), vec![]);
+        assert_eq!(pieces_of(&t, 107.0, block), vec![]);
+
+        // Resumed at 110.005: a block across that instant keeps its second half.
+        t.resume(seconds(110.005));
+        assert_eq!(pieces_of(&t, 109.99, block), vec![]);
+        assert_eq!(pieces_of(&t, 110.0, block), vec![Piece { first: 240, count: 240, span: 1 }]);
+        assert_eq!(pieces_of(&t, 110.01, block), whole(1));
+        // Sound from before the pause that turns up late is still kept, and still cut there.
+        assert_eq!(pieces_of(&t, 104.99, block), whole(0));
+        assert_eq!(pieces_of(&t, 105.0, block), vec![Piece { first: 0, count: 120, span: 0 }]);
+
+        // A pause shorter than a block takes a bite out of the middle.
+        t.pause(seconds(112.002));
+        t.resume(seconds(112.006));
+        assert_eq!(
+            pieces_of(&t, 112.0, block),
+            vec![Piece { first: 0, count: 96, span: 1 }, Piece { first: 288, count: 192, span: 2 }]
+        );
+    }
+
+    #[test]
+    fn the_sound_cut_is_as_long_as_the_pause() {
+        // Whatever the block size and wherever the edges fall, the samples
+        // kept on either side of a pause add up to the time recorded.
+        for (block, pause, resume) in
+            [(480usize, 105.00317, 110.00761), (1024, 102.5, 103.25), (441, 101.0001, 109.9999)]
+        {
+            let rate = 48_000.0;
+            let mut t = Timeline::new(seconds(100.0));
+            t.pause(seconds(pause));
+            t.resume(seconds(resume));
+            let mut kept = 0usize;
+            let blocks = (15.0 * rate / block as f64) as usize;
+            for i in 0..blocks {
+                t.pieces(100.0 + (i * block) as f64 / rate, block, rate, |p| kept += p.count);
+            }
+            let recorded = (blocks * block) as f64 / rate - (resume - pause);
+            assert!((kept as f64 / rate - recorded).abs() <= 1.5 / rate, "block {block}: kept {kept}");
+        }
+    }
 
     #[test]
     fn expansion_restores_device_code_values() {
@@ -820,9 +1301,10 @@ mod tests {
 
     #[test]
     fn bitrate_scales_with_the_picture() {
-        assert!((14_000_000..17_000_000).contains(&bitrate(1920, 1080, 60.0, false)));
-        assert!(bitrate(3840, 2160, 60.0, true) > bitrate(1920, 1080, 60.0, false));
-        assert!(bitrate(3840, 2160, 60.0, false) <= 90_000_000);
+        let standard = |w, h, fps, hevc| bitrate(w, h, fps, hevc, Quality::Standard);
+        assert!((14_000_000..17_000_000).contains(&standard(1920, 1080, 60.0, false)));
+        assert!(standard(3840, 2160, 60.0, true) > standard(1920, 1080, 60.0, false));
+        assert!(standard(3840, 2160, 60.0, false) <= 90_000_000);
         assert!(needs_hevc(3840, 2160, 60.0) && needs_hevc(2560, 1440, 120.0));
         assert!(!needs_hevc(2560, 1440, 60.0) && !needs_hevc(1920, 1080, 120.0));
     }

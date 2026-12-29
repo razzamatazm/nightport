@@ -150,14 +150,26 @@ impl App {
                 panel_frame(alpha).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let recording = self.recorder.elapsed();
+                        let paused = self.recorder.paused();
                         let (dot, label) = match (state, recording) {
-                            (_, Some(t)) => (CORAL, format!("REC {:02}:{:02}", t.as_secs() / 60, t.as_secs() % 60)),
+                            (_, Some(t)) => {
+                                let word = if paused { "PAUSED" } else { "REC" };
+                                (CORAL, format!("{word} {:02}:{:02}", t.as_secs() / 60, t.as_secs() % 60))
+                            }
                             (CaptureState::Running(_), _) => (TEAL, "LIVE".into()),
                             (CaptureState::Starting, _) => (MUTED, "STARTING".into()),
                             _ => (MUTED, "IDLE".into()),
                         };
                         let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                        ui.painter().circle_filled(r.center(), 4.0, dot);
+                        if paused {
+                            // Two bars in place of the dot.
+                            for x in [-2.5, 2.5] {
+                                let bar = Rect::from_center_size(r.center() + vec2(x, 0.0), vec2(2.5, 8.0));
+                                ui.painter().rect_filled(bar, 0.5, dot);
+                            }
+                        } else {
+                            ui.painter().circle_filled(r.center(), 4.0, dot);
+                        }
                         ui.label(RichText::new(label).size(12.0).strong().color(FG));
                         if let CaptureState::Running(n) = state {
                             let name = self.main_device().map(|d| d.name.clone()).unwrap_or_default();
@@ -210,11 +222,11 @@ impl App {
                             if on && live {
                                 // Thin level meter under the icon: proof that sound is arriving.
                                 let r = resp.rect;
-                                let bar = Rect::from_min_size(
+                                let track = Rect::from_min_size(
                                     egui::pos2(r.left() + 8.0, r.bottom() - 5.0),
-                                    vec2((r.width() - 16.0) * self.level.clamp(0.0, 1.0), 2.0),
+                                    vec2(r.width() - 16.0, 2.0),
                                 );
-                                ui.painter().rect_filled(bar, 1.0, TEAL);
+                                level_bar(ui.painter(), track, self.level);
                             }
                             if resp.clicked() {
                                 self.settings.audio_on = !on;
@@ -240,6 +252,17 @@ impl App {
                             let glyph = if recording { icon::STOP_CIRCLE } else { icon::RECORD };
                             if tool(ui, glyph, "Record  R / Space", recording, CORAL).clicked() {
                                 self.toggle_recording(ctx);
+                            }
+                            if recording {
+                                let paused = self.recorder.paused();
+                                let (glyph, tip) = if paused {
+                                    (icon::PLAY, "Resume recording  K")
+                                } else {
+                                    (icon::PAUSE, "Pause recording  K")
+                                };
+                                if tool(ui, glyph, tip, paused, CORAL).clicked() {
+                                    self.toggle_pause();
+                                }
                             }
                             ui.add_space(6.0);
                             if tool(ui, icon::PICTURE_IN_PICTURE, "Webcam inset  P", self.settings.pip_on, TEAL)
