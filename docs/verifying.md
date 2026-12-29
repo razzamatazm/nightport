@@ -38,9 +38,13 @@ printed as `saved PATH`.
 | `--h264`, `--hevc` | Force the recording codec (the Codec setting). |
 | `--settings`, `--stats`, `--idle` | Settings panel open, stats overlay on, do not start capture. |
 | `--crt`, `--sharpen` | Effect. |
+| `--menu-dump` | Print the menu bar as built: every title, shortcut, check mark and disabled item. |
+| `--menu-click PATH` | Choose a menu item as a click would, for example `"View>Stats Overlay"`. The application menu is `App`. Repeatable; they run 300 ms apart from the first second. |
 
-Mouse and keyboard input cannot be driven this way. Say so when a change
-depends on it.
+Mouse and keyboard input cannot be driven this way, and the saved picture is
+the window, not the menu bar. `--menu-click` runs an item's action without
+opening the menu, so it does not prove a shortcut reaches the item. Say so
+when a change depends on any of these.
 
 Measured on a ShadowCast 3 with a PS5 source, ten-second recordings:
 

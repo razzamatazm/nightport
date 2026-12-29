@@ -201,7 +201,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         if tool(ui, icon::GEAR_SIX, "Settings  ,", self.settings_open, TEAL).clicked() {
-                            self.settings_open = !self.settings_open;
+                            self.toggle_settings();
                         }
                         ui.add_enabled_ui(live, |ui| {
                             let on = self.settings.audio_on;
@@ -248,7 +248,7 @@ impl App {
                                 self.settings.pip_on = !self.settings.pip_on;
                             }
                             if tool(ui, icon::CHART_LINE, "Signal info  I", self.settings.show_stats, TEAL).clicked() {
-                                self.settings.show_stats = !self.settings.show_stats;
+                                self.toggle_stats();
                             }
                             let glyph = if self.fullscreen { icon::CORNERS_IN } else { icon::CORNERS_OUT };
                             if tool(ui, glyph, "Fullscreen  F", self.fullscreen, TEAL).clicked() {

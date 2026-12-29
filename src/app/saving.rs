@@ -2,6 +2,13 @@
 
 use super::*;
 
+/// Open the recordings folder in Finder.
+pub(super) fn show_recordings() {
+    let dir = settings::movies_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::process::Command::new("open").arg(dir).spawn();
+}
+
 impl App {
     /// Shape the picture is being shown at, when that is not the shape of
     /// its pixels.

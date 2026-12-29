@@ -17,6 +17,7 @@ use crate::record::{self, Recorder};
 use crate::settings::{self, Aspect, InsetShape, LevelsMode, Settings};
 use crate::video::{self, Effect, Gpu, Inset, Levels, Look, Source};
 
+mod menu;
 mod overlay;
 mod saving;
 mod session;
@@ -153,6 +154,7 @@ pub struct App {
     events_rx: Receiver<Event>,
     toast: Option<Toast>,
 
+    menu: menu::MenuBar,
     settings_open: bool,
     fullscreen: bool,
     last_activity: Instant,
@@ -168,6 +170,7 @@ pub struct App {
     /// Set for test runs: settings are not written back.
     ephemeral: bool,
     test_step: u8,
+    test_clicks: usize,
     test_extra: Duration,
 }
 
@@ -241,6 +244,7 @@ impl App {
             events_tx,
             events_rx,
             toast: None,
+            menu: menu::MenuBar::install(wake),
             settings_open: false,
             fullscreen: false,
             last_activity: Instant::now(),
@@ -252,6 +256,7 @@ impl App {
             ui_shot: None,
             ephemeral: false,
             test_step: 0,
+            test_clicks: 0,
             test_extra: Duration::ZERO,
         };
         if app.apply_test_args() {
@@ -341,6 +346,48 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
     }
 
+    fn toggle_settings(&mut self) {
+        self.settings_open = !self.settings_open;
+    }
+
+    fn toggle_stats(&mut self) {
+        self.settings.show_stats = !self.settings.show_stats;
+    }
+
+    /// Run what the menu bar asked for, through the entry points the keys
+    /// and the toolbar use.
+    fn menu_commands(&mut self, ctx: &egui::Context) {
+        use menu::Command;
+        while let Some(command) = self.menu.poll() {
+            match command {
+                Command::Settings => self.toggle_settings(),
+                // The same route as closing the window, so `on_exit` finishes
+                // a recording first.
+                Command::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                Command::Screenshot if self.main_active.is_some() => self.take_screenshot(ctx),
+                Command::Record if self.main_active.is_some() => self.toggle_recording(ctx),
+                Command::Screenshot | Command::Record => {}
+                Command::ShowRecordings => saving::show_recordings(),
+                Command::Fullscreen => self.toggle_fullscreen(ctx),
+                Command::Stats => self.toggle_stats(),
+            }
+        }
+    }
+
+    fn menu_state(&self) -> menu::State {
+        let session = self.main_active.is_some();
+        let recording = self.recorder.elapsed().is_some();
+        menu::State {
+            session,
+            recording,
+            // Stopping is always possible; starting waits for a picture and
+            // for the last file to finish saving.
+            can_record: session && (recording || (self.main_src.size().is_some() && !self.recorder.busy())),
+            fullscreen: self.fullscreen,
+            stats: self.settings.show_stats,
+        }
+    }
+
     // -- per-frame -----------------------------------------------------------
 
     fn pump(&mut self, ctx: &egui::Context) {
@@ -400,6 +447,12 @@ impl App {
             }
         }
 
+        // The window's green button enters and leaves fullscreen without
+        // going through `toggle_fullscreen`.
+        if let Some(fullscreen) = ctx.input(|i| i.viewport().fullscreen) {
+            self.fullscreen = fullscreen;
+        }
+
         let peak = self.audio_shared.take_peak();
         self.level = peak.max(self.level * 0.85);
 
@@ -420,7 +473,7 @@ impl App {
         let pressed =
             |k: Key| ctx.input(|i| i.key_pressed(k) && !i.modifiers.command && !i.modifiers.ctrl && !i.modifiers.alt);
         if pressed(Key::Comma) {
-            self.settings_open = !self.settings_open;
+            self.toggle_settings();
         }
         if pressed(Key::Escape) {
             if self.settings_open {
@@ -433,7 +486,7 @@ impl App {
             self.toggle_fullscreen(ctx);
         }
         if pressed(Key::I) {
-            self.settings.show_stats = !self.settings.show_stats;
+            self.toggle_stats();
         }
         if pressed(Key::Enter) {
             if self.want_running {
@@ -480,6 +533,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.pump(&ctx);
         self.hotkeys(&ctx);
+        self.menu_commands(&ctx);
 
         let full = ui.max_rect();
         let ppp = ctx.pixels_per_point();
@@ -544,6 +598,8 @@ impl eframe::App for App {
         }
         self.toast_ui(&ctx);
         self.ui_shot_hook(&ctx);
+        let state = self.menu_state();
+        self.menu.sync(&state);
     }
 
     fn on_exit(&mut self) {

@@ -114,7 +114,27 @@ impl App {
             }
         }
 
+        // `--menu-click "View>Stats Overlay"` chooses menu items as a click
+        // would, one every 300 ms from the first second on.
+        let clicks: Vec<String> = std::env::args()
+            .zip(std::env::args().skip(1))
+            .filter_map(|(flag, path)| (flag == "--menu-click").then_some(path))
+            .collect();
+        if let Some(path) = clicks.get(self.test_clicks) {
+            let elapsed = (Duration::from_secs(4) + self.test_extra).saturating_sub(left);
+            if elapsed >= Duration::from_millis(1000 + 300 * self.test_clicks as u64) {
+                self.test_clicks += 1;
+                match self.menu.click(path) {
+                    Ok(()) => println!("chose {path}"),
+                    Err(e) => println!("could not choose {path}: {e}"),
+                }
+            }
+        }
+
         if !asked && left.is_zero() {
+            if std::env::args().any(|a| a == "--menu-dump") {
+                print!("{}", self.menu.dump());
+            }
             self.ui_shot = Some((path.clone(), at, true));
             let ctx2 = ctx.clone();
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |image| {

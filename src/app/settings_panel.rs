@@ -259,9 +259,7 @@ impl App {
                         let _ = std::process::Command::new("open").arg(dir).spawn();
                     }
                     if ui.button("Open recordings").clicked() {
-                        let dir = settings::movies_dir();
-                        let _ = std::fs::create_dir_all(&dir);
-                        let _ = std::process::Command::new("open").arg(dir).spawn();
+                        super::saving::show_recordings();
                     }
                 });
                 });
