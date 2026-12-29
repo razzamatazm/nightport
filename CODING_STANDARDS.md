@@ -56,19 +56,19 @@ plane the pool handed out cost 100 ns a pixel on the 4:2:0 path, 10 ms a
 frame for a small inset. Blend against the source frame or skip the read
 when the new pixel is opaque, as `inset::put` does.
 
-## The displayed frame is not the recorder's to change
-
-The buffer handed to `SampleTap::video` goes on to the screen. The one
-in-place edit is the levels fix, which the recorder reports back so the
-screen decodes it correctly. Anything else drawn for the file goes on a copy
-from the encoder's pool.
-
 ## Nothing that matters inside a log call
 
 The `log` macros evaluate their arguments only when that level is on. A call
 with an effect in there runs in a test with `RUST_LOG` set and not in the app:
 that is how resuming a recording was once lost. Do the work first and log
 what it returned.
+
+## The displayed frame is not the recorder's to change
+
+The buffer handed to `SampleTap::video` goes on to the screen. The one
+in-place edit is the levels fix, which the recorder reports back so the
+screen decodes it correctly. Anything else drawn for the file goes on a copy
+from the encoder's pool.
 
 ## Colour claims come with numbers
 

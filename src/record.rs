@@ -1166,6 +1166,11 @@ impl Recorder {
         let mut state = self.state.lock();
         match std::mem::replace(&mut *state, State::Idle) {
             State::Idle => {}
+            // An encoder still opening is let go off this thread.
+            State::Armed { opening: Some(opening), .. } => {
+                drop_later(opening);
+                done(Err("Stopped before the recording began".into()));
+            }
             State::Armed { .. } => done(Err("No frames arrived".into())),
             draining @ State::Draining { .. } => *state = draining,
             State::Writing(writer) => {
@@ -1477,7 +1482,12 @@ impl Recorder {
         };
         let id = self.recordings.fetch_add(1, Ordering::Relaxed) % Route::IDS;
         let role = Role::Recording(id);
-        match feed.and_then(|feed| Writer::open(Output::File(path), feed, role, audio_format, Some(pts))) {
+        // A writer that fails to open must not let the encoder go here, on the capture queue.
+        let opened = feed.and_then(|feed| {
+            let kept = feed.clone();
+            Writer::open(Output::File(path), feed, role, audio_format, Some(pts)).inspect_err(|_| drop_later(kept))
+        });
+        match opened {
             Ok(writer) => {
                 // SAFETY: reading a plain time value.
                 let at = unsafe { pts.seconds() };

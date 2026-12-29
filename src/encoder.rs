@@ -377,7 +377,8 @@ impl Encoder {
     fn encode(&self, frame: &CVPixelBuffer, pts: CMTime, key: bool, tag: usize) -> bool {
         self.shared.pending.fetch_add(1, Ordering::Relaxed);
         let properties = key.then(|| bridged(&self.key_frame));
-        // SAFETY: a live pixel buffer handed to a live session, from the only queue that does so.
+        // SAFETY: a live pixel buffer handed to a live session, from one thread at a time: the one
+        // that opens it, then the feed's.
         // The tag is carried as a number and never followed as a pointer.
         let status = unsafe {
             self.session.encode_frame(
@@ -511,7 +512,8 @@ pub struct Feed {
     behind_at: u32,
 }
 
-// SAFETY: the format is immutable, the encoder is `Send` and `Sync`, and the rest is atomics and a mutex.
+// SAFETY: the format is immutable, the encoder is `Send` and `Sync`, and the rest is atomics, a
+// mutex, and the queue's sender and thread handle, whose jobs are `Send`.
 unsafe impl Send for Feed {}
 // SAFETY: as above.
 unsafe impl Sync for Feed {}
@@ -563,8 +565,10 @@ impl Feed {
             .name("encoder-feed".into())
             .spawn(move || {
                 for job in jobs {
-                    let taken = session.encode(&job.frame, job.pts, job.key, job.tag);
+                    // The encoder counts it from here, so it stops waiting first
+                    // and is never counted twice.
                     waiting.fetch_sub(1, Ordering::Relaxed);
+                    let taken = session.encode(&job.frame, job.pts, job.key, job.tag);
                     if taken {
                         refusals.store(0, Ordering::Relaxed);
                         continue;
