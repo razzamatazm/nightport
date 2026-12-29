@@ -27,6 +27,8 @@ impl App {
             self.test_extra = Duration::from_secs_f32(extra);
             self.ui_shot = Some((path.into(), Instant::now() + Duration::from_secs(4) + self.test_extra, false));
         }
+        // Every test run starts from the same settings.
+        self.settings = crate::settings::Settings::default();
         let has = |flag: &str| args.iter().any(|a| a == flag);
         self.settings_open = has("--settings");
         self.want_running = !has("--idle");
@@ -105,12 +107,15 @@ impl App {
             let ctx2 = ctx.clone();
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |image| {
                 let bytes: Vec<u8> = image.pixels().iter().flat_map(|c| c.to_array()).collect();
-                let _ = crate::selftest::write_png(
+                match crate::selftest::write_png(
                     &path.to_string_lossy(),
                     image.width() as u32,
                     image.height() as u32,
                     &bytes,
-                );
+                ) {
+                    Ok(()) => println!("saved {}", path.display()),
+                    Err(e) => eprintln!("window grab failed: {e}"),
+                }
                 ctx2.send_viewport_cmd(egui::ViewportCommand::Close);
             })));
         }

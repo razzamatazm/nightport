@@ -79,11 +79,13 @@ impl Frame {
         )
     }
 
-    pub fn with_planes<R>(&self, f: impl FnOnce(&[Plane]) -> R) -> R {
+    /// Run `f` over the frame's pixel planes. `None` if the buffer could
+    /// not be locked for reading.
+    pub fn with_planes<R>(&self, f: impl FnOnce(&[Plane]) -> R) -> Option<R> {
         let buf: &CVPixelBuffer = &self.buf;
-        // SAFETY: `buf` is a live pixel buffer; the lock taken here is released below.
-        unsafe {
-            CVPixelBufferLockBaseAddress(buf, CVPixelBufferLockFlags::ReadOnly);
+        // SAFETY: `buf` is a live pixel buffer; a lock that succeeds here is released below.
+        if unsafe { CVPixelBufferLockBaseAddress(buf, CVPixelBufferLockFlags::ReadOnly) } != 0 {
+            return None;
         }
         let result = {
             // SAFETY: the buffer is locked for reading, so the plane's address and stride describe
@@ -110,7 +112,7 @@ impl Frame {
         unsafe {
             CVPixelBufferUnlockBaseAddress(buf, CVPixelBufferLockFlags::ReadOnly);
         }
-        result
+        Some(result)
     }
 }
 
@@ -137,17 +139,18 @@ fn layout_of(format: u32) -> Option<(PixelLayout, bool)> {
 /// The buffer's YCbCr matrix tag, if it has one.
 pub fn matrix_tag(buf: &CVPixelBuffer) -> Option<ColorMatrix> {
     // SAFETY: the key is a CoreVideo constant and a null mode pointer is allowed.
-    let tag = unsafe { buf.attachment(kCVImageBufferYCbCrMatrixKey, std::ptr::null_mut()) }?
-        .downcast::<CFString>()
-        .ok()?
-        .to_string();
+    let tag =
+        unsafe { buf.attachment(kCVImageBufferYCbCrMatrixKey, std::ptr::null_mut()) }?.downcast::<CFString>().ok()?;
+    // This runs for every frame, so the tags are compared as they are
+    // rather than copied out into strings.
+    let tag: &CFString = &tag;
     // SAFETY: reading CoreVideo's constant strings.
     unsafe {
-        if tag == kCVImageBufferYCbCrMatrix_ITU_R_709_2.to_string() {
+        if tag == kCVImageBufferYCbCrMatrix_ITU_R_709_2 {
             Some(ColorMatrix::Bt709)
-        } else if tag == kCVImageBufferYCbCrMatrix_ITU_R_601_4.to_string() {
+        } else if tag == kCVImageBufferYCbCrMatrix_ITU_R_601_4 {
             Some(ColorMatrix::Bt601)
-        } else if tag == kCVImageBufferYCbCrMatrix_ITU_R_2020.to_string() {
+        } else if tag == kCVImageBufferYCbCrMatrix_ITU_R_2020 {
             Some(ColorMatrix::Bt2020)
         } else {
             None

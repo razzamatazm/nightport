@@ -15,8 +15,10 @@ the others is a defect, even when the screen looks right.
 
 ## The capture queue is the hot path
 
-`SampleTap::video` and `SampleTap::audio` run once per frame or audio block,
-up to 120 times a second at 4K. Work added there needs a measured frame count
+The recorder's `SampleTap::video` and `SampleTap::audio` run on the capture
+card's queue once per frame or audio block, up to 120 times a second at 4K.
+(The webcam's tap, `InsetFeed`, runs at the webcam's 30 and is not held to
+this.) Work added there needs a measured frame count
 from a ten-second 4K60 and 1440p120 recording (see `docs/verifying.md`), with
 zero skipped frames. Per-frame allocation and anything that can block on the
 UI thread do not belong there.

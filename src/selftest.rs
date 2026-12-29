@@ -240,6 +240,9 @@ pub fn record(out: &str) -> Result<(), String> {
             let inputs = crate::audio::devices().inputs;
             let dev =
                 inputs.iter().find(|d| d.name.to_lowercase().contains(&name.to_lowercase())).ok_or("mic not found")?;
+            if audio.is_none() {
+                return Err("the capture device has no sound to mix the microphone into".into());
+            }
             println!("mixing in {}", dev.name);
             Some(crate::audio::open_mic(&dev.id, gain.clone())?)
         }

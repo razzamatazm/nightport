@@ -77,9 +77,11 @@ impl InsetFeed {
         }
     }
 
-    /// The newest image, if it is the size asked for.
-    pub fn latest(&self, want: &Want) -> Option<Arc<InsetImage>> {
-        self.image.lock().clone().filter(|i| i.w == want.w && i.h == want.h)
+    /// The newest image. While the inset is being resized this can be a
+    /// frame behind the size asked for; `stamp` clips it to fit, which
+    /// beats the inset blinking out of the recording.
+    pub fn latest(&self) -> Option<Arc<InsetImage>> {
+        self.image.lock().clone()
     }
 }
 

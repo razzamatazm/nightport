@@ -45,7 +45,10 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     if let Some(i) = args.iter().position(|a| a == "--record") {
-        let out = args.get(i + 1).cloned().unwrap_or_else(|| "clip.mp4".into());
+        let Some(out) = args.get(i + 1).cloned() else {
+            eprintln!("--record needs a path to write to");
+            std::process::exit(2);
+        };
         if let Err(e) = selftest::record(&out) {
             eprintln!("record failed: {e}");
             std::process::exit(1);
@@ -60,7 +63,10 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     if let Some(i) = args.iter().position(|a| a == "--snapshot") {
-        let out = args.get(i + 1).cloned().unwrap_or_else(|| "snapshot.png".into());
+        let Some(out) = args.get(i + 1).cloned() else {
+            eprintln!("--snapshot needs a path to write to");
+            std::process::exit(2);
+        };
         if let Err(e) = selftest::run(&out) {
             eprintln!("snapshot failed: {e}");
             std::process::exit(1);

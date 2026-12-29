@@ -40,8 +40,10 @@ Certificates, add "Apple Development". Check with
   hands those frames over range-compressed twice; the "Auto" levels setting
   detects and undoes it. "As delivered" and "Expanded" override it.
 - Audio monitoring runs at about 11 ms end to end, resampled to follow the
-  output device's clock so it neither drifts nor crackles. It only ever
-  listens to the capture card, never a microphone.
+  output device's clock so it neither drifts nor crackles. A dropout deepens
+  the buffer a step for the rest of the session. On its own it only ever
+  follows a capture card's sound, never a microphone; picking an input by
+  hand in Settings overrides that.
 - Recordings are the source feed at source resolution and frame rate: H.264
   up to 1440p, HEVC at 4K, AAC audio. The webcam inset is drawn into the
   recording where it sits on screen, and a microphone can be mixed over the
@@ -93,6 +95,10 @@ scroll or pinch to zoom into the camera's picture, Shift-drag to slide the
 picture under the frame, double-click to reset the framing. Settings, Webcam
 inset, Outline switches between wide, square and circle. Recordings and
 screenshots carry the inset exactly as framed.
+
+Double-clicking the picture also toggles fullscreen. When a capture card is
+connected and access was granted before, capture starts as the app opens
+(Settings, General turns that off).
 
 Settings live in `~/Library/Application Support/Genki Arcade/settings.json`.
 

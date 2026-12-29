@@ -70,7 +70,9 @@ pub struct Options {
     pub display_aspect: Option<f64>,
 }
 
-// SAFETY: the writer is only touched under the recorder's mutex.
+// SAFETY: the writer has one user at a time. While recording it sits behind
+// the recorder's mutex; `stop` takes it out of there before finishing it, and
+// from then on the completion handler is its only owner.
 unsafe impl Send for Writer {}
 
 enum State {
@@ -94,6 +96,10 @@ pub struct Recorder {
     levels: AtomicU8,
     inset: Mutex<Option<InsetSpec>>,
     feed: Arc<InsetFeed>,
+    /// Why the last recording ended on its own, until the UI collects it.
+    failure: Mutex<Option<String>>,
+    /// Files still being finished after `stop`.
+    finishing: Arc<std::sync::atomic::AtomicU32>,
 }
 
 fn gcd(a: i64, b: i64) -> i64 {
@@ -279,6 +285,8 @@ impl Recorder {
             levels: AtomicU8::new(0),
             inset: Mutex::new(None),
             feed: Arc::new(InsetFeed::default()),
+            failure: Mutex::new(None),
+            finishing: Default::default(),
         })
     }
 
@@ -331,10 +339,13 @@ impl Recorder {
             let writer = w.writer.clone();
             let done = Mutex::new(Some(done));
             let holder = Mutex::new(Some(w));
+            let finishing = self.finishing.clone();
+            finishing.fetch_add(1, Ordering::SeqCst);
             let block = RcBlock::new(move || {
                 let (Some(w), Some(done)) = (holder.lock().take(), done.lock().take()) else {
                     return;
                 };
+                finishing.fetch_sub(1, Ordering::SeqCst);
                 if w.writer.status() == AVAssetWriterStatus::Completed {
                     done(Ok(w.path.clone()));
                 } else {
@@ -349,13 +360,26 @@ impl Recorder {
         }
     }
 
+    /// Block until every stopped recording is playable on disk, or `limit`
+    /// passes. For quitting: a file abandoned mid-finish will not open.
+    pub fn wait_until_finished(&self, limit: Duration) {
+        let deadline = Instant::now() + limit;
+        while self.finishing.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// Time since recording began, while recording.
     pub fn elapsed(&self) -> Option<Duration> {
         self.started.lock().map(|t| t.elapsed())
     }
 
-    /// True when a write failed underneath a running recording.
+    /// Why a recording stopped on its own: the file would not open, or a
+    /// write failed underneath it.
     pub fn take_failure(&self) -> Option<String> {
+        if let Some(reason) = self.failure.lock().take() {
+            return Some(reason);
+        }
         let mut state = self.state.lock();
         if let State::Writing(w) = &*state {
             if w.failed() {
@@ -365,6 +389,7 @@ impl Recorder {
                     .unwrap_or_else(|| "Encoder stopped".into());
                 *state = State::Idle;
                 *self.started.lock() = None;
+                self.feed.request(None);
                 return Some(reason);
             }
         }
@@ -384,14 +409,15 @@ fn chroma(v: u8) -> u8 {
 
 /// Undo one step of range compression in place, leaving ordinary limited
 /// range video. See `video::Levels::LimitedTwice` for why this is needed.
-fn expand_levels(buf: &CVPixelBuffer) {
+fn expand_levels(buf: &CVPixelBuffer) -> bool {
     let rw = CVPixelBufferLockFlags::empty();
     // SAFETY: the buffer is locked for writing and unlocked before returning. Each row slice is no
     // wider than the plane's stride and rows stop at the plane's height.
     unsafe {
         if CVPixelBufferLockBaseAddress(buf, rw) != 0 {
-            return;
+            return false;
         }
+        let mut edited = true;
         let format = FourCc(CVPixelBufferGetPixelFormatType(buf));
         let (w, h) = (CVPixelBufferGetWidth(buf), CVPixelBufferGetHeight(buf));
         match &format.0.to_be_bytes() {
@@ -426,9 +452,10 @@ fn expand_levels(buf: &CVPixelBuffer) {
                     }
                 }
             }
-            _ => {}
+            _ => edited = false,
         }
         CVPixelBufferUnlockBaseAddress(buf, rw);
+        edited
     }
 }
 
@@ -457,7 +484,7 @@ impl Recorder {
             full_range: &format.to_be_bytes() == b"420f",
         };
         self.feed.request(Some(want));
-        let image = self.feed.latest(&want)?;
+        let image = self.feed.latest()?;
         // SAFETY: an accessor on a live adaptor.
         let pool = unsafe { w.adaptor.pixelBufferPool() }?;
         let mut out: *mut CVPixelBuffer = std::ptr::null_mut();
@@ -540,6 +567,8 @@ impl SampleTap for Recorder {
                 Err(e) => {
                     log::error!("recording: {e}");
                     *self.started.lock() = None;
+                    *self.failure.lock() = Some(e);
+                    self.feed.request(None);
                     return false;
                 }
             }
@@ -553,22 +582,25 @@ impl SampleTap for Recorder {
             m if m == LevelsMode::Expanded as u8 => true,
             _ => decoded,
         };
-        if fix {
-            expand_levels(&buf);
+        // The screen is told only about an edit that really happened.
+        let fixed = fix && expand_levels(&buf);
+        // SAFETY: a readiness read on a live writer input.
+        if !unsafe { w.video.isReadyForMoreMediaData() } {
+            // The encoder is behind. Skip before paying for the inset copy.
+            self.skipped.fetch_add(1, Ordering::Relaxed);
+            return fixed;
         }
         // With the inset on, the encoder gets a copy with the webcam drawn
         // in. The original goes on to the screen untouched.
         let composed = self.with_inset(w, &buf);
         let frame: &CVPixelBuffer = composed.as_deref().unwrap_or(&buf);
         // SAFETY: a live pixel buffer appended to a live adaptor, on the only queue that writes video.
-        unsafe {
-            if w.video.isReadyForMoreMediaData() && w.adaptor.appendPixelBuffer_withPresentationTime(frame, pts) {
-                self.written.fetch_add(1, Ordering::Relaxed);
-            } else {
-                self.skipped.fetch_add(1, Ordering::Relaxed);
-            }
+        if unsafe { w.adaptor.appendPixelBuffer_withPresentationTime(frame, pts) } {
+            self.written.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.skipped.fetch_add(1, Ordering::Relaxed);
         }
-        fix
+        fixed
     }
 
     fn audio(&self, sample: &CMSampleBuffer) {

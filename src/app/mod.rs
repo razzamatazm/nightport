@@ -305,7 +305,9 @@ impl App {
         if let Some(id) = &self.settings.audio_input {
             return inputs.iter().find(|d| &d.id == id);
         }
-        let name = &self.main_device()?.name;
+        // Only a capture card's own sound is followed. A webcam picked as
+        // the picture would otherwise bring its microphone with it.
+        let name = &self.main_device().filter(|d| is_capture_card(&d.name))?.name;
         inputs.iter().find(|d| &d.name == name).or_else(|| {
             let lower = name.to_lowercase();
             inputs.iter().find(|d| {
@@ -475,9 +477,11 @@ impl App {
         let s = &self.settings;
         let picture = self.video_rect;
         let aspect = if picture.height() > 0.0 { picture.width() / picture.height() } else { 16.0 / 9.0 };
-        let w = s.pip_w.clamp(0.08, 0.6);
-        // The box keeps its own shape on screen whatever the picture's.
-        let h = (w * aspect / s.pip_shape.aspect()).min(0.9);
+        // The box keeps its own shape on screen whatever the picture's. A box
+        // too tall for the picture shrinks as a whole, so a circle stays one.
+        let per_width = aspect / s.pip_shape.aspect();
+        let w = s.pip_w.clamp(0.08, 0.6).min(0.9 / per_width);
+        let h = w * per_width;
         let (x, y) = if s.pip_x < 0.0 { (1.0 - w - 0.02, 1.0 - h - 0.02 * aspect) } else { (s.pip_x, s.pip_y) };
         [x.clamp(0.0, 1.0 - w), y.clamp(0.0, 1.0 - h), w, h]
     }
@@ -519,7 +523,7 @@ impl App {
         let inset = (self.settings.pip_on && self.pip_src.size().is_some()).then(|| Inset {
             source: &self.pip_src,
             rect: self.pip_fractions(),
-            look: self.pip_look(self.settings.pip_shape.aspect()),
+            look: self.pip_look(self.inset_spec().map_or(self.settings.pip_shape.aspect(), |s| s.aspect)),
         });
         let aspect = self.shown_aspect();
         let ok = video::capture_still(&self.gpu, &self.main_src, &self.look(), inset, aspect, move |w, h, pixels| {
@@ -808,7 +812,10 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        // Wait for the file to finish writing: quitting mid-finish leaves
+        // one that will not play.
         self.stop_recording();
+        self.recorder.wait_until_finished(Duration::from_secs(10));
         if !self.ephemeral {
             self.settings.save();
         }
@@ -981,7 +988,7 @@ impl App {
                 self.settings.pip_y = fy;
             }
             let w = fw + handle.drag_delta().x / picture.width();
-            self.settings.pip_w = w.clamp(0.08, (1.0 - fx).min(0.6));
+            self.settings.pip_w = w.min((1.0 - fx).min(0.6)).max(0.08);
         }
         if body.hovered() || handle.hovered() || handle.dragged() {
             ui.painter().text(
