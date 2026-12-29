@@ -169,6 +169,24 @@ impl Timeline {
         unsafe { left_out.seconds() }
     }
 
+    /// Pause or resume at `at`, the time of the frame in hand, if `paused`
+    /// is not how things stand. Returns how much a resume left out, in
+    /// seconds.
+    ///
+    /// The frame path asks this of every frame. It once ended a pause from
+    /// inside the arguments of a log line, which are left alone unless
+    /// somebody is listening: with the log quiet no pause ever ended.
+    fn follow(&mut self, paused: bool, at: CMTime) -> Option<f64> {
+        match (paused, self.paused()) {
+            (true, false) => {
+                self.pause(at);
+                None
+            }
+            (false, true) => Some(self.resume(at)),
+            _ => None,
+        }
+    }
+
     /// Where a frame taken at `pts` goes in the file.
     fn place(&self, pts: CMTime) -> CMTime {
         let cut = self.last().cut;
@@ -1443,11 +1461,7 @@ impl SampleTap for Recorder {
             // A pause begins and ends on a frame, so the sound can be cut at
             // the same two instants. See `Timeline`.
             let paused = self.want_paused.load(Ordering::Relaxed);
-            if paused && !w.timeline.paused() {
-                w.timeline.pause(pts);
-            } else if !paused && w.timeline.paused() {
-                // Not inside the log call, which leaves its arguments alone when nobody listens.
-                let left_out = w.timeline.resume(pts);
+            if let Some(left_out) = w.timeline.follow(paused, pts) {
                 log::info!("recording resumed, {left_out:.4} s left out");
             }
             if paused {
@@ -1756,6 +1770,28 @@ mod tests {
         let mut all = Vec::new();
         t.pieces(starts, samples, 48_000.0, |p| all.push(p));
         all
+    }
+
+    /// Run by the test harness with no logger, as the app runs by default:
+    /// nothing here may depend on a log line being read.
+    #[test]
+    fn a_pause_ends_on_the_first_frame_after_it_is_no_longer_wanted() {
+        let mut t = Timeline::new(seconds(100.0));
+        // Asked of every frame: nothing changes until the wish does.
+        assert_eq!(t.follow(false, seconds(101.0)), None);
+        assert_eq!(t.follow(true, seconds(102.0)), None);
+        assert_eq!(t.follow(true, seconds(103.0)), None);
+        assert!(t.paused());
+        let left_out = t.follow(false, seconds(104.5)).expect("the pause ended");
+        assert!((left_out - 2.5).abs() < 1e-9);
+        assert!(!t.paused());
+        assert_eq!(t.follow(false, seconds(105.0)), None);
+        // Sound after the pause is kept again, and frames land earlier by its length.
+        let mut kept = Vec::new();
+        t.pieces(105.0, 480, 48_000.0, |piece| kept.push(piece));
+        assert_eq!(kept, [Piece { first: 0, count: 480, span: 1 }]);
+        // SAFETY: reading a plain time value.
+        assert!((unsafe { t.place(seconds(105.0)).seconds() } - 102.5).abs() < 1e-9);
     }
 
     #[test]

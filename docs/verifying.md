@@ -233,9 +233,36 @@ decoding with ffmpeg and by the click measurement, not by watching it.
 ## Pause and resume
 
 `--pause AT:FOR` pauses a test recording, with `--record` or with
-`--ui-shot --rec`. `RUST_LOG=arcade=info` prints how much each pause left
-out of the picture, and `arcade=debug` where the sound was cut on either
-side.
+`--ui-shot --rec`. Run it with `RUST_LOG` unset first, as the app runs:
+resuming once worked only with the log at info, because the call that
+ends a pause sat in the arguments of a log line, and every measurement
+here was made with the log on. Then `RUST_LOG=arcade=info` prints how
+much each pause left out of the picture, and `arcade=debug` where the
+sound was cut on either side.
+
+    env -u RUST_LOG target/release/arcade --record /tmp/p.mp4 --mode 1920x1080@60 \
+        --seconds 8 --pause 2:2,5:1.5
+    scripts/verify-recording.sh /tmp/p.mp4
+
+That recording should be about 4.5 s long in both tracks. With the log
+quiet, on a ShadowCast 3 with a PS5 (issue #18):
+
+| Recording, pauses of 2 s and 1.5 s in 8 s | Before the fix: picture, sound | After: picture, sound |
+| --- | --- | --- |
+| `--record` 1080p60, twice | 7.98 s, 2.03 s and 8.00 s, 2.03 s | 4.25 s, 4.29 s and 4.50 s, 4.52 s |
+| `--record` 4K60, twice | 8.00 s, 2.03 s (once) | 4.48 s, 4.52 s and 4.50 s, 4.54 s |
+| Window, `--1080 --rec --rec-seconds 8` | 7.93 s, 1.75 s | 4.48 s, 4.52 s |
+
+Before the fix nothing after the first pause was cut and the sound stopped
+there for good: a ticking microphone gave 19 clicks, all in the first two
+seconds. After it the same 4K60 recording had 45 clicks 100 ms apart
+through both joins (pauses of 2.0000 s and 1.5000 s leave nothing over a
+whole click). No frames were skipped in the runs above. The Mac was busy
+during these (load average 12 to 17), and one 1080p60 run with the
+microphone skipped two frames and dropped clicks. The fix does not touch
+that path, and the same recording made again with the log at info had
+its sound cut 1.3 and 2.5 ms from its picture where an unloaded Mac gives
+0.03 ms (the table below).
 
 To measure whether the sound was cut where the picture was, give the
 recording a microphone that ticks: play a click every 100 ms into a
