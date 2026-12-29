@@ -1446,7 +1446,9 @@ impl SampleTap for Recorder {
             if paused && !w.timeline.paused() {
                 w.timeline.pause(pts);
             } else if !paused && w.timeline.paused() {
-                log::info!("recording resumed, {:.4} s left out", w.timeline.resume(pts));
+                // Not inside the log call, which leaves its arguments alone when nobody listens.
+                let left_out = w.timeline.resume(pts);
+                log::info!("recording resumed, {left_out:.4} s left out");
             }
             if paused {
                 recording = None;

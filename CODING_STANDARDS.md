@@ -48,6 +48,13 @@ in-place edit is the levels fix, which the recorder reports back so the
 screen decodes it correctly. Anything else drawn for the file goes on a copy
 from the writer's pool.
 
+## Nothing that matters inside a log call
+
+The `log` macros evaluate their arguments only when that level is on. A call
+with an effect in there runs in a test with `RUST_LOG` set and not in the app:
+that is how resuming a recording was once lost. Do the work first and log
+what it returned.
+
 ## Colour claims come with numbers
 
 A change to levels, matrices or chroma handling states the measured error
