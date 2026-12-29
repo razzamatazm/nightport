@@ -189,6 +189,33 @@ pub enum ColorMatrix {
     Bt2020,
 }
 
+impl ColorMatrix {
+    /// The matrix to assume for a picture `height` lines tall that does not
+    /// say: high definition is BT.709, anything smaller BT.601.
+    pub fn assumed(height: usize) -> Self {
+        if height >= 720 {
+            Self::Bt709
+        } else {
+            Self::Bt601
+        }
+    }
+}
+
+impl PixelLayout {
+    /// How a CoreVideo pixel format is laid out and whether it is full
+    /// range. `None` for formats the app does not handle.
+    pub fn of(format: u32) -> Option<(Self, bool)> {
+        Some(match &format.to_be_bytes() {
+            b"420v" => (Self::Nv12, false),
+            b"420f" => (Self::Nv12, true),
+            b"2vuy" => (Self::Uyvy, false),
+            b"yuvs" => (Self::Yuyv, false),
+            b"BGRA" => (Self::Bgra, true),
+            _ => return None,
+        })
+    }
+}
+
 pub struct Plane<'a> {
     pub data: &'a [u8],
     pub stride: usize,

@@ -12,12 +12,11 @@ use objc2_core_media::CMSampleBuffer;
 use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRow,
     CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane,
-    CVPixelBufferGetPixelFormatType, CVPixelBufferGetPlaneCount, CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress,
-    CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
+    CVPixelBufferGetPixelFormatType, CVPixelBufferGetPlaneCount, CVPixelBufferGetWidth,
 };
 use parking_lot::Mutex;
 
-use crate::capture::{matrix_tag, ColorMatrix, SampleTap};
+use crate::capture::{matrix_tag, ColorMatrix, Locked, PixelLayout, SampleTap};
 
 /// Where the inset sits, as the UI describes it.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -183,7 +182,7 @@ pub fn from_rgb(rgb: [f32; 3], matrix: ColorMatrix, full_range: bool) -> [u8; 3]
 struct View<'a> {
     w: usize,
     h: usize,
-    kind: Kind,
+    kind: PixelLayout,
     /// Luma (or the packed pixels) and, for NV12, the interleaved chroma.
     planes: [&'a [u8]; 2],
     stride: [usize; 2],
@@ -192,33 +191,14 @@ struct View<'a> {
     full_range: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Kind {
-    Nv12,
-    Uyvy,
-    Yuyv,
-    Bgra,
-}
-
-fn kind_of(format: u32) -> Option<(Kind, bool)> {
-    Some(match &format.to_be_bytes() {
-        b"420v" => (Kind::Nv12, false),
-        b"420f" => (Kind::Nv12, true),
-        b"2vuy" => (Kind::Uyvy, false),
-        b"yuvs" => (Kind::Yuyv, false),
-        b"BGRA" => (Kind::Bgra, true),
-        _ => return None,
-    })
-}
-
-impl Kind {
+impl PixelLayout {
     /// Bytes in one row of a plane, for a frame `w` pixels wide. The width
     /// is even, so NV12's chroma row of `w / 2` pairs is `w` bytes too.
     fn row_bytes(self, w: usize) -> usize {
         match self {
-            Kind::Nv12 => w,
-            Kind::Uyvy | Kind::Yuyv => w * 2,
-            Kind::Bgra => w * 4,
+            PixelLayout::Nv12 => w,
+            PixelLayout::Uyvy | PixelLayout::Yuyv => w * 2,
+            PixelLayout::Bgra => w * 4,
         }
     }
 }
@@ -315,7 +295,7 @@ fn scale(view: &View, want: &Want, scaler: &mut Scaler, out: &mut [Vec<u8>; 3]) 
     }
     let [out_y, out_cb, out_cr] = out;
     // Chroma shares a sample between two columns, except in BGRA.
-    let shift = if view.kind == Kind::Bgra { 0 } else { 1 };
+    let shift = if view.kind == PixelLayout::Bgra { 0 } else { 1 };
 
     // `to_rgb` with everything that depends only on the encoding worked out once, which leaves a
     // loop the compiler can vectorise.
@@ -339,7 +319,7 @@ fn scale(view: &View, want: &Want, scaler: &mut Scaler, out: &mut [Vec<u8>; 3]) 
         }
         let at = dy * want.w..(dy + 1) * want.w;
         let planes = [&mut out_y[at.clone()], &mut out_cb[at.clone()], &mut out_cr[at]];
-        if view.kind == Kind::Bgra {
+        if view.kind == PixelLayout::Bgra {
             encode(line, planes, want, |[b, g, r]| [r / 255.0, g / 255.0, b / 255.0]);
         } else {
             encode(line, planes, want, |[y, cb, cr]| {
@@ -359,21 +339,21 @@ fn blend_rows<const N: usize>(view: &View, taps: &Taps, span: std::ops::Range<us
     let [a, b, c] = rows;
     let chroma = span.start / 2..(span.end - 1) / 2 + 1;
     match view.kind {
-        Kind::Nv12 => {
+        PixelLayout::Nv12 => {
             mix::<N, 1>(&mut a[span.clone()], ys.map(|y| &view.row(0, y)[span.start..]), w);
             let pairs = ys.map(|y| &view.row(1, y / 2)[chroma.start * 2..]);
             mix::<N, 2>(&mut b[chroma.clone()], pairs, w);
             mix::<N, 2>(&mut c[chroma], pairs.map(|r| &r[1..]), w);
         }
-        Kind::Uyvy | Kind::Yuyv => {
+        PixelLayout::Uyvy | PixelLayout::Yuyv => {
             // Byte positions of Y, Cb and Cr within a pair of pixels.
-            let [y, cb, cr] = if view.kind == Kind::Uyvy { [1, 0, 2] } else { [0, 1, 3] };
+            let [y, cb, cr] = if view.kind == PixelLayout::Uyvy { [1, 0, 2] } else { [0, 1, 3] };
             let packed = ys.map(|y| view.row(0, y));
             mix::<N, 2>(&mut a[span.clone()], packed.map(|r| &r[span.start * 2 + y..]), w);
             mix::<N, 4>(&mut b[chroma.clone()], packed.map(|r| &r[chroma.start * 4 + cb..]), w);
             mix::<N, 4>(&mut c[chroma.clone()], packed.map(|r| &r[chroma.start * 4 + cr..]), w);
         }
-        Kind::Bgra => {
+        PixelLayout::Bgra => {
             let packed = ys.map(|y| &view.row(0, y)[span.start * 4..]);
             mix::<N, 4>(&mut a[span.clone()], packed, w);
             mix::<N, 4>(&mut b[span.clone()], packed.map(|r| &r[1..]), w);
@@ -431,22 +411,19 @@ unsafe fn plane<'a>(base: *const u8, stride: usize, rows: usize, row_bytes: usiz
 
 /// Scale and crop a webcam frame to what the recording asked for.
 fn render(buf: &CVPixelBuffer, want: Want, work: &mut Work) -> Option<InsetImage> {
-    let (kind, full_range) = kind_of(CVPixelBufferGetPixelFormatType(buf))?;
+    let (kind, full_range) = PixelLayout::of(CVPixelBufferGetPixelFormatType(buf))?;
     let (sw, sh) = (CVPixelBufferGetWidth(buf), CVPixelBufferGetHeight(buf));
     // Packed 4:2:2 stores pixels in pairs, so an odd width has no complete last pair.
     if sw < 2 || sh < 2 || sw % 2 != 0 || want.w < 2 || want.h < 2 {
         return None;
     }
-    let matrix = matrix_tag(buf).unwrap_or(if sh >= 720 { ColorMatrix::Bt709 } else { ColorMatrix::Bt601 });
-    let ro = CVPixelBufferLockFlags::ReadOnly;
+    let matrix = matrix_tag(buf).unwrap_or(ColorMatrix::assumed(sh));
     let row_bytes = kind.row_bytes(sw);
     // SAFETY: the buffer is locked for reading until after `scale` returns, and the slices made from
     // it do not leave this block. Each plane is asked for no more rows than CoreVideo reports it has.
     let planes = unsafe {
-        if CVPixelBufferLockBaseAddress(buf, ro) != 0 {
-            return None;
-        }
-        let found = if kind == Kind::Nv12 {
+        let _lock = Locked::read(buf)?;
+        let found = if kind == PixelLayout::Nv12 {
             let stride = [CVPixelBufferGetBytesPerRowOfPlane(buf, 0), CVPixelBufferGetBytesPerRowOfPlane(buf, 1)];
             let complete = CVPixelBufferGetPlaneCount(buf) >= 2
                 && CVPixelBufferGetHeightOfPlane(buf, 0) >= sh
@@ -465,15 +442,13 @@ fn render(buf: &CVPixelBuffer, want: Want, work: &mut Work) -> Option<InsetImage
             plane(CVPixelBufferGetBaseAddress(buf) as *const u8, stride, sh, row_bytes)
                 .map(|packed| ([packed, &[][..]], [stride, 0]))
         };
-        let planes = found.map(|(planes, stride)| {
+        found.map(|(planes, stride)| {
             let view = View { w: sw, h: sh, kind, planes, stride, matrix, full_range };
             // Fill the last image's planes again if the recorder had finished with them.
             let mut planes = work.spare.take().unwrap_or_default();
             scale(&view, &want, &mut work.scaler, &mut planes);
             planes
-        });
-        CVPixelBufferUnlockBaseAddress(buf, ro);
-        planes
+        })
     };
     let [y, cb, cr] = planes?;
     let alpha = want.round.then(|| work.mask(want.w, want.h));
@@ -515,18 +490,12 @@ fn put(under: &mut u8, over: u8, alpha: u16) {
 
 /// Copy one pixel buffer into another of the same format and size.
 pub fn copy(src: &CVPixelBuffer, dst: &CVPixelBuffer) -> bool {
-    let ro = CVPixelBufferLockFlags::ReadOnly;
-    let rw = CVPixelBufferLockFlags::empty();
     // SAFETY: both buffers are locked for the duration. Each row copy is bounded by the smaller stride
     // and the smaller row count of the two.
     unsafe {
-        if CVPixelBufferLockBaseAddress(src, ro) != 0 {
+        let (Some(_src), Some(_dst)) = (Locked::read(src), Locked::write(dst)) else {
             return false;
-        }
-        if CVPixelBufferLockBaseAddress(dst, rw) != 0 {
-            CVPixelBufferUnlockBaseAddress(src, ro);
-            return false;
-        }
+        };
         let planes = CVPixelBufferGetPlaneCount(src);
         let mut ok = planes == CVPixelBufferGetPlaneCount(dst);
         let rows = |s: *const u8, ss: usize, d: *mut u8, ds: usize, h: usize| {
@@ -560,21 +529,19 @@ pub fn copy(src: &CVPixelBuffer, dst: &CVPixelBuffer) -> bool {
                 );
             }
         }
-        CVPixelBufferUnlockBaseAddress(dst, rw);
-        CVPixelBufferUnlockBaseAddress(src, ro);
         ok
     }
 }
 
 /// Whether `stamp` can draw into this pixel format.
 pub fn can_stamp(format: u32) -> bool {
-    matches!(kind_of(format), Some((Kind::Nv12 | Kind::Uyvy | Kind::Yuyv, _)))
+    matches!(PixelLayout::of(format), Some((PixelLayout::Nv12 | PixelLayout::Uyvy | PixelLayout::Yuyv, _)))
 }
 
 /// Draw the inset into a frame with its top-left corner at (x0, y0). Both
 /// must be even, as must the image's size, so chroma pairs line up.
 pub fn stamp(buf: &CVPixelBuffer, image: &InsetImage, x0: usize, y0: usize) {
-    let Some((kind, _)) = kind_of(CVPixelBufferGetPixelFormatType(buf)) else {
+    let Some((kind, _)) = PixelLayout::of(CVPixelBufferGetPixelFormatType(buf)) else {
         return;
     };
     let (fw, fh) = (CVPixelBufferGetWidth(buf), CVPixelBufferGetHeight(buf));
@@ -583,17 +550,16 @@ pub fn stamp(buf: &CVPixelBuffer, image: &InsetImage, x0: usize, y0: usize) {
     }
     let w = image.w.min(fw - x0) & !1;
     let h = image.h.min(fh - y0) & !1;
-    let rw = CVPixelBufferLockFlags::empty();
     // SAFETY: the buffer is locked for writing. The box was clipped to the frame above, so every row
     // slice lies inside its plane.
     unsafe {
-        if CVPixelBufferLockBaseAddress(buf, rw) != 0 {
+        let Some(_lock) = Locked::write(buf) else {
             return;
-        }
+        };
         let avg = |a: u8, b: u8| (a as u16 + b as u16).div_ceil(2) as u8;
         let alpha = |i: usize| image.alpha.as_ref().map_or(255u16, |a| a[i] as u16);
         match kind {
-            Kind::Uyvy | Kind::Yuyv => {
+            PixelLayout::Uyvy | PixelLayout::Yuyv => {
                 let stride = CVPixelBufferGetBytesPerRow(buf);
                 let base = CVPixelBufferGetBaseAddress(buf) as *mut u8;
                 for row in 0..h {
@@ -608,7 +574,7 @@ pub fn stamp(buf: &CVPixelBuffer, image: &InsetImage, x0: usize, y0: usize) {
                         let cb = avg(image.cb[i + px], image.cb[i + px + 1]);
                         let cr = avg(image.cr[i + px], image.cr[i + px + 1]);
                         // Byte positions of Y0, Cb, Y1, Cr in each layout.
-                        let [y0i, cbi, y1i, cri] = if kind == Kind::Uyvy { [1, 0, 3, 2] } else { [0, 1, 2, 3] };
+                        let [y0i, cbi, y1i, cri] = if kind == PixelLayout::Uyvy { [1, 0, 3, 2] } else { [0, 1, 2, 3] };
                         put(&mut pair[y0i], image.y[i + px], a0);
                         put(&mut pair[y1i], image.y[i + px + 1], a1);
                         put(&mut pair[cbi], cb, ac);
@@ -616,7 +582,7 @@ pub fn stamp(buf: &CVPixelBuffer, image: &InsetImage, x0: usize, y0: usize) {
                     }
                 }
             }
-            Kind::Nv12 => {
+            PixelLayout::Nv12 => {
                 let stride = CVPixelBufferGetBytesPerRowOfPlane(buf, 0);
                 let base = CVPixelBufferGetBaseAddressOfPlane(buf, 0) as *mut u8;
                 for row in 0..h {
@@ -647,9 +613,8 @@ pub fn stamp(buf: &CVPixelBuffer, image: &InsetImage, x0: usize, y0: usize) {
                     }
                 }
             }
-            Kind::Bgra => {}
+            PixelLayout::Bgra => {}
         }
-        CVPixelBufferUnlockBaseAddress(buf, rw);
     }
 }
 
@@ -725,13 +690,13 @@ mod tests {
         let (p, s) = (view.planes, view.stride);
         let pair = y * s[0] + (x / 2) * 4;
         let [a, b, c] = match view.kind {
-            Kind::Nv12 => {
+            PixelLayout::Nv12 => {
                 let c = (y / 2) * s[1] + (x / 2) * 2;
                 [p[0][y * s[0] + x], p[1][c], p[1][c + 1]]
             }
-            Kind::Uyvy => [p[0][pair + 1 + (x & 1) * 2], p[0][pair], p[0][pair + 2]],
-            Kind::Yuyv => [p[0][pair + (x & 1) * 2], p[0][pair + 1], p[0][pair + 3]],
-            Kind::Bgra => {
+            PixelLayout::Uyvy => [p[0][pair + 1 + (x & 1) * 2], p[0][pair], p[0][pair + 2]],
+            PixelLayout::Yuyv => [p[0][pair + (x & 1) * 2], p[0][pair + 1], p[0][pair + 3]],
+            PixelLayout::Bgra => {
                 let i = y * s[0] + x * 4;
                 [p[0][i], p[0][i + 1], p[0][i + 2]]
             }
@@ -781,7 +746,7 @@ mod tests {
                     }
                 }
                 let v = acc.map(|a| a / taps.len() as f32);
-                let rgb = if view.kind == Kind::Bgra {
+                let rgb = if view.kind == PixelLayout::Bgra {
                     [v[2] / 255.0, v[1] / 255.0, v[0] / 255.0]
                 } else {
                     to_rgb(v, view.matrix, view.full_range)
@@ -800,7 +765,7 @@ mod tests {
     struct Frame {
         w: usize,
         h: usize,
-        kind: Kind,
+        kind: PixelLayout,
         planes: [Vec<u8>; 2],
         stride: [usize; 2],
     }
@@ -809,7 +774,7 @@ mod tests {
         /// Ramps across the whole range (so some colours fall outside
         /// R'G'B' and get clipped), with one-pixel checks over the top third
         /// and noise over the middle third.
-        fn new(kind: Kind, w: usize, h: usize) -> Self {
+        fn new(kind: PixelLayout, w: usize, h: usize) -> Self {
             let value = |x: usize, y: usize, channel: usize| -> u8 {
                 let ramp = match channel {
                     0 => x * 255 / (w - 1),
@@ -834,18 +799,18 @@ mod tests {
                     // Chroma is sited on the even pixel of each pair.
                     let (cb, cr) = (value(x & !1, y, 1), value(x & !1, y, 2));
                     match kind {
-                        Kind::Nv12 => row[x] = value(x, y, 0),
-                        Kind::Uyvy => {
+                        PixelLayout::Nv12 => row[x] = value(x, y, 0),
+                        PixelLayout::Uyvy => {
                             row[x * 2 + 1] = value(x, y, 0);
                             row[(x / 2) * 4] = cb;
                             row[(x / 2) * 4 + 2] = cr;
                         }
-                        Kind::Yuyv => {
+                        PixelLayout::Yuyv => {
                             row[x * 2] = value(x, y, 0);
                             row[(x / 2) * 4 + 1] = cb;
                             row[(x / 2) * 4 + 3] = cr;
                         }
-                        Kind::Bgra => {
+                        PixelLayout::Bgra => {
                             row[x * 4..x * 4 + 4].copy_from_slice(&[
                                 value(x, y, 0),
                                 value(x, y, 1),
@@ -856,7 +821,7 @@ mod tests {
                     }
                 }
             }
-            if kind == Kind::Nv12 {
+            if kind == PixelLayout::Nv12 {
                 planes[1] = vec![0xEE; stride * h.div_ceil(2)];
                 for y in 0..h.div_ceil(2) {
                     for x in 0..w / 2 {
@@ -906,7 +871,7 @@ mod tests {
         // Odd heights leave NV12's last chroma row covering one luma row.
         let sources = LAYOUTS.map(|f| (f, 320, 180)).into_iter().chain([(b"420v", 162, 91)]);
         for (format, sw, sh) in sources {
-            let (kind, src_full) = kind_of(u32::from_be_bytes(*format)).unwrap();
+            let (kind, src_full) = PixelLayout::of(u32::from_be_bytes(*format)).unwrap();
             let frame = Frame::new(kind, sw, sh);
             // From 320 wide at zoom 1 these steps are 4, 1.51, 1.5 (cropped to a square, the
             // round inset's shape) and 0.8: two that shrink, two that do not. At zoom 2.2 only
@@ -946,11 +911,10 @@ mod tests {
             assert_eq!(status, 0);
             CFRetained::from_raw(NonNull::new(out).unwrap())
         };
-        let rw = CVPixelBufferLockFlags::empty();
         // SAFETY: the buffer is locked for writing, and each fill covers the rows and stride
         // CoreVideo reports for that plane.
         unsafe {
-            assert_eq!(CVPixelBufferLockBaseAddress(&buf, rw), 0);
+            let _lock = Locked::write(&buf).unwrap();
             if CVPixelBufferGetPlaneCount(&buf) == 0 {
                 let len = CVPixelBufferGetBytesPerRow(&buf) * CVPixelBufferGetHeight(&buf);
                 std::ptr::write_bytes(CVPixelBufferGetBaseAddress(&buf) as *mut u8, 128, len);
@@ -959,7 +923,6 @@ mod tests {
                 let len = CVPixelBufferGetBytesPerRowOfPlane(&buf, p) * CVPixelBufferGetHeightOfPlane(&buf, p);
                 std::ptr::write_bytes(CVPixelBufferGetBaseAddressOfPlane(&buf, p) as *mut u8, 128, len);
             }
-            CVPixelBufferUnlockBaseAddress(&buf, rw);
         }
         buf
     }
@@ -972,10 +935,13 @@ mod tests {
             let buf = grey_buffer(format, 64, 37);
             let want = Want { round: true, full_range: true, ..want_at(32, 18) };
             let image = render(&buf, want, &mut work).unwrap();
-            let (kind, full) = kind_of(u32::from_be_bytes(*format)).unwrap();
+            let (kind, full) = PixelLayout::of(u32::from_be_bytes(*format)).unwrap();
             // Untagged and under 720 lines, so the source is taken as BT.601.
-            let grey =
-                if kind == Kind::Bgra { [128.0 / 255.0; 3] } else { to_rgb([128.0; 3], ColorMatrix::Bt601, full) };
+            let grey = if kind == PixelLayout::Bgra {
+                [128.0 / 255.0; 3]
+            } else {
+                to_rgb([128.0; 3], ColorMatrix::Bt601, full)
+            };
             let [y, cb, cr] = from_rgb(grey, want.matrix, want.full_range);
             assert_eq!((image.w, image.h), (32, 18));
             assert!(image.y.iter().all(|v| *v == y), "{kind:?} luma");
@@ -998,7 +964,7 @@ mod tests {
         let mut scaler = Scaler::default();
         let mut out: [Vec<u8>; 3] = Default::default();
         for format in LAYOUTS {
-            let (kind, full) = kind_of(u32::from_be_bytes(*format)).unwrap();
+            let (kind, full) = PixelLayout::of(u32::from_be_bytes(*format)).unwrap();
             let frame = Frame::new(kind, 1280, 720);
             let view = frame.view(ColorMatrix::Bt709, full);
             // The inset in a 1080p and in a 4K recording, then one large enough not to be shrinking.

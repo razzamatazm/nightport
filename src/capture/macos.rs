@@ -83,13 +83,10 @@ impl Frame {
     /// not be locked for reading.
     pub fn with_planes<R>(&self, f: impl FnOnce(&[Plane]) -> R) -> Option<R> {
         let buf: &CVPixelBuffer = &self.buf;
-        // SAFETY: `buf` is a live pixel buffer; a lock that succeeds here is released below.
-        if unsafe { CVPixelBufferLockBaseAddress(buf, CVPixelBufferLockFlags::ReadOnly) } != 0 {
-            return None;
-        }
+        let _lock = Locked::read(buf)?;
         let result = {
             // SAFETY: the buffer is locked for reading, so the plane's address and stride describe
-            // memory that stays valid until the unlock below.
+            // memory that stays valid until `_lock` is dropped.
             let plane = |i: usize| unsafe {
                 let stride = CVPixelBufferGetBytesPerRowOfPlane(buf, i);
                 let h = CVPixelBufferGetHeightOfPlane(buf, i);
@@ -108,10 +105,6 @@ impl Frame {
                 },
             }
         };
-        // SAFETY: balances the lock taken above.
-        unsafe {
-            CVPixelBufferUnlockBaseAddress(buf, CVPixelBufferLockFlags::ReadOnly);
-        }
         Some(result)
     }
 }
@@ -125,17 +118,37 @@ const FMT_BGRA: u32 = FourCc::new(b"BGRA").0;
 /// Pixel formats the renderer can take directly, in no particular order.
 const RENDERABLE: [u32; 5] = [FMT_420V, FMT_420F, FMT_2VUY, FMT_YUVS, FMT_BGRA];
 
-fn layout_of(format: u32) -> Option<(PixelLayout, bool)> {
-    Some(match format {
-        FMT_420V => (PixelLayout::Nv12, false),
-        FMT_420F => (PixelLayout::Nv12, true),
-        FMT_2VUY => (PixelLayout::Uyvy, false),
-        FMT_YUVS => (PixelLayout::Yuyv, false),
-        FMT_BGRA => (PixelLayout::Bgra, true),
-        _ => return None,
-    })
+/// A pixel buffer's memory, locked until this is dropped.
+pub struct Locked<'a> {
+    buf: &'a CVPixelBuffer,
+    flags: CVPixelBufferLockFlags,
 }
 
+impl<'a> Locked<'a> {
+    /// Lock for reading. `None` if CoreVideo refuses.
+    pub fn read(buf: &'a CVPixelBuffer) -> Option<Self> {
+        Self::lock(buf, CVPixelBufferLockFlags::ReadOnly)
+    }
+
+    /// Lock for reading and writing. `None` if CoreVideo refuses.
+    pub fn write(buf: &'a CVPixelBuffer) -> Option<Self> {
+        Self::lock(buf, CVPixelBufferLockFlags::empty())
+    }
+
+    fn lock(buf: &'a CVPixelBuffer, flags: CVPixelBufferLockFlags) -> Option<Self> {
+        // SAFETY: `buf` is a live pixel buffer; a lock that succeeds is released in `drop`.
+        (unsafe { CVPixelBufferLockBaseAddress(buf, flags) } == 0).then_some(Self { buf, flags })
+    }
+}
+
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        // SAFETY: balances the lock taken in `lock`, with the same flags.
+        unsafe {
+            CVPixelBufferUnlockBaseAddress(self.buf, self.flags);
+        }
+    }
+}
 /// The buffer's YCbCr matrix tag, if it has one.
 pub fn matrix_tag(buf: &CVPixelBuffer) -> Option<ColorMatrix> {
     // SAFETY: the key is a CoreVideo constant and a null mode pointer is allowed.
@@ -235,7 +248,7 @@ impl SampleDelegate {
         let decoded = tag.is_none();
         let normalized = ivars.tap.as_ref().is_some_and(|tap| tap.video(sample, decoded));
         let format = CVPixelBufferGetPixelFormatType(&buf);
-        let Some((layout, full_range)) = layout_of(format) else {
+        let Some((layout, full_range)) = PixelLayout::of(format) else {
             return;
         };
         let width = CVPixelBufferGetWidth(&buf) as u32;
@@ -249,7 +262,7 @@ impl SampleDelegate {
                 layout,
                 full_range,
                 // Untagged: HD sources are 709 by convention, SD are 601.
-                matrix: tag.unwrap_or(if height >= 720 { ColorMatrix::Bt709 } else { ColorMatrix::Bt601 }),
+                matrix: tag.unwrap_or(ColorMatrix::assumed(height as usize)),
                 decoded,
                 normalized,
                 pts,

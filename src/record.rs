@@ -18,10 +18,11 @@ use objc2_av_foundation::{
     AVAssetWriter, AVAssetWriterInput, AVAssetWriterInputPixelBufferAdaptor, AVAssetWriterStatus, AVFileTypeMPEG4,
     AVMediaTypeAudio, AVMediaTypeVideo, AVVideoAllowFrameReorderingKey, AVVideoAverageBitRateKey, AVVideoCodecKey,
     AVVideoCodecTypeH264, AVVideoCodecTypeHEVC, AVVideoColorPrimariesKey, AVVideoColorPrimaries_ITU_R_709_2,
-    AVVideoColorPropertiesKey, AVVideoCompressionPropertiesKey, AVVideoExpectedSourceFrameRateKey, AVVideoHeightKey,
-    AVVideoMaxKeyFrameIntervalDurationKey, AVVideoPixelAspectRatioHorizontalSpacingKey, AVVideoPixelAspectRatioKey,
-    AVVideoPixelAspectRatioVerticalSpacingKey, AVVideoProfileLevelH264HighAutoLevel, AVVideoProfileLevelKey,
-    AVVideoTransferFunctionKey, AVVideoTransferFunction_ITU_R_709_2, AVVideoWidthKey, AVVideoYCbCrMatrixKey,
+    AVVideoColorPrimaries_SMPTE_C, AVVideoColorPropertiesKey, AVVideoCompressionPropertiesKey,
+    AVVideoExpectedSourceFrameRateKey, AVVideoHeightKey, AVVideoMaxKeyFrameIntervalDurationKey,
+    AVVideoPixelAspectRatioHorizontalSpacingKey, AVVideoPixelAspectRatioKey, AVVideoPixelAspectRatioVerticalSpacingKey,
+    AVVideoProfileLevelH264HighAutoLevel, AVVideoProfileLevelKey, AVVideoTransferFunctionKey,
+    AVVideoTransferFunction_ITU_R_709_2, AVVideoWidthKey, AVVideoYCbCrMatrixKey, AVVideoYCbCrMatrix_ITU_R_601_4,
     AVVideoYCbCrMatrix_ITU_R_709_2,
 };
 use objc2_avf_audio::{AVEncoderBitRateKey, AVFormatIDKey, AVNumberOfChannelsKey, AVSampleRateKey};
@@ -35,14 +36,13 @@ use objc2_core_video::{
     kCVPixelBufferHeightKey, kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey, CVPixelBuffer,
     CVPixelBufferGetBaseAddress, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRow,
     CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane,
-    CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
-    CVPixelBufferPool, CVPixelBufferUnlockBaseAddress,
+    CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth, CVPixelBufferPool,
 };
 use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
 use parking_lot::Mutex;
 
 use crate::audio::MicSource;
-use crate::capture::{ColorMatrix, FourCc, SampleTap};
+use crate::capture::{ColorMatrix, Locked, PixelLayout, SampleTap};
 use crate::inset::{self, InsetFeed, InsetSpec, Want};
 use crate::settings::LevelsMode;
 
@@ -200,10 +200,18 @@ fn dict(pairs: &[(&NSString, &AnyObject)]) -> Retained<NSDictionary<NSString, An
     NSDictionary::from_slices(&keys, &values)
 }
 
+/// Whether a recording must be HEVC. H.264 plays everywhere, but the
+/// hardware H.264 encoder runs out of room near 440 million pixels a second:
+/// it skips frames at 4K60, and at 1440p120 whenever the machine does
+/// anything else, such as saving a screenshot. HEVC takes both in stride.
+fn needs_hevc(w: usize, h: usize, fps: f64) -> bool {
+    (w * h) as f64 * fps > 300e6
+}
+
 fn bitrate(w: usize, h: usize, fps: f64) -> i32 {
-    // About 0.12 bits per pixel for H.264 (15 Mbps at 1080p60); HEVC, used
-    // above 1440p, needs roughly two thirds of that (40 Mbps at 4K60).
-    let per_pixel = if w > 2560 { 0.08 } else { 0.12 };
+    // About 0.12 bits per pixel for H.264 (15 Mbps at 1080p60); HEVC needs
+    // roughly two thirds of that (40 Mbps at 4K60).
+    let per_pixel = if needs_hevc(w, h, fps) { 0.08 } else { 0.12 };
     ((w * h) as f64 * fps.clamp(24.0, 120.0) * per_pixel).clamp(4e6, 90e6) as i32
 }
 
@@ -231,9 +239,7 @@ impl Writer {
             // No B-frames: the encoder keeps pace with a live source, and
             // the file is easier to scrub and cut.
             let reorder = NSNumber::new_bool(false);
-            // H.264 plays everywhere, but the hardware H.264 encoder cannot
-            // keep up with 4K60. Past 1440p the file is HEVC, which can.
-            let hevc = w > 2560 || std::env::var_os("ARCADE_HEVC").is_some();
+            let hevc = needs_hevc(w, h, fps) || std::env::var_os("ARCADE_HEVC").is_some();
             let mut props = vec![
                 (AVVideoAllowFrameReorderingKey.unwrap(), any(&*reorder)),
                 (AVVideoAverageBitRateKey.unwrap(), any(&*rate)),
@@ -245,12 +251,16 @@ impl Writer {
             }
             let compression = dict(&props);
             let codec = if hevc { AVVideoCodecTypeHEVC.unwrap() } else { AVVideoCodecTypeH264.unwrap() };
-            // Capture cards deliver BT.709 video. Saying so in the file stops
-            // players from guessing.
+            // Capture cards deliver BT.709 video, or BT.601 below high
+            // definition. Saying so in the file stops players from guessing.
+            let (primaries, matrix) = match ColorMatrix::assumed(h) {
+                ColorMatrix::Bt601 => (AVVideoColorPrimaries_SMPTE_C.unwrap(), AVVideoYCbCrMatrix_ITU_R_601_4.unwrap()),
+                _ => (AVVideoColorPrimaries_ITU_R_709_2.unwrap(), AVVideoYCbCrMatrix_ITU_R_709_2.unwrap()),
+            };
             let color = dict(&[
-                (AVVideoColorPrimariesKey.unwrap(), any(AVVideoColorPrimaries_ITU_R_709_2.unwrap())),
+                (AVVideoColorPrimariesKey.unwrap(), any(primaries)),
                 (AVVideoTransferFunctionKey.unwrap(), any(AVVideoTransferFunction_ITU_R_709_2.unwrap())),
-                (AVVideoYCbCrMatrixKey.unwrap(), any(AVVideoYCbCrMatrix_ITU_R_709_2.unwrap())),
+                (AVVideoYCbCrMatrixKey.unwrap(), any(matrix)),
             ]);
             let (nw, nh) = (NSNumber::new_i32(w as i32), NSNumber::new_i32(h as i32));
             let mut pairs = vec![
@@ -545,19 +555,18 @@ fn expand_chroma(v: u8) -> u8 {
 /// Undo one step of range compression in place, leaving ordinary limited
 /// range video. See `video::Levels::LimitedTwice` for why this is needed.
 fn expand_levels(buf: &CVPixelBuffer) -> bool {
-    let rw = CVPixelBufferLockFlags::empty();
-    // SAFETY: the buffer is locked for writing and unlocked before returning. Each row slice is no
+    // SAFETY: the buffer is locked for writing until this returns. Each row slice is no
     // wider than the plane's stride and rows stop at the plane's height.
     unsafe {
-        if CVPixelBufferLockBaseAddress(buf, rw) != 0 {
+        let Some(_lock) = Locked::write(buf) else {
             return false;
-        }
+        };
         let mut edited = true;
-        let format = FourCc(CVPixelBufferGetPixelFormatType(buf));
+        let layout = PixelLayout::of(CVPixelBufferGetPixelFormatType(buf));
         let (w, h) = (CVPixelBufferGetWidth(buf), CVPixelBufferGetHeight(buf));
-        match &format.0.to_be_bytes() {
-            b"2vuy" | b"yuvs" => {
-                let luma_first = &format.0.to_be_bytes() == b"yuvs";
+        match layout {
+            Some((packed @ (PixelLayout::Uyvy | PixelLayout::Yuyv), _)) => {
+                let luma_first = packed == PixelLayout::Yuyv;
                 let stride = CVPixelBufferGetBytesPerRow(buf);
                 let base = CVPixelBufferGetBaseAddress(buf) as *mut u8;
                 for y in 0..h {
@@ -573,7 +582,8 @@ fn expand_levels(buf: &CVPixelBuffer) -> bool {
                     }
                 }
             }
-            b"420v" => {
+            // Full-range frames are never the twice-squeezed kind.
+            Some((PixelLayout::Nv12, false)) => {
                 for (plane, f) in [(0usize, expand_luma as fn(u8) -> u8), (1, expand_chroma)] {
                     let stride = CVPixelBufferGetBytesPerRowOfPlane(buf, plane);
                     let rows = CVPixelBufferGetHeightOfPlane(buf, plane);
@@ -589,7 +599,6 @@ fn expand_levels(buf: &CVPixelBuffer) -> bool {
             }
             _ => edited = false,
         }
-        CVPixelBufferUnlockBaseAddress(buf, rw);
         edited
     }
 }
@@ -615,8 +624,8 @@ impl Recorder {
             pan: spec.pan,
             round: spec.round,
             // The file is tagged BT.709; standard definition stays 601.
-            matrix: if fh >= 720 { ColorMatrix::Bt709 } else { ColorMatrix::Bt601 },
-            full_range: &format.to_be_bytes() == b"420f",
+            matrix: ColorMatrix::assumed(fh),
+            full_range: matches!(PixelLayout::of(format), Some((_, true))),
         };
         self.feed.request(Some(want));
         let image = self.feed.latest()?;
@@ -729,6 +738,8 @@ impl SampleTap for Recorder {
         if !unsafe { w.video.isReadyForMoreMediaData() } {
             // The encoder is behind. Skip before paying for the inset copy.
             self.skipped.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: reading plain time values.
+            log::debug!("encoder not ready at {:.3} s", unsafe { pts.seconds() - w.start.seconds() });
             return fixed;
         }
         // With the inset on, the encoder gets a copy with the webcam drawn
@@ -742,6 +753,8 @@ impl SampleTap for Recorder {
             self.written.fetch_add(1, Ordering::Relaxed);
         } else {
             self.skipped.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: reading plain time values.
+            log::debug!("encoder refused the frame at {:.3} s", unsafe { pts.seconds() - w.start.seconds() });
         }
         fixed
     }
@@ -805,5 +818,7 @@ mod tests {
         assert!((14_000_000..17_000_000).contains(&bitrate(1920, 1080, 60.0)));
         assert!(bitrate(3840, 2160, 60.0) > bitrate(1920, 1080, 60.0));
         assert!(bitrate(3840, 2160, 60.0) <= 90_000_000);
+        assert!(needs_hevc(3840, 2160, 60.0) && needs_hevc(2560, 1440, 120.0));
+        assert!(!needs_hevc(2560, 1440, 60.0) && !needs_hevc(1920, 1080, 120.0));
     }
 }

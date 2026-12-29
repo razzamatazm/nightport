@@ -45,11 +45,21 @@ Measured on a ShadowCast 3 with a PS5 source, ten-second recordings:
 
 | Mode | Plain | Wide inset | Circle inset |
 | --- | --- | --- | --- |
-| 1440p120 | 1156 written, 19 skipped | 1166, 19 | 1163, 18 |
-| 4K60 | 595, 0 | 589, 0 | 592, 0 |
+| 1440p120 (HEVC) | 1197 written, 0 skipped | 1197, 0 | 1198, 0 |
+| 4K60 (HEVC) | 600, 0 | 600, 0 | 600, 0 |
 
-The 1440p120 skips are the first fraction of a second while the encoder
-starts, the same with and without the inset.
+The file opens 12 to 80 ms after the press: the recorder learns the sound's
+format while idle and warms the encoder once per frame size when capture
+starts. Without the warm-up the first open in a process takes 140 to 700 ms.
+`RUST_LOG=arcade=info` prints both times; `arcade=debug` prints the time of
+every skipped frame.
+
+`--rec` also takes a screenshot about two seconds before the recording
+ends. Skips that cluster there come from the screenshot, not the start:
+1440p120 as H.264 lost 19 frames to it, which is why that mode records as
+HEVC.
+
+Both tracks end within 0.05 s of each other at every size.
 
 The uncompressed 1080p "120" mode follows the source's rate, which wanders
 between about 90 and 115 on a PS5 menu. Do not use it to compare frame
@@ -88,8 +98,9 @@ its signature.
   twice, about 15 code values washed out, and carry no colour matrix tag.
   Uncompressed frames are tagged. `levels_for` uses the missing tag to apply
   `Levels::LimitedTwice`; recordings get the same fix on the CPU.
-- H.264 hardware encoding skips about 7% of frames at 4K60. Recordings above
-  2560 wide use HEVC, which skips none.
+- H.264 hardware encoding skips about 7% of frames at 4K60, and a burst of
+  frames at 1440p120 when a screenshot is saved. Recordings above 300 million
+  pixels a second (`needs_hevc` in `src/record.rs`) use HEVC, which skips none.
 
 ## Measuring colour error
 
