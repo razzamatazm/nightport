@@ -111,7 +111,8 @@ skipped. `--buffer` is the Length setting. `--last 15,30,all` saves several
 tails one after another, each to its own file. `--with-recording PATH` makes
 a normal recording around the save, starting five seconds before it and
 ten seconds long (`--recording-seconds N` changes that, and `--pause
-AT:FOR` pauses it, timed from its start), and prints that recording's
+AT:FOR` pauses it, timed from its start; `--recording-codec h264|hevc`
+gives it a codec the buffer does not have), and prints that recording's
 frames taken and skipped. Zero skipped is the bar for the recording and
 for the buffer alike: the two share one encoder (`src/encoder.rs`).
 `RUST_LOG=arcade=info` prints where each clip and each recording starts on
@@ -167,9 +168,9 @@ one hardware encoder on this Mac could not carry two: with the buffer
 taking every frame, a 4K60 recording skipped 100 of 530 frames, 1440p120
 320 of 1197, 1080p120 221 of 1198 and 1440p60 29 of 600. Asking either
 session to favour speed, or giving the two different codecs, changed
-nothing. Two sessions still happen when a recording asks for a different
-stream from the buffer's (see the README), and the log then says the
-recording has an encoder of its own.
+nothing. A recording that asks for a different stream from the buffer's
+gets an encoder of its own and the buffer starts again on it (see the
+README); the log says so.
 
 The encoder holds one to four frames when it keeps pace and up to ten in
 its first second, at 4K60 and at 1440p120. A frame is skipped when it holds

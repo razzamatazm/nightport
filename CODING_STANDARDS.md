@@ -32,11 +32,11 @@ one consumer, or the two drift.
 The picture is encoded once for both. The Mac's one hardware encoder
 cannot carry two full streams of the larger pictures, so a recording and
 the replay buffer share a `Feed` (`src/encoder.rs`) and each only packages
-its compressed frames. Do not give either an encoder of its own: the
-exception is a recording that asks for a different stream from the
-buffer's, which `Recorder::open_recording` handles. A change to the
+its compressed frames. The two are never on an encoder each: a recording
+that asks for a different stream from the buffer's takes the buffer with
+it (`Recorder::open_recording`, `open_replay`). A change to the
 encoder's load, or to what runs on its output thread (`Feed::open`'s
-callback, `Track::take`), needs the frame counts above with the buffer on
+callback, `Track::offer`), needs the frame counts above with the buffer on
 and a recording running, and neither may skip a frame.
 
 A compressed frame leans on the one before it. A writer that misses one
@@ -55,7 +55,7 @@ when the new pixel is opaque, as `inset::put` does.
 The buffer handed to `SampleTap::video` goes on to the screen. The one
 in-place edit is the levels fix, which the recorder reports back so the
 screen decodes it correctly. Anything else drawn for the file goes on a copy
-from the writer's pool.
+from the encoder's pool.
 
 ## Nothing that matters inside a log call
 

@@ -96,7 +96,8 @@ struct Writer {
 enum Role {
     /// A recording, and its number.
     Recording(u32),
-    Replay,
+    /// The replay buffer, and its number.
+    Replay(u8),
 }
 
 /// Where a writer's output goes.
@@ -240,9 +241,12 @@ pub struct Options {
     pub quality: Quality,
 }
 
-// SAFETY: the writer has one user at a time. While recording it sits behind
-// the recorder's mutex; `stop` takes it out of there before finishing it, and
-// from then on the completion handler is its only owner.
+// SAFETY: the writer has one user at a time, but for its video input. While
+// recording it sits behind the recorder's mutex; `stop` takes it out of there
+// before finishing it, and from then on the completion handler is its only
+// owner. The video input is also held by the feed's taps, where the encoder's
+// thread appends to it under the taps' mutex; the writer itself touches that
+// input only to close it, after `detach` has taken it off the feed.
 unsafe impl Send for Writer {}
 
 enum State {
@@ -478,14 +482,21 @@ impl Drop for Buffer {
     }
 }
 
-/// Shut a buffer's encoder down on a thread of its own. Cancelling a
-/// writer waits for the writer's own threads, which has been seen to take
-/// its time, and neither the capture queue nor the window can wait.
+/// Let go of a writer, or of something that may hold one, on a thread of
+/// its own. Cancelling a writer waits for the writer's own threads, which
+/// has been seen to take its time, and the last writer off an encoder
+/// waits for the encoder to hand back what it holds. Neither the capture
+/// queue nor the window can wait for either.
+fn drop_later<T: Send + 'static>(what: T) {
+    if let Err(e) = std::thread::Builder::new().name("writer-close".into()).spawn(move || drop(what)) {
+        log::warn!("could not close a writer off the calling thread: {e}");
+    }
+}
+
+/// Shut a replay buffer down, off the calling thread.
 fn close_later(buffer: Option<Buffer>) {
     if let Some(buffer) = buffer {
-        if let Err(e) = std::thread::Builder::new().name("replay-close".into()).spawn(move || drop(buffer)) {
-            log::warn!("replay buffer: {e}");
-        }
+        drop_later(buffer);
     }
 }
 
@@ -530,9 +541,10 @@ pub struct Recorder {
     /// Frames written and frames the encoder was too busy to take.
     pub written: Arc<AtomicU32>,
     pub skipped: Arc<AtomicU32>,
-    /// Numbers recordings, so a frame still in the encoder when one ends
-    /// cannot land in the next.
+    /// Number recordings and replay buffers, so a frame still in the
+    /// encoder when one ends cannot land in the next.
     recordings: AtomicU32,
+    buffers: AtomicU32,
     state: Mutex<State>,
     started: Mutex<Option<Stopwatch>>,
     /// Asked to pause. Takes effect on the next frame, which is where the
@@ -851,17 +863,15 @@ impl Writer {
                 cuts.push(self.timeline.last().cut);
                 taps.recording = Some(RecordingTap { id, track, cuts, in_flight: self.in_flight.clone() });
             }
-            Role::Replay => taps.replay = Some(track),
+            Role::Replay(id) => taps.replay = Some((id, track)),
         }
     }
 
     /// Stop taking the feed's frames. Harmless when not attached.
     fn detach(&self) {
-        let mut taps = self.feed.taps();
         match self.role {
-            Role::Recording(id) if taps.recording.as_ref().is_some_and(|tap| tap.id == id) => taps.recording = None,
-            Role::Replay if taps.replay.as_ref().is_some_and(|track| track.writes(&self.video)) => taps.replay = None,
-            _ => {}
+            Role::Recording(id) => self.feed.release_recording(id),
+            Role::Replay(id) => self.feed.release_replay(id),
         }
     }
 
@@ -874,8 +884,10 @@ impl Writer {
     /// much was left out, in seconds.
     fn resume(&mut self, pts: CMTime) -> f64 {
         let left_out = self.timeline.resume(pts);
-        if let Some(tap) = &mut self.feed.taps().recording {
-            tap.cuts.push(self.timeline.last().cut);
+        if let (Role::Recording(id), Some(tap)) = (self.role, &mut self.feed.taps().recording) {
+            if tap.id == id {
+                tap.cuts.push(self.timeline.last().cut);
+            }
         }
         self.needs_key = true;
         left_out
@@ -884,8 +896,8 @@ impl Writer {
     /// Where this writer sits on its feed, for the frame about to go in.
     fn route(&self) -> Route {
         match self.role {
-            Role::Recording(id) => Route { recording: Some((id, self.timeline.spans.len() as u32 - 1)), replay: false },
-            Role::Replay => Route { recording: None, replay: true },
+            Role::Recording(id) => Route { recording: Some((id, self.timeline.spans.len() as u32 - 1)), replay: None },
+            Role::Replay(id) => Route { recording: None, replay: Some(id) },
         }
     }
 
@@ -897,7 +909,7 @@ impl Writer {
         let mut key = self.claim(pts);
         if let Some(other) = with.as_deref_mut() {
             let theirs = other.route();
-            route = Route { recording: route.recording.or(theirs.recording), replay: route.replay || theirs.replay };
+            route = Route { recording: route.recording.or(theirs.recording), replay: route.replay.or(theirs.replay) };
             key |= other.claim(pts);
         }
         let taken = self.feed.encode(frame, pts, key, route);
@@ -944,6 +956,7 @@ impl Recorder {
             written: Default::default(),
             skipped: Default::default(),
             recordings: Default::default(),
+            buffers: Default::default(),
             state: Mutex::new(State::Idle),
             started: Mutex::new(None),
             want_paused: AtomicBool::new(false),
@@ -1017,7 +1030,10 @@ impl Recorder {
                 None
             } else {
                 *self.replay_ring.lock() = None;
-                replay.opening = None;
+                // A buffer that has just finished opening may be in there.
+                if let Some(opening) = replay.opening.take() {
+                    drop_later(opening);
+                }
                 replay.buffer.take()
             }
         };
@@ -1222,7 +1238,7 @@ impl Recorder {
         if let State::Writing(w) = &*state {
             if w.failed() {
                 let reason = w.failure();
-                *state = State::Idle;
+                drop_later(std::mem::replace(&mut *state, State::Idle));
                 *self.started.lock() = None;
                 self.feed.request(None);
                 return Some(reason);
@@ -1318,7 +1334,7 @@ impl Recorder {
 
     /// A copy of `buf` with the webcam inset drawn in, when there is one.
     /// The copy comes from the encoder's pool.
-    fn with_inset(&self, feed: &Feed, buf: &CVPixelBuffer) -> Option<CFRetained<CVPixelBuffer>> {
+    fn with_inset(&self, encoder: &Feed, buf: &CVPixelBuffer) -> Option<CFRetained<CVPixelBuffer>> {
         let format = CVPixelBufferGetPixelFormatType(buf);
         let (fw, fh) = (CVPixelBufferGetWidth(buf), CVPixelBufferGetHeight(buf));
         let placed = (*self.inset.lock())
@@ -1342,7 +1358,7 @@ impl Recorder {
         };
         self.feed.request(Some(want));
         let image = self.feed.latest()?;
-        let pool = feed.pool()?;
+        let pool = encoder.pool()?;
         let mut out: *mut CVPixelBuffer = std::ptr::null_mut();
         // SAFETY: `out` is a valid place for the pool to store its result.
         let status = unsafe { CVPixelBufferPool::create_pixel_buffer(None, &pool, NonNull::from(&mut out)) };
@@ -1398,8 +1414,10 @@ fn mix_microphone(sample: &CMSampleBuffer, mic: &mut MicSource) {
 impl Recorder {
     /// Open the file of a recording that was waiting for its first frame.
     /// It goes on the replay buffer's encoder when that makes the stream
-    /// the recording wants, and on one of its own otherwise.
-    fn open_recording(&self, state: &mut State, replay: &Replay, buf: &CVPixelBuffer, pts: CMTime) {
+    /// the recording wants. Otherwise it gets an encoder of its own, and a
+    /// buffer that was running on another is let go: `open_replay` starts
+    /// it again on the recording's, since two encoders at once cost frames.
+    fn open_recording(&self, state: &mut State, replay: &mut Replay, buf: &CVPixelBuffer, pts: CMTime) {
         let State::Armed { options, since, .. } = &*state else {
             return;
         };
@@ -1415,11 +1433,14 @@ impl Recorder {
         let size = (CVPixelBufferGetWidth(buf), CVPixelBufferGetHeight(buf), CVPixelBufferGetPixelFormatType(buf));
         let began = Instant::now();
         let spec = spec_of(size, options.fps, options.codec, options.quality, options.display_aspect);
-        let shared = replay.buffer.as_ref().map(|buffer| &buffer.writer.feed).filter(|feed| feed.spec == spec);
-        let feed = match shared {
-            Some(feed) => Ok(feed.clone()),
-            None => Feed::open(spec, just_before(pts), self.counts()),
-        };
+        let shared = replay.buffer.as_ref().map(|buffer| &buffer.writer.feed).filter(|feed| feed.spec == spec).cloned();
+        if shared.is_none() && replay.buffer.is_some() {
+            log::info!("replay buffer starts again: the recording asks for a different stream");
+            *self.replay_ring.lock() = None;
+            close_later(replay.buffer.take());
+        }
+        let on = if shared.is_some() { "the replay buffer's encoder" } else { "an encoder of its own" };
+        let feed = shared.map_or_else(|| Feed::open(spec, just_before(pts), self.counts()), Ok);
         let id = self.recordings.fetch_add(1, Ordering::Relaxed) % Route::IDS;
         let role = Role::Recording(id);
         match feed.and_then(|feed| Writer::open(Output::File(path), feed, role, audio_format, Some(pts))) {
@@ -1427,9 +1448,8 @@ impl Recorder {
                 // SAFETY: reading a plain time value.
                 let at = unsafe { pts.seconds() };
                 log::info!(
-                    "recording opened in {} ms, at {at:.4} s on the capture clock, on {}",
-                    began.elapsed().as_millis(),
-                    if shared.is_some() { "the replay buffer's encoder" } else { "an encoder of its own" }
+                    "recording opened in {} ms, at {at:.4} s on the capture clock, on {on}",
+                    began.elapsed().as_millis()
                 );
                 writer.attach();
                 *state = State::Writing(writer);
@@ -1444,26 +1464,38 @@ impl Recorder {
     }
 
     /// Start the replay buffer when it is wanted and not running, and
-    /// start it again when the frames change size. Its writer, and its
-    /// encoder unless a recording already runs one for the same stream,
-    /// are opened on another thread; the buffer begins with the first
-    /// frame after they are ready.
+    /// start it again when the frames change size. Its writers, and its
+    /// encoder, are opened on another thread; the buffer begins with the
+    /// first frame after they are ready.
+    ///
+    /// While a recording is being written the buffer runs on the
+    /// recording's encoder and no other, whatever stream the settings now
+    /// ask for: two encoders at once cost both frames at the larger
+    /// pictures. Once that recording has stopped, a buffer left holding a
+    /// stream the settings do not ask for starts again.
     fn open_replay(&self, replay: &mut Replay, state: &State, buf: &CVPixelBuffer, pts: CMTime) {
         let size = (CVPixelBufferGetWidth(buf), CVPixelBufferGetHeight(buf), CVPixelBufferGetPixelFormatType(buf));
         if replay.buffer.as_ref().is_some_and(|buffer| buffer.size != size) {
             *self.replay_ring.lock() = None;
             close_later(replay.buffer.take());
         }
-        if replay.opening.as_ref().is_some_and(|(_, made_for)| *made_for != size) {
-            replay.opening = None;
-        }
-        if replay.buffer.is_some() || replay.broken {
-            return;
+        if let Some(opening) = replay.opening.take_if(|(_, made_for)| *made_for != size) {
+            drop_later(opening);
         }
         let recording = match state {
             State::Writing(writer) => Some(&writer.feed),
             _ => None,
         };
+        let wanted = replay.want.as_ref().map(|w| spec_of(size, w.fps, w.codec, w.quality, w.display_aspect));
+        let outlived = |buffer: &Buffer| recording.is_none() && wanted.as_ref() != Some(&buffer.writer.feed.spec);
+        if replay.want.is_some() && replay.buffer.as_ref().is_some_and(outlived) {
+            log::info!("replay buffer starts again: the recording whose stream it held has stopped");
+            *self.replay_ring.lock() = None;
+            close_later(replay.buffer.take());
+        }
+        if replay.buffer.is_some() || replay.broken {
+            return;
+        }
         if let Some((slot, _)) = &replay.opening {
             let Some(opened) = slot.lock().take() else {
                 return;
@@ -1471,13 +1503,9 @@ impl Recorder {
             replay.opening = None;
             match opened {
                 // A recording began while this buffer's encoder was opening, and runs one of
-                // its own for the same stream. Two would cost the recording frames, so this
-                // one is let go and the buffer opened again below, on the recording's.
-                Ok(buffer)
-                    if recording.is_some_and(|feed| {
-                        feed.spec == buffer.writer.feed.spec && !Arc::ptr_eq(feed, &buffer.writer.feed)
-                    }) =>
-                {
+                // its own. This one is let go and the buffer opened again below, on the
+                // recording's.
+                Ok(buffer) if recording.is_some_and(|feed| !Arc::ptr_eq(feed, &buffer.writer.feed)) => {
                     close_later(Some(buffer));
                 }
                 Ok(mut buffer) => {
@@ -1507,9 +1535,12 @@ impl Recorder {
         if want.with_audio && audio_format.is_none() && replay.since.elapsed() < Duration::from_millis(700) {
             return;
         }
-        let spec = spec_of(size, want.fps, want.codec, want.quality, want.display_aspect);
-        let shared = recording.filter(|feed| feed.spec == spec).cloned();
+        let Some(spec) = wanted else {
+            return;
+        };
+        let shared = recording.cloned();
         let counts = self.counts();
+        let id = (self.buffers.fetch_add(1, Ordering::Relaxed) % u32::from(Route::BUFFERS)) as u8;
         let slot = Arc::new(Mutex::new(None));
         let result = slot.clone();
         let spawned = std::thread::Builder::new().name("replay-open".into()).spawn(move || {
@@ -1519,7 +1550,7 @@ impl Recorder {
             // Every frame to come is later than the one that asked for the buffer.
             let feed = shared.map_or_else(|| Feed::open(spec, pts, counts), Ok);
             let opened = feed.and_then(|feed| {
-                Writer::open(Output::Memory(ring.clone(), pts), feed, Role::Replay, audio_format, None)
+                Writer::open(Output::Memory(ring.clone(), pts), feed, Role::Replay(id), audio_format, None)
             });
             log::info!("replay buffer opened in {} ms, on {on}", began.elapsed().as_millis());
             *result.lock() = Some(opened.map(|writer| Buffer { writer, ring, size }));
@@ -1550,7 +1581,7 @@ impl SampleTap for Recorder {
         }
         // SAFETY: plain accessors on a sample buffer that stays alive for this call.
         let (pts, at) = unsafe { (sample.presentation_time_stamp(), sample.presentation_time_stamp().seconds()) };
-        self.open_recording(&mut state, &replay, &buf, pts);
+        self.open_recording(&mut state, &mut replay, &buf, pts);
         self.open_replay(&mut replay, &state, &buf, pts);
 
         // The frame goes to the recording unless it is paused, and to the
@@ -1605,8 +1636,10 @@ impl SampleTap for Recorder {
         // screen untouched.
         let composed = self.with_inset(&first.feed, &buf);
         let frame: &CVPixelBuffer = composed.as_deref().unwrap_or(&buf);
-        // One encoder for both is the usual case, and then the frame is
-        // encoded once. With one each, each gets the frame.
+        // One encoder for both, and the frame is encoded once.
+        // `open_recording` and `open_replay` never leave them on one each;
+        // were they, a frame routed to both would reach neither file whole,
+        // so each would get the frame from its own.
         let together = matches!((&recording, &buffer), (Some(r), Some(b)) if Arc::ptr_eq(&r.feed, &b.feed));
         let (for_file, for_buffer) = (recording.is_some(), buffer.is_some());
         let (filed, buffered) = match (recording, buffer) {
@@ -1833,7 +1866,7 @@ mod tests {
         let spec = spec_of((w, h, NV12), fps as f64, Codec::Auto, Quality::Standard, None);
         let feed = Feed::open(spec, frames(-1, 60), Counts::default()).expect("encoder opens");
         let output = Output::Memory(ring.clone(), frames(0, 60));
-        let mut writer = Writer::open(output, feed, Role::Replay, None, Some(frames(0, 60))).expect("writer opens");
+        let mut writer = Writer::open(output, feed, Role::Replay(0), None, Some(frames(0, 60))).expect("writer opens");
         writer.attach();
         let noise = noise(w, h * 3 / 2);
         let mut held_at = Vec::new();
@@ -1880,7 +1913,7 @@ mod tests {
         let spec = spec_of((w, h, NV12), fps as f64, Codec::Auto, Quality::Standard, None);
         let feed = Feed::open(spec, frames(-1, 60), counts.clone()).expect("encoder opens");
         let output = Output::Memory(ring.clone(), frames(0, 60));
-        let mut buffer = Writer::open(output, feed.clone(), Role::Replay, Some((48_000.0, 2)), None).expect("opens");
+        let mut buffer = Writer::open(output, feed.clone(), Role::Replay(0), Some((48_000.0, 2)), None).expect("opens");
         buffer.begin(frames(0, 60));
         buffer.attach();
         let path = scratch("shared");

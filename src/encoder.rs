@@ -65,7 +65,8 @@ pub struct Spec {
 pub struct Route {
     /// The recording's number and the span of its timeline the frame falls in.
     pub recording: Option<(u32, u32)>,
-    pub replay: bool,
+    /// The replay buffer's number.
+    pub replay: Option<u8>,
 }
 
 /// The value carried by the frame that primes the encoder. No route packs to it.
@@ -74,18 +75,23 @@ const PRIME: usize = usize::MAX;
 impl Route {
     /// Recording numbers run below this.
     pub const IDS: u32 = 1 << 24;
+    /// Replay buffer numbers run below this. One bit of the eight under
+    /// the recording's number is left clear, which keeps every route
+    /// apart from `PRIME`.
+    pub const BUFFERS: u8 = 1 << 5;
 
     fn pack(self) -> usize {
         let (id, span) = self.recording.unwrap_or((0, 0));
-        usize::from(self.replay)
+        usize::from(self.replay.is_some())
             | usize::from(self.recording.is_some()) << 1
+            | ((self.replay.unwrap_or(0) % Self::BUFFERS) as usize) << 2
             | ((id % Self::IDS) as usize) << 8
             | (span as usize) << 32
     }
 
     fn unpack(tag: usize) -> Self {
         let recording = (tag & 2 != 0).then_some((((tag >> 8) & 0x00ff_ffff) as u32, (tag >> 32) as u32));
-        Self { recording, replay: tag & 1 != 0 }
+        Self { recording, replay: (tag & 1 != 0).then_some(((tag >> 2) as u8) % Self::BUFFERS) }
     }
 }
 
@@ -393,9 +399,21 @@ impl Track {
         Self { input, gate: Gate::default() }
     }
 
-    /// True if this is the track `input` writes.
-    pub fn writes(&self, input: &AVAssetWriterInput) -> bool {
-        std::ptr::eq(&*self.input, input)
+    /// Take what the encoder handed back for a frame meant for this
+    /// track: the frame, to go in `cut` earlier than it was taken, or
+    /// nothing if the encoder dropped it. False if the writer did not get
+    /// it, whatever the reason: the frames after it lean on it, or on a
+    /// keyframe that was asked for in its place, so the track then waits
+    /// for the next keyframe.
+    fn offer(&mut self, sample: Option<&CMSampleBuffer>, cut: Option<CMTime>) -> bool {
+        let taken = match (sample, cut) {
+            (Some(sample), Some(cut)) => self.take(sample, cut),
+            _ => false,
+        };
+        if !taken {
+            self.gate.lost();
+        }
+        taken
     }
 
     /// Append a frame, `cut` earlier than it was taken. False if the
@@ -404,20 +422,16 @@ impl Track {
         if !self.gate.admit(is_key(sample)) {
             return false;
         }
-        // SAFETY: a readiness read and an append on a live writer input, from the encoder's
-        // thread, which is the only one that writes video. Each buffer is alive for the call.
-        let taken = unsafe {
+        // SAFETY: a readiness read and an append on a live writer input, under the taps' mutex,
+        // which is the only place video is written. Each buffer is alive for the call.
+        unsafe {
             self.input.isReadyForMoreMediaData()
                 && if cut.value == 0 {
                     self.input.appendSampleBuffer(sample)
                 } else {
                     crate::record::moved_earlier(sample, cut).is_some_and(|moved| self.input.appendSampleBuffer(&moved))
                 }
-        };
-        if !taken {
-            self.gate.lost();
         }
-        taken
     }
 }
 
@@ -437,7 +451,9 @@ pub struct RecordingTap {
 #[derive(Default)]
 pub struct Taps {
     pub recording: Option<RecordingTap>,
-    pub replay: Option<Track>,
+    /// The replay buffer's track and its number: a late frame for the
+    /// buffer before must not land in this one.
+    pub replay: Option<(u8, Track)>,
 }
 
 // SAFETY: the writer inputs are only ever used under the mutex the taps sit behind.
@@ -457,6 +473,7 @@ pub struct Feed {
     pub spec: Spec,
     encoder: Encoder,
     format: CFRetained<CMFormatDescription>,
+    counts: Counts,
     taps: Arc<Mutex<Taps>>,
     /// A writer missed a frame and needs a keyframe to carry on from.
     want_key: Arc<AtomicBool>,
@@ -480,36 +497,28 @@ impl Feed {
         let taps = Arc::new(Mutex::new(Taps::default()));
         let (want_key, troubled) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let (to, again, trouble) = (taps.clone(), want_key.clone(), troubled.clone());
+        let tally = counts.clone();
         let on_frame: OnFrame = Box::new(move |tag, sample| {
             let route = Route::unpack(tag);
             let mut taps = to.lock();
+            // SAFETY: reading a constant the framework never changes.
+            let zero = unsafe { objc2_core_media::kCMTimeZero };
             let mut lost = false;
-            if let Some((id, span)) = route.recording {
-                if let Some(tap) = taps.recording.as_mut().filter(|tap| tap.id == id) {
-                    let cut = tap.cuts.get(span as usize).copied();
-                    let taken = match (sample, cut) {
-                        (Some(sample), Some(cut)) => {
-                            let taken = tap.track.take(sample, cut);
-                            lost |= !taken;
-                            taken
-                        }
-                        // The encoder dropped it. What follows does not lean on it.
-                        _ => false,
-                    };
-                    let count = if taken { &counts.written } else { &counts.skipped };
-                    count.fetch_add(1, Ordering::Relaxed);
-                    tap.in_flight.fetch_sub(1, Ordering::Relaxed);
-                }
+            let recording = route.recording.and_then(|(id, span)| {
+                let tap = taps.recording.as_mut().filter(|tap| tap.id == id)?;
+                tap.in_flight.fetch_sub(1, Ordering::Relaxed);
+                Some((&mut tap.track, tap.cuts.get(span as usize).copied(), &tally.written, &tally.skipped))
+            });
+            if let Some((track, cut, written, skipped)) = recording {
+                let taken = track.offer(sample, cut);
+                lost |= !taken;
+                if taken { written } else { skipped }.fetch_add(1, Ordering::Relaxed);
             }
-            if let Some(track) = taps.replay.as_mut().filter(|_| route.replay) {
-                let taken = sample.is_some_and(|sample| {
-                    // SAFETY: reading a constant the framework never changes.
-                    let taken = track.take(sample, unsafe { objc2_core_media::kCMTimeZero });
-                    lost |= !taken;
-                    taken
-                });
-                let count = if taken { &counts.replay_frames } else { &counts.replay_skipped };
-                count.fetch_add(1, Ordering::Relaxed);
+            let buffer = route.replay.and_then(|id| taps.replay.as_mut().filter(|(buffer, _)| *buffer == id));
+            if let Some((_, track)) = buffer {
+                let taken = track.offer(sample, Some(zero));
+                lost |= !taken;
+                if taken { &tally.replay_frames } else { &tally.replay_skipped }.fetch_add(1, Ordering::Relaxed);
             }
             if lost {
                 again.store(true, Ordering::Relaxed);
@@ -518,7 +527,7 @@ impl Feed {
         });
         let encoder = Encoder::open(&spec, on_frame)?;
         let format = encoder.prime(before)?;
-        Ok(Arc::new(Self { spec, encoder, format, taps, want_key, troubled, refused: AtomicU32::new(0) }))
+        Ok(Arc::new(Self { spec, encoder, format, counts, taps, want_key, troubled, refused: AtomicU32::new(0) }))
     }
 
     /// What the stream is: what a writer needs to know to take its frames.
@@ -533,6 +542,21 @@ impl Feed {
 
     pub fn taps(&self) -> parking_lot::MutexGuard<'_, Taps> {
         self.taps.lock()
+    }
+
+    /// Take recording `id` off the feed, if it is on it. Frames of its
+    /// still in the encoder will find no file to go to, so they are
+    /// counted as skipped here.
+    pub fn release_recording(&self, id: u32) {
+        let mut taps = self.taps.lock();
+        if let Some(tap) = taps.recording.take_if(|tap| tap.id == id) {
+            self.counts.skipped.fetch_add(tap.in_flight.swap(0, Ordering::Relaxed), Ordering::Relaxed);
+        }
+    }
+
+    /// Take replay buffer `id` off the feed, if it is on it.
+    pub fn release_replay(&self, id: u8) {
+        self.taps.lock().replay.take_if(|(buffer, _)| *buffer == id);
     }
 
     /// True if the encoder is holding more frames than it does when it keeps pace.
@@ -580,16 +604,16 @@ mod tests {
     #[test]
     fn a_route_survives_the_trip_through_the_encoder() {
         for route in [
-            Route { recording: None, replay: true },
-            Route { recording: Some((1, 0)), replay: false },
-            Route { recording: Some((7, 3)), replay: true },
-            // Many recordings and many pauses into a long session.
-            Route { recording: Some((0x00ab_cdef, 70_000)), replay: true },
+            Route { recording: None, replay: Some(0) },
+            Route { recording: Some((1, 0)), replay: None },
+            Route { recording: Some((7, 3)), replay: Some(5) },
+            // Many recordings, many pauses and many restarts of the buffer into a long session.
+            Route { recording: Some((0x00ab_cdef, 70_000)), replay: Some(31) },
         ] {
             assert_eq!(Route::unpack(route.pack()), route);
         }
         // Nothing a real frame carries looks like the frame that primes the encoder.
-        assert_ne!(Route { recording: Some((0x00ff_ffff, u32::MAX)), replay: true }.pack(), PRIME);
+        assert_ne!(Route { recording: Some((0x00ff_ffff, u32::MAX)), replay: Some(31) }.pack(), PRIME);
     }
 
     #[test]

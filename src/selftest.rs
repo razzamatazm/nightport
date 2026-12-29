@@ -63,7 +63,11 @@ pub fn quality_arg() -> crate::settings::Quality {
 
 /// `--codec h264|hevc` overrides the automatic choice.
 fn codec_arg() -> crate::settings::Codec {
-    match arg("--codec").as_deref() {
+    codec_named("--codec")
+}
+
+fn codec_named(flag: &str) -> crate::settings::Codec {
+    match arg(flag).as_deref() {
         Some("h264") => crate::settings::Codec::H264,
         Some("hevc") => crate::settings::Codec::Hevc,
         _ => crate::settings::Codec::Auto,
@@ -333,7 +337,8 @@ pub fn record(out: &str) -> Result<(), String> {
 /// name. `--with-recording PATH` also makes a normal recording around the
 /// save, starting five seconds before it and ten seconds long, or
 /// `--recording-seconds N`. `--pause AT:FOR` pauses that recording, timed
-/// from its start. `--mic`, `--aspect`,
+/// from its start, and `--recording-codec` gives it a codec the buffer does
+/// not have, which should start the buffer again on the recording's encoder. `--mic`, `--aspect`,
 /// `--codec` and `--quality` are as for `--record`.
 pub fn replay(out: &str) -> Result<(), String> {
     use crate::record::{Options, Recorder, ReplayOptions};
@@ -411,6 +416,7 @@ pub fn replay(out: &str) -> Result<(), String> {
         }
         if let (Some(path), None, true) = (&recording, recording_began, t + 5 >= seconds) {
             let _ = std::fs::remove_file(path);
+            let codec = if arg("--recording-codec").is_some() { codec_named("--recording-codec") } else { codec };
             let options = Options { with_audio: audio.is_some(), fps, mic: None, display_aspect, codec, quality };
             recorder.start(path.into(), options);
             recording_began = Some(Instant::now());

@@ -129,11 +129,14 @@ at that frame, which the buffer gets as well, and while the buffer is on a
 recording has a keyframe every second, as the buffer does, instead of
 every two.
 
-If a recording asks for a different stream from the one the buffer holds
-(the codec, the quality or the shape changed in the last moment before
-the press, before the buffer had started again), each gets an encoder of
-its own until the buffer catches up, and at the larger modes either may
-then skip frames.
+While a recording is being written the buffer holds the recording's
+stream and no other. If the codec, the quality or the shape differ from
+the buffer's at the press (they were changed in the moment before it, and
+the buffer had not yet started again), the buffer is emptied and starts
+again with the recording. If they are changed during a recording, the
+buffer starts again as it would at any time, still holds the recording's
+stream until the recording stops, and then starts once more with the new
+settings.
 
 ## Keys
 
@@ -199,6 +202,7 @@ These run headless and exit.
     arcade --replay out.mp4 [--mode ...] [--seconds N] [--buffer N] [--last N[,N...]]
         [--with-recording rec.mp4]        # run the replay buffer, save from it, print
                                           # frames buffered and skipped; flags as --record
+        [--recording-seconds N] [--recording-codec h264|hevc]
     arcade --audio-test shadowcast        # run the monitor and print buffer stats
     arcade --latency [--mode ...] [--samples N]   # time a flash through the card; needs
                                           # this Mac's video output cabled into it
