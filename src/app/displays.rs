@@ -9,7 +9,10 @@ use std::time::{Duration, Instant};
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
-use objc2_app_kit::{NSScreen, NSView, NSWindow, NSWindowDidExitFullScreenNotification, NSWindowStyleMask};
+use objc2_app_kit::{
+    NSFloatingWindowLevel, NSNormalWindowLevel, NSScreen, NSView, NSWindow, NSWindowDidExitFullScreenNotification,
+    NSWindowStyleMask,
+};
 use objc2_core_foundation::{CFRetained, CFUUID};
 use objc2_foundation::{ns_string, NSNotification, NSNotificationCenter, NSNumber, NSPoint, NSRect, NSSize};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -149,6 +152,19 @@ impl WindowPlace {
         if !fullscreen && moved.elapsed() > Duration::from_secs(3) {
             ivars.home.set(None);
             self.window().setFrame_display(home, true);
+        }
+    }
+
+    /// Hold the window above other apps' windows, or stop. Called once a
+    /// frame and compared with the window's real level, because entering
+    /// and leaving fullscreen reset it. A fullscreen window has a space to
+    /// itself and stays at the normal level.
+    pub fn keep_on_top(&self, on: bool) {
+        let window = self.window();
+        let fullscreen = window.styleMask().contains(NSWindowStyleMask::FullScreen);
+        let level = if on && !fullscreen { NSFloatingWindowLevel } else { NSNormalWindowLevel };
+        if window.level() != level {
+            window.setLevel(level);
         }
     }
 

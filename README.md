@@ -111,7 +111,8 @@ pressed with Cmd held does nothing unless it is listed here.
 Double-clicking the picture also toggles fullscreen. View, Full Screen On
 picks the display fullscreen uses, whichever way it is entered; the window
 goes back where it was afterwards. The choice is remembered, and while that
-display is unplugged fullscreen uses the display the window is on. When a capture card is
+display is unplugged fullscreen uses the display the window is on. View,
+Always on Top keeps the window above other apps' windows. When a capture card is
 connected and access was granted before, capture starts as the app opens
 (Settings, General turns that off).
 

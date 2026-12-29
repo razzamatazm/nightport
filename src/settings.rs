@@ -157,6 +157,8 @@ pub struct Settings {
     /// Display that fullscreen uses, by the system's UUID for it. `None`,
     /// or a display that is not connected, is the one the window is on.
     pub fullscreen_display: Option<String>,
+    /// Keep the window above other apps' windows.
+    pub always_on_top: bool,
     pub show_stats: bool,
 }
 
@@ -195,6 +197,7 @@ impl Default for Settings {
             pip_pan_y: 0.0,
             auto_start: true,
             fullscreen_display: None,
+            always_on_top: false,
             show_stats: false,
         }
     }
@@ -269,6 +272,7 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"volume": 0.5}"#).unwrap();
         assert_eq!(s.volume, 0.5);
         assert_eq!(s.fullscreen_display, None);
+        assert!(!s.always_on_top);
     }
 
     #[test]

@@ -383,6 +383,7 @@ impl App {
                 Command::Fullscreen => self.toggle_fullscreen(ctx),
                 Command::FullscreenOn(display) => self.settings.fullscreen_display = display,
                 Command::Stats => self.toggle_stats(),
+                Command::AlwaysOnTop => self.settings.always_on_top = !self.settings.always_on_top,
             }
         }
     }
@@ -399,6 +400,7 @@ impl App {
             fullscreen: self.fullscreen,
             fullscreen_display: self.settings.fullscreen_display.clone(),
             stats: self.settings.show_stats,
+            always_on_top: self.settings.always_on_top,
         }
     }
 
@@ -468,6 +470,7 @@ impl App {
         }
         if let Some(place) = &self.place {
             place.settle();
+            place.keep_on_top(self.settings.always_on_top);
         }
 
         let peak = self.audio_shared.take_peak();

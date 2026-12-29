@@ -28,11 +28,12 @@ pub enum Command {
     /// Use this display for fullscreen. `None` is the one the window is on.
     FullscreenOn(Option<String>),
     Stats,
+    AlwaysOnTop,
 }
 
 /// Commands that need nothing but their name. An item carries its place in
 /// this list, plus one, as its tag.
-const SIMPLE: [Command; 7] = [
+const SIMPLE: [Command; 8] = [
     Command::Settings,
     Command::Quit,
     Command::Screenshot,
@@ -40,6 +41,7 @@ const SIMPLE: [Command; 7] = [
     Command::ShowRecordings,
     Command::Fullscreen,
     Command::Stats,
+    Command::AlwaysOnTop,
 ];
 
 /// What the items show. Compared each frame; the menu is touched only when
@@ -55,6 +57,7 @@ pub struct State {
     /// The display chosen for fullscreen, by its id.
     pub fullscreen_display: Option<String>,
     pub stats: bool,
+    pub always_on_top: bool,
 }
 
 struct TargetIvars {
@@ -153,6 +156,7 @@ pub struct MenuBar {
     fullscreen: Retained<NSMenuItem>,
     displays: Retained<NSMenu>,
     stats: Retained<NSMenuItem>,
+    on_top: Retained<NSMenuItem>,
     shown: Option<State>,
 }
 
@@ -257,6 +261,7 @@ impl MenuBar {
         view.addItem(&holder);
         separator(mtm, &view);
         let stats = own(&view, Command::Stats, "Stats Overlay", "i", CMD);
+        let on_top = own(&view, Command::AlwaysOnTop, "Always on Top", "", CMD);
 
         let window = menu(mtm, &bar, "Window");
         standard(&window, "Minimize", sel!(performMiniaturize:), "m", CMD);
@@ -276,7 +281,7 @@ impl MenuBar {
         app.setMainMenu(Some(&bar));
         app.setWindowsMenu(Some(&window));
 
-        let mut this = Self { target, rx, screenshot, record, fullscreen, displays, stats, shown: None };
+        let mut this = Self { target, rx, screenshot, record, fullscreen, displays, stats, on_top, shown: None };
         this.sync(&State::default());
         this
     }
@@ -305,6 +310,7 @@ impl MenuBar {
         });
         self.target.ivars().chosen_display.replace(state.fullscreen_display.clone());
         check(&self.stats, state.stats);
+        check(&self.on_top, state.always_on_top);
         self.shown = Some(state.clone());
     }
 
