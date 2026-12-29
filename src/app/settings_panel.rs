@@ -3,7 +3,7 @@
 use egui::{vec2, Align2, FontId, RichText, Sense};
 
 use super::{fps_label, panel_frame, App, FG, MAX_INSET_ZOOM, MUTED};
-use crate::settings::{self, Aspect, InsetShape, LevelsMode};
+use crate::settings::{self, Aspect, Codec, InsetShape, LevelsMode};
 use crate::video::Scaling;
 
 impl App {
@@ -231,6 +231,21 @@ impl App {
                             .size(11.5)
                             .color(MUTED),
                     );
+                });
+
+                section(ui, "Recording");
+                row(ui, "Codec", |ui| {
+                    for c in Codec::ALL {
+                        ui.selectable_value(&mut s.codec, c, c.label());
+                    }
+                });
+                row(ui, "", |ui| {
+                    let note = match s.codec {
+                        Codec::Auto => "H.264 up to 1440p60 and 1080p120, HEVC above.",
+                        Codec::H264 => "Plays everywhere. Drops frames at 1440p120 and 4K60.",
+                        Codec::Hevc => "Smaller files, no dropped frames. Needs a recent player.",
+                    };
+                    ui.label(RichText::new(note).size(11.5).color(MUTED));
                 });
 
                 section(ui, "General");

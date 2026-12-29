@@ -44,7 +44,7 @@ use parking_lot::Mutex;
 use crate::audio::MicSource;
 use crate::capture::{ColorMatrix, Locked, PixelLayout, SampleTap};
 use crate::inset::{self, InsetFeed, InsetSpec, Want};
-use crate::settings::LevelsMode;
+use crate::settings::{Codec, LevelsMode};
 
 struct Writer {
     writer: Retained<AVAssetWriter>,
@@ -70,6 +70,7 @@ pub struct Options {
     pub mic: Option<MicSource>,
     /// Shape the picture is shown at, when not the shape of its pixels.
     pub display_aspect: Option<f64>,
+    pub codec: Codec,
 }
 
 // SAFETY: the writer has one user at a time. While recording it sits behind
@@ -200,7 +201,7 @@ fn dict(pairs: &[(&NSString, &AnyObject)]) -> Retained<NSDictionary<NSString, An
     NSDictionary::from_slices(&keys, &values)
 }
 
-/// Whether a recording must be HEVC. H.264 plays everywhere, but the
+/// Whether an automatic recording is HEVC. H.264 plays everywhere, but the
 /// hardware H.264 encoder runs out of room near 440 million pixels a second:
 /// it skips frames at 4K60, and at 1440p120 whenever the machine does
 /// anything else, such as saving a screenshot. HEVC takes both in stride.
@@ -208,10 +209,10 @@ fn needs_hevc(w: usize, h: usize, fps: f64) -> bool {
     (w * h) as f64 * fps > 300e6
 }
 
-fn bitrate(w: usize, h: usize, fps: f64) -> i32 {
+fn bitrate(w: usize, h: usize, fps: f64, hevc: bool) -> i32 {
     // About 0.12 bits per pixel for H.264 (15 Mbps at 1080p60); HEVC needs
     // roughly two thirds of that (40 Mbps at 4K60).
-    let per_pixel = if needs_hevc(w, h, fps) { 0.08 } else { 0.12 };
+    let per_pixel = if hevc { 0.08 } else { 0.12 };
     ((w * h) as f64 * fps.clamp(24.0, 120.0) * per_pixel).clamp(4e6, 90e6) as i32
 }
 
@@ -233,13 +234,17 @@ impl Writer {
             let writer = AVAssetWriter::assetWriterWithURL_fileType_error(&url, AVFileTypeMPEG4.unwrap())
                 .map_err(|e| e.localizedDescription().to_string())?;
 
-            let rate = NSNumber::new_i32(bitrate(w, h, fps));
+            let hevc = match options.codec {
+                Codec::Auto => needs_hevc(w, h, fps),
+                Codec::H264 => false,
+                Codec::Hevc => true,
+            };
+            let rate = NSNumber::new_i32(bitrate(w, h, fps, hevc));
             let expected = NSNumber::new_f64(fps);
             let keyframe = NSNumber::new_f64(2.0);
             // No B-frames: the encoder keeps pace with a live source, and
             // the file is easier to scrub and cut.
             let reorder = NSNumber::new_bool(false);
-            let hevc = needs_hevc(w, h, fps) || std::env::var_os("ARCADE_HEVC").is_some();
             let mut props = vec![
                 (AVVideoAllowFrameReorderingKey.unwrap(), any(&*reorder)),
                 (AVVideoAverageBitRateKey.unwrap(), any(&*rate)),
@@ -815,9 +820,9 @@ mod tests {
 
     #[test]
     fn bitrate_scales_with_the_picture() {
-        assert!((14_000_000..17_000_000).contains(&bitrate(1920, 1080, 60.0)));
-        assert!(bitrate(3840, 2160, 60.0) > bitrate(1920, 1080, 60.0));
-        assert!(bitrate(3840, 2160, 60.0) <= 90_000_000);
+        assert!((14_000_000..17_000_000).contains(&bitrate(1920, 1080, 60.0, false)));
+        assert!(bitrate(3840, 2160, 60.0, true) > bitrate(1920, 1080, 60.0, false));
+        assert!(bitrate(3840, 2160, 60.0, false) <= 90_000_000);
         assert!(needs_hevc(3840, 2160, 60.0) && needs_hevc(2560, 1440, 120.0));
         assert!(!needs_hevc(2560, 1440, 60.0) && !needs_hevc(1920, 1080, 120.0));
     }

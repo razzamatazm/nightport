@@ -48,6 +48,12 @@ impl App {
         if has("--square") {
             self.settings.pip_shape = InsetShape::Square;
         }
+        if has("--h264") {
+            self.settings.codec = crate::settings::Codec::H264;
+        }
+        if has("--hevc") {
+            self.settings.codec = crate::settings::Codec::Hevc;
+        }
         if has("--ultrawide") {
             self.settings.aspect = Aspect::Ultrawide;
         }

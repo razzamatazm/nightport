@@ -68,6 +68,28 @@ impl Aspect {
     }
 }
 
+/// How recordings are compressed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum Codec {
+    /// H.264 where the encoder keeps up, HEVC above that.
+    #[default]
+    Auto,
+    H264,
+    Hevc,
+}
+
+impl Codec {
+    pub const ALL: [Codec; 3] = [Codec::Auto, Codec::H264, Codec::Hevc];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Codec::Auto => "Automatic",
+            Codec::H264 => "H.264",
+            Codec::Hevc => "HEVC",
+        }
+    }
+}
+
 /// Outline of the webcam inset.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub enum InsetShape {
@@ -110,6 +132,7 @@ pub struct Settings {
     /// Microphone mixed into recordings. `None` is off.
     pub mic_device: Option<String>,
     pub mic_gain: f32,
+    pub codec: Codec,
     pub mirror: bool,
     pub effect: Effect,
     pub scaling: Scaling,
@@ -150,6 +173,7 @@ impl Default for Settings {
             volume: 1.0,
             mic_device: None,
             mic_gain: 1.0,
+            codec: Codec::Auto,
             mirror: false,
             effect: Effect::None,
             scaling: Scaling::Smooth,

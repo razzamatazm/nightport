@@ -231,8 +231,16 @@ pub fn record(out: &str) -> Result<(), String> {
     };
     let (_mic, source) = mic.map(|(m, s)| (Some(m), Some(s))).unwrap_or((None, None));
     let display_aspect = aspect_arg();
-    recorder
-        .start(out.into(), crate::record::Options { with_audio: audio.is_some(), fps, mic: source, display_aspect });
+    // `--codec h264|hevc` overrides the automatic choice.
+    let codec = match arg("--codec").as_deref() {
+        Some("h264") => crate::settings::Codec::H264,
+        Some("hevc") => crate::settings::Codec::Hevc,
+        _ => crate::settings::Codec::Auto,
+    };
+    recorder.start(
+        out.into(),
+        crate::record::Options { with_audio: audio.is_some(), fps, mic: source, display_aspect, codec },
+    );
     let seconds = arg("--seconds").and_then(|s| s.parse().ok()).unwrap_or(4);
     std::thread::sleep(Duration::from_secs(seconds));
     println!(

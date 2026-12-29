@@ -45,7 +45,7 @@ Certificates, add "Apple Development". Check with
   follows a capture card's sound, never a microphone; picking an input by
   hand in Settings overrides that.
 - Recordings are the source feed at source resolution and frame rate: H.264
-  up to 1440p60 and 1080p120, HEVC for 1440p120 and 4K, AAC audio. The webcam inset is drawn into the
+  up to 1440p60 and 1080p120, HEVC for 1440p120 and 4K (Settings, Recording, Codec forces either), AAC audio. The webcam inset is drawn into the
   recording where it sits on screen, and a microphone can be mixed over the
   game sound (Settings, Audio, Microphone). Effects, picture adjustments and
   mirror are not baked into recordings. Screenshots include everything.

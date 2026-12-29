@@ -35,6 +35,7 @@ printed as `saved PATH`.
 | `--circle`, `--square` | Inset outline. `--circle` also zooms 2.2x off-centre. |
 | `--ultrawide` | Shape set to 21:9. |
 | `--mic NAME` | Mix a microphone into the recording. |
+| `--h264`, `--hevc` | Force the recording codec (the Codec setting). |
 | `--settings`, `--stats`, `--idle` | Settings panel open, stats overlay on, do not start capture. |
 | `--crt`, `--sharpen` | Effect. |
 
@@ -99,8 +100,9 @@ its signature.
   Uncompressed frames are tagged. `levels_for` uses the missing tag to apply
   `Levels::LimitedTwice`; recordings get the same fix on the CPU.
 - H.264 hardware encoding skips about 7% of frames at 4K60, and a burst of
-  frames at 1440p120 when a screenshot is saved. Recordings above 300 million
-  pixels a second (`needs_hevc` in `src/record.rs`) use HEVC, which skips none.
+  frames at 1440p120 when a screenshot is saved. With Codec on Automatic, recordings
+  above 300 million pixels a second (`needs_hevc` in `src/record.rs`) use HEVC,
+  which skips none.
 
 ## Measuring colour error
 
