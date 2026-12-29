@@ -89,6 +89,19 @@ struct Devices {
     audio: AudioDevices,
 }
 
+/// What the running monitor was opened with. A change in any part restarts
+/// it.
+#[derive(PartialEq)]
+struct MonitorKey {
+    input: String,
+    /// The user's output, while it is connected.
+    chosen_output: Option<String>,
+    /// The system's default output when the monitor plays through that, so
+    /// the monitor moves with it. `None` while a chosen output is in use:
+    /// the default changing is then no reason to interrupt the sound.
+    default_output: Option<String>,
+}
+
 enum Event {
     Saved(PathBuf),
     Failed(String),
@@ -121,7 +134,7 @@ pub struct App {
 
     audio_shared: Arc<audio::Shared>,
     monitor: Option<Monitor>,
-    monitor_key: Option<(String, Option<String>)>,
+    monitor_key: Option<MonitorKey>,
     /// Held while live video is on screen, so the display stays on.
     awake: Option<crate::power::Awake>,
     /// Shape the picture had when the current recording began.
@@ -396,21 +409,32 @@ impl App {
         }
         let key = if running {
             self.audio_input().map(|input| {
-                let output = self
-                    .settings
-                    .audio_output
-                    .clone()
-                    .filter(|id| self.devices.audio.outputs.iter().any(|d| &d.id == id));
-                (input.id.clone(), output)
+                // A chosen output that is unplugged drops out of the list,
+                // which falls back to the default; it is taken up again
+                // when the list shows it once more.
+                let audio = &self.devices.audio;
+                let chosen_output =
+                    self.settings.audio_output.clone().filter(|id| audio.outputs.iter().any(|d| &d.id == id));
+                // The default's id comes from the device watcher's list.
+                // Asking the system here would cost a call every frame.
+                let default_output = if chosen_output.is_none() { audio.default_output.clone() } else { None };
+                MonitorKey { input: input.id.clone(), chosen_output, default_output }
             })
         } else {
             None
         };
+        // A stream that lost its device stays silent until it is reopened.
+        if self.monitor.as_ref().is_some_and(Monitor::needs_restart) {
+            self.monitor_key = None;
+        }
         if key != self.monitor_key {
             self.monitor = None;
             self.monitor_error = None;
-            if let Some((input, output)) = &key {
-                match Monitor::start(Some(input), output.as_deref(), self.audio_shared.clone()) {
+            if let Some(key) = &key {
+                // The default is opened as the default, not by its id, so
+                // the system carries the sound across a change by itself
+                // until the watcher notices and the monitor is reopened.
+                match Monitor::start(Some(&key.input), key.chosen_output.as_deref(), self.audio_shared.clone()) {
                     Ok(m) => self.monitor = Some(m),
                     Err(e) => self.monitor_error = Some(e),
                 }
