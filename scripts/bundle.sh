@@ -22,10 +22,14 @@ done
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/AppIcon.icns"
 
 # Sign with a real identity when there is one: macOS then remembers camera
-# and microphone consent across rebuilds. ARCADE_SIGN_ID names the identity;
-# otherwise the first one in the keychain is used. With none, the signature
-# is ad-hoc and every rebuild asks for access again.
-identity=${ARCADE_SIGN_ID:-$(security find-identity -v -p codesigning | sed -n 's/.*"\(.*\)"$/\1/p' | head -1)}
+# and microphone consent across rebuilds. ARCADE_SIGN_ID names the identity.
+# Otherwise a development identity is preferred over a distribution one: the
+# first identity listed changes as certificates are added, a change of
+# identity makes macOS ask for consent again, and signing with a key not yet
+# approved for codesign waits on a keychain prompt. With no identity, the
+# signature is ad-hoc and every rebuild asks for access again.
+identities=$(security find-identity -v -p codesigning | sed -n 's/.*"\(.*\)"$/\1/p')
+identity=${ARCADE_SIGN_ID:-$(printf '%s\n' "$identities" | grep -m1 '^Apple Development' || printf '%s\n' "$identities" | head -1)}
 if [ -n "$identity" ]; then
     codesign --force --options runtime --entitlements assets/entitlements.plist --sign "$identity" "$app"
     echo "signed as: $identity"
