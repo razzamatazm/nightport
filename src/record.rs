@@ -525,8 +525,11 @@ type Opening = (Arc<Mutex<Option<Result<Buffer, String>>>>, (usize, usize, u32))
 
 struct Replay {
     want: Option<ReplayOptions>,
-    /// When `want` was last set, for the wait on the sound's format.
-    since: Instant,
+    /// When the first frame came after `want` was last set, for the wait
+    /// on the sound's format. Not when it was set: that is before the
+    /// device opens, and a 4K picture can then beat the first sound by
+    /// longer than the wait, leaving the buffer silent for good.
+    since: Option<Instant>,
     opening: Option<Opening>,
     buffer: Option<Buffer>,
     /// The encoder would not open or stopped. Not tried again until the
@@ -963,13 +966,7 @@ impl Recorder {
             finishing: Default::default(),
             audio_format: Mutex::new(None),
             warmed: Mutex::new(None),
-            replay: Mutex::new(Replay {
-                want: None,
-                since: Instant::now(),
-                opening: None,
-                buffer: None,
-                broken: false,
-            }),
+            replay: Mutex::new(Replay { want: None, since: None, opening: None, buffer: None, broken: false }),
             replay_ring: Mutex::new(None),
             replay_frames: Default::default(),
             replay_skipped: Default::default(),
@@ -1016,7 +1013,7 @@ impl Recorder {
             }
             let same_stream = matches!((&replay.want, &want), (Some(a), Some(b)) if a.same_stream(b));
             replay.want = want;
-            replay.since = Instant::now();
+            replay.since = None;
             replay.broken = false;
             if same_stream {
                 if let (Some(buffer), Some(want)) = (&replay.buffer, &replay.want) {
@@ -1571,7 +1568,8 @@ impl Recorder {
         };
         let audio_format = if want.with_audio { *self.audio_format.lock() } else { None };
         // As for a recording: wait a moment for the sound's format.
-        if want.with_audio && audio_format.is_none() && replay.since.elapsed() < Duration::from_millis(700) {
+        let since = *replay.since.get_or_insert_with(Instant::now);
+        if want.with_audio && audio_format.is_none() && since.elapsed() < Duration::from_millis(700) {
             return;
         }
         let Some(spec) = wanted else {
@@ -1992,6 +1990,10 @@ mod tests {
             send(&mut buffer, recording.as_mut().filter(|_| !paused), &frame, pts);
         }
         // Let the last frames and the last whole fragment arrive.
+        let waited = Instant::now();
+        while count(&counts.replay_frames) + count(&counts.replay_skipped) < 720 && waited.elapsed().as_secs() < 5 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         std::thread::sleep(Duration::from_millis(500));
         println!(
             "buffer {} frames, {} skipped; recording {} frames, {} skipped; {:.1} s held",

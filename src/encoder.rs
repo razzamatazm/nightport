@@ -204,12 +204,29 @@ struct Shared {
     on_frame: OnFrame,
 }
 
-/// Frames the encoder may hold at once before it counts as behind.
-/// Measured on an M2 Pro at 4K60 and 1440p120: it holds one to four when
-/// keeping pace, and up to ten for its first second, which it then works
-/// off without losing any. At fourteen the encoder stops taking frames and
-/// makes the caller wait instead, which the capture queue must never do.
-const BEHIND: u32 = 12;
+/// How much of the feed may be waiting on the encoder before it counts as
+/// behind, in seconds of frames.
+///
+/// Measured on an M2 Pro at 4K60 and 1440p120: the encoder holds one to
+/// four frames when keeping pace and up to ten for its first second. A
+/// busy picture can cost it more than a frame's time for a second or two
+/// (10 ms for one frame in two at 1440p120), and it then falls behind by
+/// a dozen frames and works them off after. The encoder itself holds
+/// fourteen and makes its caller wait for room, so the rest wait in a
+/// queue of the feed's own, and nothing is skipped until this much is held.
+const BEHIND_SECONDS: f64 = 0.4;
+
+/// A frame on its way to the encoder.
+struct Job {
+    frame: CFRetained<CVPixelBuffer>,
+    pts: CMTime,
+    key: bool,
+    tag: usize,
+}
+
+// SAFETY: a pixel buffer may be retained, encoded and released on any thread, and nothing
+// writes to this one after the capture queue has handed it over.
+unsafe impl Send for Job {}
 
 /// One session of the hardware encoder.
 struct Encoder {
@@ -219,8 +236,9 @@ struct Encoder {
     key_frame: Retained<NSDictionary<NSString, objc2::runtime::AnyObject>>,
 }
 
-// SAFETY: a compression session may be used from any thread. Frames go in from the capture queue
-// alone, one at a time, and the rest of what is held here is immutable once the session is open.
+// SAFETY: a compression session may be used from any thread. Frames go in from one thread at a
+// time, the feed's own once it is open, and the rest of what is held here is immutable once the
+// session is open.
 unsafe impl Send for Encoder {}
 // SAFETY: as above.
 unsafe impl Sync for Encoder {}
@@ -353,8 +371,9 @@ impl Encoder {
         unsafe { self.session.pixel_buffer_pool() }
     }
 
-    /// Hand in the frame taken at `pts`. It comes back through the
-    /// callback with `tag`. False if the encoder refused it.
+    /// Hand in the frame taken at `pts`, waiting if the encoder has no
+    /// room for it. It comes back through the callback with `tag`. False
+    /// if the encoder refused it.
     fn encode(&self, frame: &CVPixelBuffer, pts: CMTime, key: bool, tag: usize) -> bool {
         self.shared.pending.fetch_add(1, Ordering::Relaxed);
         let properties = key.then(|| bridged(&self.key_frame));
@@ -472,7 +491,7 @@ pub struct Counts {
 /// One encoder and the writers attached to it.
 pub struct Feed {
     pub spec: Spec,
-    encoder: Encoder,
+    encoder: Arc<Encoder>,
     format: CFRetained<CMFormatDescription>,
     counts: Counts,
     taps: Arc<Mutex<Taps>>,
@@ -481,7 +500,15 @@ pub struct Feed {
     /// The encoder or a writer refused something. Their owners look into it.
     troubled: Arc<AtomicBool>,
     /// Frames in a row the encoder has refused.
-    refused: AtomicU32,
+    refused: Arc<AtomicU32>,
+    /// Frames waiting for the encoder, and the way in for more. The
+    /// capture queue never waits on the encoder itself: a thread of the
+    /// feed's own hands the frames over.
+    queued: Arc<AtomicU32>,
+    queue: Option<std::sync::mpsc::Sender<Job>>,
+    feeder: Option<std::thread::JoinHandle<()>>,
+    /// Frames waiting or in the encoder at which the feed counts as behind.
+    behind_at: u32,
 }
 
 // SAFETY: the format is immutable, the encoder is `Send` and `Sync`, and the rest is atomics and a mutex.
@@ -526,9 +553,46 @@ impl Feed {
                 trouble.store(true, Ordering::Relaxed);
             }
         });
-        let encoder = Encoder::open(&spec, on_frame)?;
+        let encoder = Arc::new(Encoder::open(&spec, on_frame)?);
         let format = encoder.prime(before)?;
-        Ok(Arc::new(Self { spec, encoder, format, counts, taps, want_key, troubled, refused: AtomicU32::new(0) }))
+        let (refused, queued) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+        let (queue, jobs) = std::sync::mpsc::channel::<Job>();
+        let (session, again, trouble, refusals, waiting) =
+            (encoder.clone(), want_key.clone(), troubled.clone(), refused.clone(), queued.clone());
+        let feeder = std::thread::Builder::new()
+            .name("encoder-feed".into())
+            .spawn(move || {
+                for job in jobs {
+                    let taken = session.encode(&job.frame, job.pts, job.key, job.tag);
+                    waiting.fetch_sub(1, Ordering::Relaxed);
+                    if taken {
+                        refusals.store(0, Ordering::Relaxed);
+                        continue;
+                    }
+                    refusals.fetch_add(1, Ordering::Relaxed);
+                    trouble.store(true, Ordering::Relaxed);
+                    // The keyframe that was asked for is still owed, and the
+                    // frame will not come back: its writers are told so here.
+                    again.fetch_or(job.key, Ordering::Relaxed);
+                    (session.shared.on_frame)(job.tag, None);
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        let behind_at = ((spec.fps * BEHIND_SECONDS).round() as u32).max(16);
+        Ok(Arc::new(Self {
+            spec,
+            encoder,
+            format,
+            counts,
+            taps,
+            want_key,
+            troubled,
+            refused,
+            queued,
+            queue: Some(queue),
+            feeder: Some(feeder),
+            behind_at,
+        }))
     }
 
     /// What the stream is: what a writer needs to know to take its frames.
@@ -560,9 +624,10 @@ impl Feed {
         self.taps.lock().replay.take_if(|(buffer, _)| *buffer == id);
     }
 
-    /// True if the encoder is holding more frames than it does when it keeps pace.
+    /// True if more frames are waiting on the encoder than a busy stretch explains.
     pub fn behind(&self) -> bool {
-        self.encoder.shared.pending.load(Ordering::Relaxed) >= BEHIND
+        let held = self.queued.load(Ordering::Relaxed) + self.encoder.shared.pending.load(Ordering::Relaxed);
+        held >= self.behind_at
     }
 
     /// True once if something was refused since the last call.
@@ -576,20 +641,36 @@ impl Feed {
     }
 
     /// Encode the frame taken at `pts` for the writers in `route`, as a
-    /// keyframe if `key` or if a writer is waiting for one. False if the
-    /// encoder refused it, in which case it will not come back.
+    /// keyframe if `key` or if a writer is waiting for one. Returns at
+    /// once: the frame waits its turn and comes back to its writers when
+    /// encoded, or as a loss if the encoder refuses it. False if it could
+    /// not be handed over at all, in which case it will not come back.
     pub fn encode(&self, frame: &CVPixelBuffer, pts: CMTime, key: bool, route: Route) -> bool {
         let key = self.want_key.swap(false, Ordering::Relaxed) || key;
-        let taken = self.encoder.encode(frame, pts, key, route.pack());
-        if taken {
-            self.refused.store(0, Ordering::Relaxed);
-        } else {
+        // SAFETY: a live pixel buffer, kept alive by this reference until it has been encoded.
+        let frame = unsafe { CFRetained::retain(NonNull::from(frame)) };
+        self.queued.fetch_add(1, Ordering::Relaxed);
+        let sent =
+            self.queue.as_ref().is_some_and(|queue| queue.send(Job { frame, pts, key, tag: route.pack() }).is_ok());
+        if !sent {
+            self.queued.fetch_sub(1, Ordering::Relaxed);
             self.refused.fetch_add(1, Ordering::Relaxed);
             self.troubled.store(true, Ordering::Relaxed);
             // The keyframe that was asked for is still owed.
             self.want_key.fetch_or(key, Ordering::Relaxed);
         }
-        taken
+        sent
+    }
+}
+
+impl Drop for Feed {
+    fn drop(&mut self) {
+        // The thread ends once it has handed over what is waiting. Only then is the encoder
+        // let go, by this, its last owner.
+        self.queue = None;
+        if let Some(feeder) = self.feeder.take() {
+            let _ = feeder.join();
+        }
     }
 }
 
