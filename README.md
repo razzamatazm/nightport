@@ -1,0 +1,131 @@
+# Genki Arcade, native
+
+A Rust rewrite of the Genki Arcade desktop app. No browser engine: capture
+comes straight from AVFoundation, the picture is converted and scaled on the
+GPU with wgpu, audio is passed through with cpal, and recordings are written
+by AVAssetWriter from the same sample buffers the screen shows.
+
+macOS 14 or later only for now. The capture backend sits behind
+`src/capture/mod.rs`, so a Windows (Media Foundation) backend can be added
+without touching the renderer, audio or UI.
+
+## Build and run
+
+    cargo run --release          # run from a terminal
+    scripts/bundle.sh --open     # build "target/Genki Arcade.app" and launch it
+
+The toolchain is pinned to Rust 1.95 in `rust-toolchain.toml`; rustup fetches
+it on first build.
+
+macOS ties camera and microphone consent to the code signature.
+`scripts/bundle.sh` signs with the first code-signing identity in your
+keychain (or the one named in `ARCADE_SIGN_ID`), with the hardened runtime
+and the entitlements in `assets/entitlements.plist`, so consent is asked once
+and kept across rebuilds. With no identity it falls back to an ad-hoc
+signature, which asks again after every rebuild.
+
+To get an identity: Xcode, Settings, Accounts, your Apple ID, Manage
+Certificates, add "Apple Development". Check with
+`security find-identity -v -p codesigning`.
+
+## What it does differently
+
+- Picks the device's exact format and frame rate instead of asking for a
+  preset, and holds the device lock so nothing renegotiates it. 4K60,
+  1440p120 and 1080p120 all work on a ShadowCast 3.
+- Shows the newest frame only. Frames never queue, so latency does not grow.
+- Converts YUV to RGB itself, with the matrix and range the frame is tagged
+  with, at source resolution, before any scaling.
+- Fixes the washed-out picture on the card's compressed (MJPEG) modes. macOS
+  hands those frames over range-compressed twice; the "Auto" levels setting
+  detects and undoes it. "As delivered" and "Expanded" override it.
+- Audio monitoring runs at about 11 ms end to end, resampled to follow the
+  output device's clock so it neither drifts nor crackles. It only ever
+  listens to the capture card, never a microphone.
+- Recordings are the source feed at source resolution and frame rate: H.264
+  up to 1440p, HEVC at 4K, AAC audio. The webcam inset is drawn into the
+  recording where it sits on screen, and a microphone can be mixed over the
+  game sound (Settings, Audio, Microphone). Effects, picture adjustments and
+  mirror are not baked into recordings. Screenshots include everything.
+- Shows a picture at a shape other than the card's 16:9 (Settings, Shape).
+  See "Ultrawide" below.
+
+Dropped from the web app: analytics, the upsell and news cards, the PWA
+install flow, and translations (English only).
+
+## Ultrawide
+
+The ShadowCast only sends 16:9 frames (up to 3840x2160), so a 21:9 desktop
+cannot travel through it pixel for pixel. It can travel squeezed:
+
+1. On the PC, give the capture card's display a custom resolution matching
+   your monitor (3440x1440), with GPU scaling set to stretch to full screen
+   rather than keep the aspect ratio. The GPU then sends the 21:9 desktop
+   squeezed sideways into the card's 4K frame.
+2. In the app, capture at 3840x2160 and set Shape to "Ultrawide 21:9" (or
+   "Stretch to window"). Fullscreen on a 3440x1440 monitor then fills the
+   panel with the right proportions.
+
+Recordings of a reshaped picture keep the card's pixels and carry a pixel
+aspect ratio, so players show them at the right shape. Screenshots are saved
+at the shape shown. If the PC is left at a 16:9 resolution instead, the
+picture shows with bars at the sides; nothing is cropped.
+
+## Keys
+
+| Key | Action |
+| --- | --- |
+| Enter | Start or end the session |
+| F | Fullscreen (Esc leaves) |
+| , | Settings |
+| I | Stats overlay |
+| S | Screenshot to `~/Pictures/Genki Arcade` |
+| R or Space | Start or stop recording to `~/Movies/Genki Arcade` |
+| A | Audio on or off |
+| Up / Down | Volume |
+| M | Mirror |
+| U | Sharpen |
+| C | CRT effect |
+| P | Webcam inset |
+
+On the webcam inset: drag to move it, drag its bottom-right corner to resize,
+scroll or pinch to zoom into the camera's picture, Shift-drag to slide the
+picture under the frame, double-click to reset the framing. Settings, Webcam
+inset, Outline switches between wide, square and circle. Recordings and
+screenshots carry the inset exactly as framed.
+
+Settings live in `~/Library/Application Support/Genki Arcade/settings.json`.
+
+## Diagnostics
+
+These run headless and exit.
+
+    arcade --list                         # video and audio devices, with modes
+    arcade --formats shadowcast           # every format the device advertises
+    arcade --snapshot out.png             # grab one frame through the full GPU path
+        [--device NAME] [--mode 1920x1080@60] [--signal KEY] [--index N]
+        [--levels full|limited|twice] [--matrix 601|709] [--effect crt|sharpen]
+        [--describe]
+    arcade --record out.mp4 [--mode ...] [--seconds N] [--mic NAME] [--aspect 43:18]
+    arcade --audio-test shadowcast        # run the monitor and print buffer stats
+
+`scripts/check.sh` runs formatting, clippy and the tests; the pre-commit
+hook (`git config core.hooksPath .githooks`) and CI run the same script.
+`docs/verifying.md` covers testing against a real card, including the
+`--ui-shot` flags that drive the actual window. `ARCADE_DATA_DIR` moves
+settings, screenshots and recordings under one directory.
+
+`cargo test` covers mode selection, the colour maths, the resampler, the
+recording level fix and the inset's colour conversion and placement.
+
+## Layout
+
+    src/capture/     device enumeration, format choice, the capture session
+    src/video.rs     GPU upload, colour conversion, presentation, stills
+    src/shaders/     convert.wgsl (YUV to RGB), present.wgsl (scale and effects)
+    src/audio.rs     low-latency passthrough
+    src/record.rs    AVAssetWriter recording, microphone mix
+    src/inset.rs     the webcam inset as drawn into recordings
+    src/app/         the UI: mod.rs (window, session logic), settings_panel.rs, test_hook.rs
+    src/settings.rs  persisted settings
+    src/selftest.rs  the diagnostics above

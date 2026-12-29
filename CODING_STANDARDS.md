@@ -1,0 +1,40 @@
+# Coding standards, native app
+
+Read during review. Formatting, lints and safety comments on `unsafe` are
+enforced by `scripts/check.sh`; this file holds only what a linter cannot
+judge.
+
+## One source of framing for screen and file
+
+Anything drawn over or into the picture reaches the viewer three ways: the
+screen (`shaders/present.wgsl`), screenshots (`video::capture_still`) and
+recordings (`inset.rs`, on the CPU). All three must take their geometry from
+the same function and the same settings, as `video::crop_window` and
+`App::pip_fractions` do for the inset. A change that adjusts one path and not
+the others is a defect, even when the screen looks right.
+
+## The capture queue is the hot path
+
+`SampleTap::video` and `SampleTap::audio` run once per frame or audio block,
+up to 120 times a second at 4K. Work added there needs a measured frame count
+from a ten-second 4K60 and 1440p120 recording (see `docs/verifying.md`), with
+zero skipped frames. Per-frame allocation and anything that can block on the
+UI thread do not belong there.
+
+## The displayed frame is not the recorder's to change
+
+The buffer handed to `SampleTap::video` goes on to the screen. The one
+in-place edit is the levels fix, which the recorder reports back so the
+screen decodes it correctly. Anything else drawn for the file goes on a copy
+from the writer's pool.
+
+## Colour claims come with numbers
+
+A change to levels, matrices or chroma handling states the measured error
+against the uncompressed feed (method in `docs/verifying.md`), not a
+description of how it looks.
+
+## Test runs stay out of the user's files
+
+Hooks and self-tests write under `ARCADE_DATA_DIR` or a path given on the
+command line, never the user's Movies, Pictures or settings.

@@ -1,0 +1,642 @@
+//! Recording to MP4 (H.264 + AAC) with the hardware encoder.
+//!
+//! The recorder sits on the capture queue and appends the session's own
+//! sample buffers, so the file carries the device's frames and timestamps
+//! with no trip through the screen. Audio comes from the same session and
+//! shares its clock, which keeps sound and picture locked.
+
+use std::path::PathBuf;
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use block2::RcBlock;
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2_av_foundation::{
+    AVAssetWriter, AVAssetWriterInput, AVAssetWriterInputPixelBufferAdaptor, AVAssetWriterStatus, AVFileTypeMPEG4,
+    AVMediaTypeAudio, AVMediaTypeVideo, AVVideoAllowFrameReorderingKey, AVVideoAverageBitRateKey, AVVideoCodecKey,
+    AVVideoCodecTypeH264, AVVideoCodecTypeHEVC, AVVideoColorPrimariesKey, AVVideoColorPrimaries_ITU_R_709_2,
+    AVVideoColorPropertiesKey, AVVideoCompressionPropertiesKey, AVVideoExpectedSourceFrameRateKey, AVVideoHeightKey,
+    AVVideoMaxKeyFrameIntervalDurationKey, AVVideoPixelAspectRatioHorizontalSpacingKey, AVVideoPixelAspectRatioKey,
+    AVVideoPixelAspectRatioVerticalSpacingKey, AVVideoProfileLevelH264HighAutoLevel, AVVideoProfileLevelKey,
+    AVVideoTransferFunctionKey, AVVideoTransferFunction_ITU_R_709_2, AVVideoWidthKey, AVVideoYCbCrMatrixKey,
+    AVVideoYCbCrMatrix_ITU_R_709_2,
+};
+use objc2_avf_audio::{AVEncoderBitRateKey, AVFormatIDKey, AVNumberOfChannelsKey, AVSampleRateKey};
+use objc2_core_audio_types::{
+    kAudioFormatFlagIsBigEndian, kAudioFormatFlagIsFloat, kAudioFormatFlagIsNonInterleaved, kAudioFormatLinearPCM,
+    kAudioFormatMPEG4AAC,
+};
+use objc2_core_foundation::CFRetained;
+use objc2_core_media::{CMAudioFormatDescriptionGetStreamBasicDescription, CMSampleBuffer, CMTime};
+use objc2_core_video::{
+    kCVPixelBufferHeightKey, kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey, CVPixelBuffer,
+    CVPixelBufferGetBaseAddress, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRow,
+    CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane,
+    CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
+    CVPixelBufferPool, CVPixelBufferUnlockBaseAddress,
+};
+use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
+use parking_lot::Mutex;
+
+use crate::audio::MicSource;
+use crate::capture::{ColorMatrix, FourCc, SampleTap};
+use crate::inset::{self, InsetFeed, InsetSpec, Want};
+use crate::settings::LevelsMode;
+
+struct Writer {
+    writer: Retained<AVAssetWriter>,
+    video: Retained<AVAssetWriterInput>,
+    /// Frames go in through the adaptor, which also lends out buffers for
+    /// the frames that need the inset drawn on a copy.
+    adaptor: Retained<AVAssetWriterInputPixelBufferAdaptor>,
+    audio: Option<Retained<AVAssetWriterInput>>,
+    mic: Option<MicSource>,
+    start: CMTime,
+    path: PathBuf,
+}
+
+/// What a recording should hold besides the picture.
+#[derive(Default)]
+pub struct Options {
+    /// Carry the capture device's sound.
+    pub with_audio: bool,
+    pub fps: f64,
+    /// Microphone to mix over that sound.
+    pub mic: Option<MicSource>,
+    /// Shape the picture is shown at, when not the shape of its pixels.
+    pub display_aspect: Option<f64>,
+}
+
+// SAFETY: the writer is only touched under the recorder's mutex.
+unsafe impl Send for Writer {}
+
+enum State {
+    Idle,
+    /// Waiting for the first frames, which say what the file must hold.
+    Armed {
+        path: PathBuf,
+        options: Options,
+        since: Instant,
+        audio_format: Option<(f64, u32)>,
+    },
+    Writing(Writer),
+}
+
+pub struct Recorder {
+    /// Frames written and frames the encoder was too busy to take.
+    pub written: std::sync::atomic::AtomicU32,
+    pub skipped: std::sync::atomic::AtomicU32,
+    state: Mutex<State>,
+    started: Mutex<Option<Instant>>,
+    levels: AtomicU8,
+    inset: Mutex<Option<InsetSpec>>,
+    feed: Arc<InsetFeed>,
+}
+
+fn gcd(a: i64, b: i64) -> i64 {
+    if b == 0 {
+        a.max(1)
+    } else {
+        gcd(b, a % b)
+    }
+}
+
+/// Pixel aspect ratio that shows a `w`x`h` frame at `display` (width over
+/// height), as a reduced fraction. `None` when the pixels are square.
+fn pixel_aspect(w: usize, h: usize, display: f64) -> Option<(i32, i32)> {
+    let square = w as f64 / h as f64;
+    if !(0.2..=10.0).contains(&display) || (display / square - 1.0).abs() < 0.01 {
+        return None;
+    }
+    let (num, den) = ((display * h as f64).round() as i64, w as i64);
+    let g = gcd(num, den);
+    Some(((num / g) as i32, (den / g) as i32))
+}
+
+fn obj<T: AsRef<AnyObject> + ?Sized>(t: &T) -> &AnyObject {
+    t.as_ref()
+}
+
+fn dict(pairs: &[(&NSString, &AnyObject)]) -> Retained<NSDictionary<NSString, AnyObject>> {
+    let keys: Vec<&NSString> = pairs.iter().map(|p| p.0).collect();
+    let values: Vec<&AnyObject> = pairs.iter().map(|p| p.1).collect();
+    NSDictionary::from_slices(&keys, &values)
+}
+
+fn bitrate(w: usize, h: usize, fps: f64) -> i32 {
+    // About 0.12 bits per pixel for H.264 (15 Mbps at 1080p60); HEVC, used
+    // above 1440p, needs roughly two thirds of that (40 Mbps at 4K60).
+    let per_pixel = if w > 2560 { 0.08 } else { 0.12 };
+    ((w * h) as f64 * fps.clamp(24.0, 120.0) * per_pixel).clamp(4e6, 90e6) as i32
+}
+
+impl Writer {
+    fn open(
+        path: PathBuf,
+        w: usize,
+        h: usize,
+        format: u32,
+        options: Options,
+        audio_format: Option<(f64, u32)>,
+        start: CMTime,
+    ) -> Result<Self, String> {
+        let fps = options.fps;
+        // SAFETY: AVFoundation calls with live, retained arguments; the dictionary keys are framework
+        // constants.
+        unsafe {
+            let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+            let writer = AVAssetWriter::assetWriterWithURL_fileType_error(&url, AVFileTypeMPEG4.unwrap())
+                .map_err(|e| e.localizedDescription().to_string())?;
+
+            let rate = NSNumber::new_i32(bitrate(w, h, fps));
+            let expected = NSNumber::new_f64(fps);
+            let keyframe = NSNumber::new_f64(2.0);
+            // No B-frames: the encoder keeps pace with a live source, and
+            // the file is easier to scrub and cut.
+            let reorder = NSNumber::new_bool(false);
+            // H.264 plays everywhere, but the hardware H.264 encoder cannot
+            // keep up with 4K60. Past 1440p the file is HEVC, which can.
+            let hevc = w > 2560 || std::env::var_os("ARCADE_HEVC").is_some();
+            let mut props = vec![
+                (AVVideoAllowFrameReorderingKey.unwrap(), obj(&*reorder)),
+                (AVVideoAverageBitRateKey.unwrap(), obj(&*rate)),
+                (AVVideoExpectedSourceFrameRateKey.unwrap(), obj(&*expected)),
+                (AVVideoMaxKeyFrameIntervalDurationKey.unwrap(), obj(&*keyframe)),
+            ];
+            if !hevc {
+                props.push((AVVideoProfileLevelKey.unwrap(), obj(AVVideoProfileLevelH264HighAutoLevel.unwrap())));
+            }
+            let compression = dict(&props);
+            let codec = if hevc { AVVideoCodecTypeHEVC.unwrap() } else { AVVideoCodecTypeH264.unwrap() };
+            // Capture cards deliver BT.709 video. Saying so in the file stops
+            // players from guessing.
+            let color = dict(&[
+                (AVVideoColorPrimariesKey.unwrap(), obj(AVVideoColorPrimaries_ITU_R_709_2.unwrap())),
+                (AVVideoTransferFunctionKey.unwrap(), obj(AVVideoTransferFunction_ITU_R_709_2.unwrap())),
+                (AVVideoYCbCrMatrixKey.unwrap(), obj(AVVideoYCbCrMatrix_ITU_R_709_2.unwrap())),
+            ]);
+            let (nw, nh) = (NSNumber::new_i32(w as i32), NSNumber::new_i32(h as i32));
+            let mut pairs = vec![
+                (AVVideoCodecKey.unwrap(), obj(codec)),
+                (AVVideoWidthKey.unwrap(), obj(&*nw)),
+                (AVVideoHeightKey.unwrap(), obj(&*nh)),
+                (AVVideoCompressionPropertiesKey.unwrap(), obj(&*compression)),
+                (AVVideoColorPropertiesKey.unwrap(), obj(&*color)),
+            ];
+            // A picture squeezed into the frame is marked as such, so
+            // players stretch it back out.
+            let shape = options.display_aspect.and_then(|a| pixel_aspect(w, h, a)).map(|(num, den)| {
+                let (num, den) = (NSNumber::new_i32(num), NSNumber::new_i32(den));
+                dict(&[
+                    (AVVideoPixelAspectRatioHorizontalSpacingKey.unwrap(), obj(&*num)),
+                    (AVVideoPixelAspectRatioVerticalSpacingKey.unwrap(), obj(&*den)),
+                ])
+            });
+            if let Some(shape) = &shape {
+                pairs.push((AVVideoPixelAspectRatioKey.unwrap(), obj(&**shape)));
+            }
+            let settings = dict(&pairs);
+            let video = AVAssetWriterInput::assetWriterInputWithMediaType_outputSettings(
+                AVMediaTypeVideo.unwrap(),
+                Some(&settings),
+            );
+            video.setExpectsMediaDataInRealTime(true);
+            if !writer.canAddInput(&video) {
+                return Err("Encoder rejected the video format".into());
+            }
+            writer.addInput(&video);
+            let nf = NSNumber::new_u32(format);
+            let (format_key, width_key, height_key): (&NSString, &NSString, &NSString) = (
+                kCVPixelBufferPixelFormatTypeKey.as_ref(),
+                kCVPixelBufferWidthKey.as_ref(),
+                kCVPixelBufferHeightKey.as_ref(),
+            );
+            let source = dict(&[(format_key, obj(&*nf)), (width_key, obj(&*nw)), (height_key, obj(&*nh))]);
+            let adaptor =
+                AVAssetWriterInputPixelBufferAdaptor::assetWriterInputPixelBufferAdaptorWithAssetWriterInput_sourcePixelBufferAttributes(
+                    &video,
+                    Some(&source),
+                );
+
+            let mut audio = None;
+            if let Some((sample_rate, channels)) = audio_format {
+                let format = NSNumber::new_u32(kAudioFormatMPEG4AAC);
+                let sr = NSNumber::new_f64(sample_rate);
+                let ch = NSNumber::new_u32(channels.clamp(1, 2));
+                let br = NSNumber::new_i32(if channels >= 2 { 192_000 } else { 96_000 });
+                let settings = dict(&[
+                    (AVFormatIDKey.unwrap(), obj(&*format)),
+                    (AVSampleRateKey.unwrap(), obj(&*sr)),
+                    (AVNumberOfChannelsKey.unwrap(), obj(&*ch)),
+                    (AVEncoderBitRateKey.unwrap(), obj(&*br)),
+                ]);
+                let input = AVAssetWriterInput::assetWriterInputWithMediaType_outputSettings(
+                    AVMediaTypeAudio.unwrap(),
+                    Some(&settings),
+                );
+                input.setExpectsMediaDataInRealTime(true);
+                if writer.canAddInput(&input) {
+                    writer.addInput(&input);
+                    audio = Some(input);
+                }
+            }
+
+            if !writer.startWriting() {
+                return Err(writer
+                    .error()
+                    .map(|e| e.localizedDescription().to_string())
+                    .unwrap_or_else(|| "Could not start writing".into()));
+            }
+            writer.startSessionAtSourceTime(start);
+            Ok(Self {
+                writer,
+                video,
+                adaptor,
+                mic: if audio.is_some() { options.mic } else { None },
+                audio,
+                start,
+                path,
+            })
+        }
+    }
+
+    fn failed(&self) -> bool {
+        // SAFETY: a status read on a live writer, safe from any thread.
+        unsafe { self.writer.status() == AVAssetWriterStatus::Failed }
+    }
+}
+
+impl Recorder {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            written: Default::default(),
+            skipped: Default::default(),
+            state: Mutex::new(State::Idle),
+            started: Mutex::new(None),
+            levels: AtomicU8::new(0),
+            inset: Mutex::new(None),
+            feed: Arc::new(InsetFeed::default()),
+        })
+    }
+
+    /// Keep recordings on the same levels as the live picture.
+    pub fn set_levels(&self, mode: LevelsMode) {
+        self.levels.store(mode as u8, Ordering::Relaxed);
+    }
+
+    /// Where the webcam inset goes in recorded frames, or `None` for no
+    /// inset. Takes effect on the next frame, mid-recording included.
+    pub fn set_inset(&self, spec: Option<InsetSpec>) {
+        *self.inset.lock() = spec;
+    }
+
+    /// The tap to put on the webcam's capture, which supplies the inset.
+    pub fn inset_feed(&self) -> Arc<InsetFeed> {
+        self.feed.clone()
+    }
+
+    /// Begin recording to `path`. The file opens when the next frame lands.
+    pub fn start(&self, path: PathBuf, options: Options) {
+        let mut state = self.state.lock();
+        if matches!(*state, State::Idle) {
+            self.written.store(0, Ordering::Relaxed);
+            self.skipped.store(0, Ordering::Relaxed);
+            *state = State::Armed { path, options, since: Instant::now(), audio_format: None };
+            *self.started.lock() = Some(Instant::now());
+        }
+    }
+
+    /// Finish the file. `done` runs once it is playable, or with the reason
+    /// it is not.
+    pub fn stop(&self, done: impl FnOnce(Result<PathBuf, String>) + Send + 'static) {
+        *self.started.lock() = None;
+        let state = std::mem::replace(&mut *self.state.lock(), State::Idle);
+        self.feed.request(None);
+        let State::Writing(w) = state else {
+            if matches!(state, State::Armed { .. }) {
+                done(Err("No frames arrived".into()));
+            }
+            return;
+        };
+        // SAFETY: the writer and its inputs are alive, and the capture queue can no longer reach them:
+        // the state was swapped to Idle above.
+        unsafe {
+            w.video.markAsFinished();
+            if let Some(a) = &w.audio {
+                a.markAsFinished();
+            }
+            let writer = w.writer.clone();
+            let done = Mutex::new(Some(done));
+            let holder = Mutex::new(Some(w));
+            let block = RcBlock::new(move || {
+                let (Some(w), Some(done)) = (holder.lock().take(), done.lock().take()) else {
+                    return;
+                };
+                if w.writer.status() == AVAssetWriterStatus::Completed {
+                    done(Ok(w.path.clone()));
+                } else {
+                    done(Err(w
+                        .writer
+                        .error()
+                        .map(|e| e.localizedDescription().to_string())
+                        .unwrap_or_else(|| "Encoder stopped".into())));
+                }
+            });
+            writer.finishWritingWithCompletionHandler(&block);
+        }
+    }
+
+    /// Time since recording began, while recording.
+    pub fn elapsed(&self) -> Option<Duration> {
+        self.started.lock().map(|t| t.elapsed())
+    }
+
+    /// True when a write failed underneath a running recording.
+    pub fn take_failure(&self) -> Option<String> {
+        let mut state = self.state.lock();
+        if let State::Writing(w) = &*state {
+            if w.failed() {
+                // SAFETY: an error read on a live writer, safe from any thread.
+                let reason = unsafe { w.writer.error() }
+                    .map(|e| e.localizedDescription().to_string())
+                    .unwrap_or_else(|| "Encoder stopped".into());
+                *state = State::Idle;
+                *self.started.lock() = None;
+                return Some(reason);
+            }
+        }
+        None
+    }
+}
+
+#[inline(always)]
+fn luma(v: u8) -> u8 {
+    (((v.max(16) - 16) as u16 * 149 + 64) >> 7).min(255) as u8
+}
+
+#[inline(always)]
+fn chroma(v: u8) -> u8 {
+    ((((v as i16 - 128) * 291 + 128) >> 8) + 128).clamp(0, 255) as u8
+}
+
+/// Undo one step of range compression in place, leaving ordinary limited
+/// range video. See `video::Levels::LimitedTwice` for why this is needed.
+fn expand_levels(buf: &CVPixelBuffer) {
+    let rw = CVPixelBufferLockFlags::empty();
+    // SAFETY: the buffer is locked for writing and unlocked before returning. Each row slice is no
+    // wider than the plane's stride and rows stop at the plane's height.
+    unsafe {
+        if CVPixelBufferLockBaseAddress(buf, rw) != 0 {
+            return;
+        }
+        let format = FourCc(CVPixelBufferGetPixelFormatType(buf));
+        let (w, h) = (CVPixelBufferGetWidth(buf), CVPixelBufferGetHeight(buf));
+        match &format.0.to_be_bytes() {
+            b"2vuy" | b"yuvs" => {
+                let luma_first = &format.0.to_be_bytes() == b"yuvs";
+                let stride = CVPixelBufferGetBytesPerRow(buf);
+                let base = CVPixelBufferGetBaseAddress(buf) as *mut u8;
+                for y in 0..h {
+                    let row = std::slice::from_raw_parts_mut(base.add(y * stride), w * 2);
+                    for pair in row.chunks_exact_mut(2) {
+                        if luma_first {
+                            pair[0] = luma(pair[0]);
+                            pair[1] = chroma(pair[1]);
+                        } else {
+                            pair[0] = chroma(pair[0]);
+                            pair[1] = luma(pair[1]);
+                        }
+                    }
+                }
+            }
+            b"420v" => {
+                for (plane, f) in [(0usize, luma as fn(u8) -> u8), (1, chroma)] {
+                    let stride = CVPixelBufferGetBytesPerRowOfPlane(buf, plane);
+                    let rows = CVPixelBufferGetHeightOfPlane(buf, plane);
+                    let base = CVPixelBufferGetBaseAddressOfPlane(buf, plane) as *mut u8;
+                    for y in 0..rows {
+                        // Both planes are `w` bytes wide: the chroma plane
+                        // holds w/2 two-byte samples.
+                        for v in std::slice::from_raw_parts_mut(base.add(y * stride), w) {
+                            *v = f(*v);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        CVPixelBufferUnlockBaseAddress(buf, rw);
+    }
+}
+
+impl Recorder {
+    /// A copy of `buf` with the webcam inset drawn in, when there is one.
+    fn with_inset(&self, w: &Writer, buf: &CVPixelBuffer) -> Option<CFRetained<CVPixelBuffer>> {
+        let format = CVPixelBufferGetPixelFormatType(buf);
+        let (fw, fh) = (CVPixelBufferGetWidth(buf), CVPixelBufferGetHeight(buf));
+        let placed = (*self.inset.lock())
+            .filter(|_| inset::can_stamp(format))
+            .and_then(|spec| Some((spec, inset::pixel_box(spec.rect, fw, fh)?)));
+        let Some((spec, (x, y, bw, bh))) = placed else {
+            self.feed.request(None);
+            return None;
+        };
+        let want = Want {
+            w: bw,
+            h: bh,
+            aspect: spec.aspect,
+            mirror: spec.mirror,
+            zoom: spec.zoom,
+            pan: spec.pan,
+            round: spec.round,
+            // The file is tagged BT.709; standard definition stays 601.
+            matrix: if fh >= 720 { ColorMatrix::Bt709 } else { ColorMatrix::Bt601 },
+            full_range: &format.to_be_bytes() == b"420f",
+        };
+        self.feed.request(Some(want));
+        let image = self.feed.latest(&want)?;
+        // SAFETY: an accessor on a live adaptor.
+        let pool = unsafe { w.adaptor.pixelBufferPool() }?;
+        let mut out: *mut CVPixelBuffer = std::ptr::null_mut();
+        // SAFETY: `out` is a valid place for the pool to store its result.
+        let status = unsafe { CVPixelBufferPool::create_pixel_buffer(None, &pool, NonNull::from(&mut out)) };
+        // SAFETY: on success the pool handed back an owned reference, which `CFRetained` takes over.
+        let copy = unsafe { CFRetained::from_raw(NonNull::new(out).filter(|_| status == 0)?) };
+        if !inset::copy(buf, &copy) {
+            return None;
+        }
+        inset::stamp(&copy, &image, x, y);
+        Some(copy)
+    }
+}
+
+/// Add the microphone to a block of capture audio, in place. The session
+/// is asked for interleaved 32-bit float; anything else is left alone.
+fn mix_microphone(sample: &CMSampleBuffer, mic: &mut MicSource) {
+    // SAFETY: the format pointer is null-checked and read only while `desc` is alive. The slice covers
+    // exactly the block buffer's contiguous bytes and is checked for alignment; nothing else reads the
+    // block until it is appended.
+    unsafe {
+        let Some(desc) = sample.format_description() else {
+            return;
+        };
+        let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(&desc);
+        if asbd.is_null() {
+            return;
+        }
+        let f = &*asbd;
+        let unwanted = kAudioFormatFlagIsBigEndian | kAudioFormatFlagIsNonInterleaved;
+        if f.mFormatID != kAudioFormatLinearPCM
+            || f.mFormatFlags & kAudioFormatFlagIsFloat == 0
+            || f.mFormatFlags & unwanted != 0
+            || f.mBitsPerChannel != 32
+        {
+            return;
+        }
+        let Some(block) = sample.data_buffer() else {
+            return;
+        };
+        let (mut here, mut total) = (0usize, 0usize);
+        let mut ptr: *mut std::ffi::c_char = std::ptr::null_mut();
+        if block.data_pointer(0, &mut here, &mut total, &mut ptr) != 0 || ptr.is_null() || here != total {
+            return;
+        }
+        if !(ptr as usize).is_multiple_of(std::mem::align_of::<f32>()) {
+            return;
+        }
+        let data = std::slice::from_raw_parts_mut(ptr as *mut f32, total / 4);
+        mic.mix_into(data, f.mChannelsPerFrame as usize, f.mSampleRate);
+    }
+}
+
+impl SampleTap for Recorder {
+    fn video(&self, sample: &CMSampleBuffer, decoded: bool) -> bool {
+        let mut state = self.state.lock();
+        if matches!(*state, State::Idle) {
+            return false;
+        }
+        // SAFETY: plain accessors on a sample buffer that stays alive for this call.
+        let Some(buf) = (unsafe { sample.image_buffer() }) else {
+            return false;
+        };
+        // SAFETY: plain accessors on a sample buffer that stays alive for this call.
+        let pts = unsafe { sample.presentation_time_stamp() };
+
+        if let State::Armed { options, since, audio_format, .. } = &*state {
+            // Give the audio a moment to show its format, so the file can
+            // carry a matching track from the first frame.
+            if options.with_audio && audio_format.is_none() && since.elapsed() < Duration::from_millis(700) {
+                return false;
+            }
+            let State::Armed { path, options, audio_format, .. } = std::mem::replace(&mut *state, State::Idle) else {
+                return false;
+            };
+            let (w, h) = (CVPixelBufferGetWidth(&buf), CVPixelBufferGetHeight(&buf));
+            match Writer::open(path, w, h, CVPixelBufferGetPixelFormatType(&buf), options, audio_format, pts) {
+                Ok(writer) => *state = State::Writing(writer),
+                Err(e) => {
+                    log::error!("recording: {e}");
+                    *self.started.lock() = None;
+                    return false;
+                }
+            }
+        }
+        let State::Writing(w) = &*state else {
+            return false;
+        };
+
+        let fix = match self.levels.load(Ordering::Relaxed) {
+            m if m == LevelsMode::Standard as u8 => false,
+            m if m == LevelsMode::Expanded as u8 => true,
+            _ => decoded,
+        };
+        if fix {
+            expand_levels(&buf);
+        }
+        // With the inset on, the encoder gets a copy with the webcam drawn
+        // in. The original goes on to the screen untouched.
+        let composed = self.with_inset(w, &buf);
+        let frame: &CVPixelBuffer = composed.as_deref().unwrap_or(&buf);
+        // SAFETY: a live pixel buffer appended to a live adaptor, on the only queue that writes video.
+        unsafe {
+            if w.video.isReadyForMoreMediaData() && w.adaptor.appendPixelBuffer_withPresentationTime(frame, pts) {
+                self.written.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.skipped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        fix
+    }
+
+    fn audio(&self, sample: &CMSampleBuffer) {
+        let mut state = self.state.lock();
+        match &mut *state {
+            // SAFETY: the format pointer is null-checked and read only while `desc` is alive.
+            State::Armed { audio_format, .. } if audio_format.is_none() => unsafe {
+                if let Some(desc) = sample.format_description() {
+                    let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(&desc);
+                    if !asbd.is_null() {
+                        *audio_format = Some(((*asbd).mSampleRate, (*asbd).mChannelsPerFrame));
+                    }
+                }
+            },
+            // SAFETY: live writer inputs; this queue is the only one that writes audio.
+            State::Writing(w) => unsafe {
+                let Some(input) = &w.audio else {
+                    return;
+                };
+                // Sound from before the first picture would open the file
+                // with a gap.
+                if sample.presentation_time_stamp().seconds() < w.start.seconds() {
+                    return;
+                }
+                if let Some(mic) = &mut w.mic {
+                    mix_microphone(sample, mic);
+                }
+                if input.isReadyForMoreMediaData() {
+                    input.appendSampleBuffer(sample);
+                }
+            },
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expansion_restores_device_code_values() {
+        // The decoder maps a device value v to 16 + v * 219 / 255 for luma
+        // and 128 + (v - 128) * 224 / 255 for chroma. Expanding must land
+        // back within one code value across the legal range.
+        for v in 16u8..=235 {
+            let squeezed = (16.0 + v as f32 * 219.0 / 255.0).round() as u8;
+            assert!((luma(squeezed) as i16 - v as i16).abs() <= 1, "luma {v}");
+        }
+        for v in 16u8..=240 {
+            let squeezed = (128.0 + (v as f32 - 128.0) * 224.0 / 255.0).round() as u8;
+            assert!((chroma(squeezed) as i16 - v as i16).abs() <= 1, "chroma {v}");
+        }
+        assert_eq!(chroma(128), 128);
+    }
+
+    #[test]
+    fn squeezed_pictures_get_a_pixel_shape() {
+        // 3440x1440 carried in a 4K frame.
+        assert_eq!(pixel_aspect(3840, 2160, 3440.0 / 1440.0), Some((43, 32)));
+        assert_eq!(pixel_aspect(1920, 1080, 16.0 / 9.0), None);
+        assert_eq!(pixel_aspect(1920, 1080, 4.0 / 3.0), Some((3, 4)));
+    }
+
+    #[test]
+    fn bitrate_scales_with_the_picture() {
+        assert!((14_000_000..17_000_000).contains(&bitrate(1920, 1080, 60.0)));
+        assert!(bitrate(3840, 2160, 60.0) > bitrate(1920, 1080, 60.0));
+        assert!(bitrate(3840, 2160, 60.0) <= 90_000_000);
+    }
+}

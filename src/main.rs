@@ -1,0 +1,89 @@
+mod app;
+mod audio;
+mod capture;
+mod inset;
+mod record;
+mod selftest;
+mod settings;
+mod video;
+
+use eframe::egui_wgpu::{self, wgpu};
+
+fn list() {
+    println!("camera permission: {:?}", capture::camera_permission());
+    println!("microphone permission: {:?}", capture::microphone_permission());
+    for d in capture::video_devices() {
+        println!("\n{}  [{}]", d.name, d.id);
+        for (w, h) in d.resolutions() {
+            let mut line = format!("  {w}x{h}:");
+            for m in d.modes.iter().filter(|m| m.width == w && m.height == h) {
+                line += &format!(" {:.2}fps/{}({})", m.max_fps, m.fourcc.friendly(), m.fourcc.as_string());
+            }
+            println!("{line}");
+        }
+    }
+    let audio = audio::devices();
+    println!("\naudio inputs:");
+    for a in &audio.inputs {
+        println!("  {}  [{}]", a.name, a.id);
+    }
+    println!("\naudio outputs:");
+    for a in &audio.outputs {
+        println!("  {}  [{}]", a.name, a.id);
+    }
+}
+
+fn main() -> eframe::Result {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    if std::env::args().any(|a| a == "--list") {
+        list();
+        return Ok(());
+    }
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--formats") {
+        capture::dump_formats(args.get(i + 1).map(String::as_str).unwrap_or("shadowcast"));
+        return Ok(());
+    }
+    if let Some(i) = args.iter().position(|a| a == "--record") {
+        let out = args.get(i + 1).cloned().unwrap_or_else(|| "clip.mp4".into());
+        if let Err(e) = selftest::record(&out) {
+            eprintln!("record failed: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if let Some(i) = args.iter().position(|a| a == "--audio-test") {
+        if let Err(e) = selftest::audio(args.get(i + 1).map(String::as_str).unwrap_or("shadowcast")) {
+            eprintln!("audio test failed: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if let Some(i) = args.iter().position(|a| a == "--snapshot") {
+        let out = args.get(i + 1).cloned().unwrap_or_else(|| "snapshot.png".into());
+        if let Err(e) = selftest::run(&out) {
+            eprintln!("snapshot failed: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Genki Arcade")
+            .with_inner_size([1280.0, 720.0])
+            .with_min_inner_size([640.0, 360.0]),
+        renderer: eframe::Renderer::Wgpu,
+        wgpu_options: egui_wgpu::WgpuConfiguration {
+            // Frames are shown as they arrive rather than held for the next
+            // display refresh, with at most one queued.
+            surface: egui_wgpu::SurfaceConfig {
+                present_mode: wgpu::PresentMode::AutoNoVsync,
+                desired_maximum_frame_latency: Some(1),
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    eframe::run_native("Genki Arcade", options, Box::new(|cc| Ok(Box::new(app::App::new(cc)))))
+}
