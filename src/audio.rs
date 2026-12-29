@@ -8,6 +8,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
@@ -22,11 +23,16 @@ pub struct AudioDevice {
 pub struct AudioDevices {
     pub inputs: Vec<AudioDevice>,
     pub outputs: Vec<AudioDevice>,
+    /// Id of the output the system currently plays through, if there is one.
+    pub default_output: Option<String>,
 }
 
 pub fn devices() -> AudioDevices {
     let host = cpal::default_host();
-    let mut out = AudioDevices::default();
+    let mut out = AudioDevices {
+        default_output: host.default_output_device().and_then(|d| d.id().ok()).map(|id| id.id().to_string()),
+        ..Default::default()
+    };
     let Ok(all) = host.devices() else {
         return out;
     };
@@ -94,8 +100,31 @@ impl Shared {
 pub struct Monitor {
     _input: cpal::Stream,
     _output: cpal::Stream,
+    /// Set by either stream's error callback once the stream has stopped
+    /// for good and only reopening will bring the sound back.
+    lost: Arc<AtomicBool>,
+    started: Instant,
     /// Device buffer sizes plus the passthrough target, for the readout.
     pub nominal_latency_ms: f32,
+}
+
+/// The least time a monitor runs before a lost stream may replace it, so a
+/// device that fails every time it is opened is retried at this pace and
+/// not once a frame.
+const REOPEN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Error callback for one side of the monitor. cpal pauses a stream whose
+/// device went away or changed its sample rate and never resumes it, so
+/// those are flagged for the owner to reopen. The rest are only logged: a
+/// default output that changed keeps playing through the new device, and
+/// the device watcher restarts the monitor to suit it.
+fn stream_error(side: &'static str, lost: Arc<AtomicBool>) -> impl FnMut(cpal::Error) + Send + 'static {
+    move |e| {
+        if matches!(e.kind(), cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated) {
+            lost.store(true, Ordering::Relaxed);
+        }
+        log::warn!("audio {side}: {e}");
+    }
 }
 
 const DEVICE_BUFFER: u32 = 128;
@@ -116,7 +145,10 @@ fn accepts_fixed(config: &cpal::SupportedStreamConfig) -> bool {
 }
 
 impl Monitor {
-    /// `input_id` / `output_id` of `None` mean the system default.
+    /// `input_id` / `output_id` of `None` mean the system default. An output
+    /// opened as the default follows the system to a new default by itself,
+    /// but keeps the rate and buffer chosen for the old device: restart the
+    /// monitor to fit the new one.
     pub fn start(input_id: Option<&str>, output_id: Option<&str>, shared: Arc<Shared>) -> Result<Self, String> {
         let host = cpal::default_host();
         let input = match input_id {
@@ -166,7 +198,7 @@ impl Monitor {
         // Depth to hold in the buffer: enough to cover one burst from each
         // side, no more.
         let target = (DEVICE_BUFFER as f64 * 1.5 + DEVICE_BUFFER as f64 * in_rate / out_rate * 0.5).max(192.0);
-        let mut resampler = Resampler::new(consumer, in_rate / out_rate, target);
+        let mut resampler = Resampler::new(consumer, in_rate / out_rate, target, out_rate);
         let out_shared = shared.clone();
         let mut gain = 0f32;
         let output_cb = move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
@@ -195,14 +227,15 @@ impl Monitor {
         let fixed_in = accepts_fixed(&in_default);
         let fixed_out = accepts_fixed(&out_default);
 
+        let lost = Arc::new(AtomicBool::new(false));
         let input_stream = input
-            .build_input_stream(open_config(&in_default, fixed_in), input_cb, |e| log::warn!("audio input: {e}"), None)
+            .build_input_stream(open_config(&in_default, fixed_in), input_cb, stream_error("input", lost.clone()), None)
             .map_err(|e| format!("Audio input: {e}"))?;
         let output_stream = output
             .build_output_stream(
                 open_config(&out_default, fixed_out),
                 output_cb,
-                |e| log::warn!("audio output: {e}"),
+                stream_error("output", lost.clone()),
                 None,
             )
             .map_err(|e| format!("Audio output: {e}"))?;
@@ -211,7 +244,13 @@ impl Monitor {
 
         let nominal_latency_ms =
             ((DEVICE_BUFFER as f64 + target) / in_rate + DEVICE_BUFFER as f64 / out_rate) as f32 * 1000.0;
-        Ok(Self { _input: input_stream, _output: output_stream, nominal_latency_ms })
+        Ok(Self { _input: input_stream, _output: output_stream, lost, started: Instant::now(), nominal_latency_ms })
+    }
+
+    /// True once a stream has stopped for good and the monitor has run long
+    /// enough to be worth replacing. Cheap enough to ask every frame.
+    pub fn needs_restart(&self) -> bool {
+        self.lost.load(Ordering::Relaxed) && self.started.elapsed() >= REOPEN_INTERVAL
     }
 }
 
@@ -268,7 +307,8 @@ impl MicSource {
             let Some(consumer) = self.pending.take() else {
                 return;
             };
-            self.resampler = Some(Resampler::new(consumer, self.in_rate / rate, self.in_rate * MIC_BUFFER_SECONDS));
+            self.resampler =
+                Some(Resampler::new(consumer, self.in_rate / rate, self.in_rate * MIC_BUFFER_SECONDS, rate));
         }
         let Some(resampler) = &mut self.resampler else {
             return;
@@ -290,8 +330,21 @@ struct Resampler {
     /// Input frames per output frame, before drift correction.
     base_ratio: f64,
     ratio: f64,
+    /// Depth to hold, in input frames: `start_target` deepened by `steps`.
     target: f64,
+    start_target: f64,
     max_target: f64,
+    /// How many times the target has been deepened and not yet eased back.
+    steps: i32,
+    /// Output frames played since the last underrun or step down. The
+    /// resampler has no clock, so time is counted in frames.
+    clean: u64,
+    /// Clean output frames required before the next step down.
+    hold: u64,
+    base_hold: u64,
+    /// The last change to the target was a step down that has not yet
+    /// lasted a full hold.
+    probing: bool,
     /// Fractional position between hist[1] and hist[2].
     frac: f64,
     hist: [[f32; 2]; 4],
@@ -300,14 +353,32 @@ struct Resampler {
     underrun: bool,
 }
 
+/// Each underrun deepens the target by this factor, and each step down
+/// undoes one.
+const TARGET_STEP: f64 = 1.25;
+/// Seconds without an underrun before the target eases back one step.
+const DECAY_SECONDS: f64 = 30.0;
+/// A step down that is followed by an underrun was a step too far. The wait
+/// before the next attempt grows by this factor each time, up to the cap.
+const DECAY_BACKOFF: u64 = 4;
+const DECAY_BACKOFF_CAP: u64 = 16;
+
 impl Resampler {
-    fn new(consumer: rtrb::Consumer<f32>, base_ratio: f64, target: f64) -> Self {
+    /// `out_rate` is the rate `next` is called at, used only to count time.
+    fn new(consumer: rtrb::Consumer<f32>, base_ratio: f64, target: f64, out_rate: f64) -> Self {
+        let base_hold = (out_rate * DECAY_SECONDS).max(1.0) as u64;
         Self {
             consumer,
             base_ratio,
             ratio: base_ratio,
             target,
+            start_target: target,
             max_target: target * 4.0,
+            steps: 0,
+            clean: 0,
+            hold: base_hold,
+            base_hold,
+            probing: false,
             frac: 0.0,
             hist: [[0.0; 2]; 4],
             smoothed_depth: target,
@@ -322,6 +393,35 @@ impl Resampler {
 
     fn take_underrun(&mut self) -> bool {
         std::mem::take(&mut self.underrun)
+    }
+
+    fn set_steps(&mut self, steps: i32) {
+        self.steps = steps;
+        // Computed from the start each time so that stepping up and back
+        // down lands exactly on the starting depth.
+        self.target = (self.start_target * TARGET_STEP.powi(steps)).min(self.max_target);
+    }
+
+    /// Ease the target back toward its starting depth after a clean stretch,
+    /// so an early burst of dropouts does not cost latency all session.
+    fn decay(&mut self, out_frames: usize) {
+        self.clean += out_frames as u64;
+        if self.clean < self.hold {
+            return;
+        }
+        self.clean = 0;
+        if self.probing {
+            // The last step down lasted a full hold: this depth is safe, so
+            // the next attempt need not wait any longer than usual.
+            self.probing = false;
+            self.hold = self.base_hold;
+        }
+        if self.steps > 0 {
+            // No samples are dropped here. The trim in `begin` plays the
+            // surplus out a fraction of a percent fast.
+            self.set_steps(self.steps - 1);
+            self.probing = true;
+        }
     }
 
     /// Called once per output callback, before pulling frames.
@@ -344,6 +444,8 @@ impl Resampler {
             }
             return;
         }
+
+        self.decay(out_frames);
 
         // Depth as it will stand at the end of this callback.
         let depth = available - needed;
@@ -385,8 +487,19 @@ impl Resampler {
                 self.priming = true;
                 self.underrun = true;
                 // Ran dry: this pair of devices needs more slack than the
-                // starting guess. Deepen the buffer a step and hold it there.
-                self.target = (self.target * 1.25).min(self.max_target);
+                // starting guess. Deepen the buffer a step and hold it there
+                // until a clean stretch earns a step back.
+                if self.target < self.max_target {
+                    self.set_steps(self.steps + 1);
+                }
+                self.clean = 0;
+                if self.probing {
+                    // Stepping down caused this. Wait much longer before
+                    // trying that depth again, or the two would alternate
+                    // and click every half minute.
+                    self.probing = false;
+                    self.hold = (self.hold * DECAY_BACKOFF).min(self.base_hold * DECAY_BACKOFF_CAP);
+                }
                 self.frac = 0.0;
                 self.hist = [[0.0; 2]; 4];
                 return [0.0; 2];
@@ -418,7 +531,7 @@ mod tests {
         let (in_rate, out_rate) = (48_000.0f64, 44_100.0f64);
         let (mut producer, consumer) = rtrb::RingBuffer::<f32>::new(48_000);
         let target = 256.0;
-        let mut r = Resampler::new(consumer, in_rate / out_rate, target);
+        let mut r = Resampler::new(consumer, in_rate / out_rate, target, out_rate);
         let tone = 440.0;
         let mut phase = 0u64;
         // The input runs 0.1% fast, as a real pair of devices might.
@@ -447,5 +560,102 @@ mod tests {
         let hz = crossings / (tail.len() as f64 / out_rate);
         assert!((hz - tone * drift).abs() < 3.0, "pitch {hz}");
         assert!(tail.iter().all(|s| s.abs() <= 1.01));
+    }
+
+    const RATE: f64 = 48_000.0;
+    const BLOCK: usize = 128;
+    const START: f64 = 256.0;
+
+    /// A resampler between two devices at the same rate, and the feeding
+    /// end of its ring.
+    fn matched() -> (rtrb::Producer<f32>, Resampler) {
+        let (producer, consumer) = rtrb::RingBuffer::<f32>::new(RATE as usize);
+        (producer, Resampler::new(consumer, 1.0, START, RATE))
+    }
+
+    /// Run for `seconds` with the input keeping pace, and report whether
+    /// the buffer ran dry.
+    fn run_clean(producer: &mut rtrb::Producer<f32>, r: &mut Resampler, seconds: f64) -> bool {
+        let mut underrun = false;
+        for _ in 0..(seconds * RATE / BLOCK as f64).ceil() as usize {
+            for _ in 0..BLOCK * 2 {
+                let _ = producer.push(0.25);
+            }
+            r.begin(BLOCK);
+            for _ in 0..BLOCK {
+                r.next();
+            }
+            underrun |= r.take_underrun();
+        }
+        underrun
+    }
+
+    /// Stop the input until the buffer runs dry once.
+    fn starve(r: &mut Resampler) {
+        for _ in 0..1000 {
+            r.begin(BLOCK);
+            for _ in 0..BLOCK {
+                r.next();
+            }
+            if r.take_underrun() {
+                return;
+            }
+        }
+        panic!("the buffer never ran dry");
+    }
+
+    #[test]
+    fn target_returns_to_start_after_a_long_clean_run() {
+        let (mut producer, mut r) = matched();
+        for _ in 0..3 {
+            // Long enough to fill and play, far too short to decay.
+            assert!(!run_clean(&mut producer, &mut r, 1.0));
+            starve(&mut r);
+        }
+        assert!((r.target - START * TARGET_STEP.powi(3)).abs() < 1e-9, "target {}", r.target);
+        // One step every thirty clean seconds, and stepping down must not
+        // itself run the buffer dry.
+        assert!(!run_clean(&mut producer, &mut r, DECAY_SECONDS * 2.0 + 1.0));
+        assert!(r.target > START, "target {}", r.target);
+        assert!(!run_clean(&mut producer, &mut r, DECAY_SECONDS + 1.0));
+        assert_eq!(r.target, START);
+        assert!((r.depth() - START).abs() < START * 0.1, "depth {}", r.depth());
+    }
+
+    #[test]
+    fn target_never_goes_below_start() {
+        let (mut producer, mut r) = matched();
+        assert!(!run_clean(&mut producer, &mut r, DECAY_SECONDS * 4.0));
+        assert_eq!(r.target, START);
+        // The same holds after coming back down from a deeper buffer.
+        starve(&mut r);
+        assert!(r.target > START);
+        assert!(!run_clean(&mut producer, &mut r, DECAY_SECONDS * 6.0));
+        assert_eq!(r.target, START);
+    }
+
+    #[test]
+    fn a_step_down_that_underruns_is_held_much_longer() {
+        let (mut producer, mut r) = matched();
+        assert!(!run_clean(&mut producer, &mut r, 1.0));
+        starve(&mut r);
+        let deepened = r.target;
+        assert!(!run_clean(&mut producer, &mut r, DECAY_SECONDS + 1.0));
+        assert_eq!(r.target, START);
+        // Running dry straight after the step down puts the depth back.
+        starve(&mut r);
+        assert_eq!(r.target, deepened);
+        // The usual wait no longer earns a step down.
+        assert!(!run_clean(&mut producer, &mut r, DECAY_SECONDS * 2.0));
+        assert_eq!(r.target, deepened);
+        // The longer one does.
+        let wait = DECAY_SECONDS * DECAY_BACKOFF as f64;
+        assert!(!run_clean(&mut producer, &mut r, wait - DECAY_SECONDS * 2.0 + 1.0));
+        assert_eq!(r.target, START);
+        // And a step down that lasts restores the usual wait.
+        assert!(!run_clean(&mut producer, &mut r, wait + 1.0));
+        starve(&mut r);
+        assert!(!run_clean(&mut producer, &mut r, DECAY_SECONDS + 1.0));
+        assert_eq!(r.target, START);
     }
 }
