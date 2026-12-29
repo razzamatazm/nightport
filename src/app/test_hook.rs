@@ -113,7 +113,7 @@ impl App {
             let ctx2 = ctx.clone();
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |image| {
                 let bytes: Vec<u8> = image.pixels().iter().flat_map(|c| c.to_array()).collect();
-                match crate::selftest::write_png(
+                match crate::video::write_png(
                     &path.to_string_lossy(),
                     image.width() as u32,
                     image.height() as u32,

@@ -16,6 +16,42 @@ fn arg(name: &str) -> Option<String> {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
 }
 
+/// The mode named by `--mode WxH@FPS` (1080p60 if absent), `--signal` and
+/// `--index N`, with the frame rate to run it at.
+fn mode_arg(dev: &capture::VideoDevice) -> Result<(capture::VideoMode, f64), String> {
+    let (w, h, fps) = match arg("--mode") {
+        Some(m) => {
+            let (res, fps) = m.split_once('@').ok_or("mode is WxH@FPS")?;
+            let (w, h) = res.split_once('x').ok_or("mode is WxH@FPS")?;
+            (
+                w.parse().map_err(|_| "bad width")?,
+                h.parse().map_err(|_| "bad height")?,
+                fps.parse().map_err(|_| "bad fps")?,
+            )
+        }
+        None => (1920, 1080, 60.0),
+    };
+    let Some(index) = arg("--index").and_then(|i| i.parse::<usize>().ok()) else {
+        return Ok((dev.pick_mode(w, h, fps, arg("--signal").as_deref()).ok_or("no modes")?.clone(), fps));
+    };
+    let mode = dev
+        .modes
+        .iter()
+        .filter(|m| m.format_index == index)
+        .max_by(|a, b| a.max_fps.total_cmp(&b.max_fps))
+        .ok_or("no such format index")?
+        .clone();
+    let fps = mode.max_fps;
+    Ok((mode, fps))
+}
+
+/// `--aspect W:H` as width over height.
+fn aspect_arg() -> Option<f64> {
+    let a = arg("--aspect")?;
+    let (n, d) = a.split_once(':')?;
+    Some(n.parse::<f64>().ok()? / d.parse::<f64>().ok()?)
+}
+
 pub fn run(out: &str) -> Result<(), String> {
     if capture::camera_permission() == Permission::NotDetermined {
         println!("requesting camera access; approve the system prompt");
@@ -32,30 +68,7 @@ pub fn run(out: &str) -> Result<(), String> {
     let devices = capture::video_devices();
     let want = arg("--device").unwrap_or_else(|| "shadowcast".into()).to_lowercase();
     let dev = devices.iter().find(|d| d.name.to_lowercase().contains(&want)).ok_or("device not found")?;
-    let (w, h, fps) = match arg("--mode") {
-        Some(m) => {
-            let (res, fps) = m.split_once('@').ok_or("mode is WxH@FPS")?;
-            let (w, h) = res.split_once('x').ok_or("mode is WxH@FPS")?;
-            (
-                w.parse().map_err(|_| "bad width")?,
-                h.parse().map_err(|_| "bad height")?,
-                fps.parse().map_err(|_| "bad fps")?,
-            )
-        }
-        None => (1920, 1080, 60.0),
-    };
-    let mut mode = dev.pick_mode(w, h, fps, arg("--signal").as_deref()).ok_or("no modes")?.clone();
-    let mut fps = fps;
-    if let Some(index) = arg("--index").and_then(|i| i.parse::<usize>().ok()) {
-        mode = dev
-            .modes
-            .iter()
-            .filter(|m| m.format_index == index)
-            .max_by(|a, b| a.max_fps.partial_cmp(&b.max_fps).unwrap())
-            .ok_or("no such format index")?
-            .clone();
-        fps = mode.max_fps;
-    }
+    let (mode, fps) = mode_arg(dev)?;
     println!("device {}  mode {}x{} @{:.2} {}", dev.name, mode.width, mode.height, mode.max_fps, mode.signal().label());
 
     let instance = wgpu::Instance::default();
@@ -139,27 +152,13 @@ pub fn run(out: &str) -> Result<(), String> {
     };
     let (tx, rx) = std::sync::mpsc::channel();
     let path = out.to_string();
-    let aspect = arg("--aspect").and_then(|a| {
-        let (n, d) = a.split_once(':')?;
-        Some(n.parse::<f32>().ok()? / d.parse::<f32>().ok()?)
-    });
+    let aspect = aspect_arg().map(|a| a as f32);
     video::capture_still(&gpu, &source, &look, None, aspect, move |w, h, pixels| {
-        let _ = tx.send(write_png(&path, w, h, &pixels));
+        let _ = tx.send(video::write_png(&path, w, h, &pixels));
     });
     rx.recv_timeout(Duration::from_secs(10)).map_err(|_| "readback timed out".to_string())??;
     println!("wrote {out}");
     Ok(())
-}
-
-pub fn write_png(path: &str, w: u32, h: u32, pixels: &[u8]) -> Result<(), String> {
-    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    enc.set_compression(png::Compression::Fast);
-    let mut writer = enc.write_header().map_err(|e| e.to_string())?;
-    writer.write_image_data(pixels).map_err(|e| e.to_string())?;
-    writer.finish().map_err(|e| e.to_string())
 }
 
 /// `arcade --audio-test [NAME]`: run the passthrough silently for a few
@@ -191,25 +190,7 @@ pub fn audio(name: &str) -> Result<(), String> {
 pub fn record(out: &str) -> Result<(), String> {
     let devices = capture::video_devices();
     let dev = devices.iter().find(|d| d.name.to_lowercase().contains("shadowcast")).ok_or("device not found")?;
-    let mut mode = match arg("--mode") {
-        Some(m) => {
-            let (res, fps) = m.split_once('@').ok_or("mode is WxH@FPS")?;
-            let (w, h) = res.split_once('x').ok_or("mode is WxH@FPS")?;
-            dev.pick_mode(w.parse().unwrap_or(1920), h.parse().unwrap_or(1080), fps.parse().unwrap_or(60.0), None)
-        }
-        None => dev.pick_mode(1920, 1080, 60.0, None),
-    }
-    .ok_or("no modes")?
-    .clone();
-    if let Some(index) = arg("--index").and_then(|i| i.parse::<usize>().ok()) {
-        mode = dev
-            .modes
-            .iter()
-            .filter(|m| m.format_index == index)
-            .max_by(|a, b| a.max_fps.partial_cmp(&b.max_fps).unwrap())
-            .ok_or("no such format index")?
-            .clone();
-    }
+    let (mode, _) = mode_arg(dev)?;
     let audio = crate::audio::devices().inputs.into_iter().find(|d| d.name == dev.name);
     println!(
         "recording {}x{} @{:.0} {}  audio: {}",
@@ -249,10 +230,7 @@ pub fn record(out: &str) -> Result<(), String> {
         None => None,
     };
     let (_mic, source) = mic.map(|(m, s)| (Some(m), Some(s))).unwrap_or((None, None));
-    let display_aspect = arg("--aspect").and_then(|a| {
-        let (n, d) = a.split_once(':')?;
-        Some(n.parse::<f64>().ok()? / d.parse::<f64>().ok()?)
-    });
+    let display_aspect = aspect_arg();
     recorder
         .start(out.into(), crate::record::Options { with_audio: audio.is_some(), fps, mic: source, display_aspect });
     let seconds = arg("--seconds").and_then(|s| s.parse().ok()).unwrap_or(4);

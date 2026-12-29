@@ -566,7 +566,7 @@ impl App {
         let ok = video::capture_still(&self.gpu, &self.main_src, &self.look(), inset, aspect, move |w, h, pixels| {
             let result = std::fs::create_dir_all(&dir)
                 .map_err(|e| e.to_string())
-                .and_then(|_| crate::selftest::write_png(&path.to_string_lossy(), w, h, &pixels));
+                .and_then(|_| video::write_png(&path.to_string_lossy(), w, h, &pixels));
             let _ = tx.send(match result {
                 Ok(()) => Event::Saved(path),
                 Err(e) => Event::Failed(format!("Screenshot failed: {e}")),

@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -156,7 +156,7 @@ pub struct Recorder {
     pub skipped: std::sync::atomic::AtomicU32,
     state: Mutex<State>,
     started: Mutex<Option<Instant>>,
-    levels: AtomicU8,
+    levels: Mutex<LevelsMode>,
     inset: Mutex<Option<InsetSpec>>,
     feed: Arc<InsetFeed>,
     /// Why the last recording ended on its own, until the UI collects it.
@@ -190,7 +190,7 @@ fn pixel_aspect(w: usize, h: usize, display: f64) -> Option<(i32, i32)> {
     Some(((num / g) as i32, (den / g) as i32))
 }
 
-fn obj<T: AsRef<AnyObject> + ?Sized>(t: &T) -> &AnyObject {
+fn any<T: AsRef<AnyObject> + ?Sized>(t: &T) -> &AnyObject {
     t.as_ref()
 }
 
@@ -235,42 +235,42 @@ impl Writer {
             // keep up with 4K60. Past 1440p the file is HEVC, which can.
             let hevc = w > 2560 || std::env::var_os("ARCADE_HEVC").is_some();
             let mut props = vec![
-                (AVVideoAllowFrameReorderingKey.unwrap(), obj(&*reorder)),
-                (AVVideoAverageBitRateKey.unwrap(), obj(&*rate)),
-                (AVVideoExpectedSourceFrameRateKey.unwrap(), obj(&*expected)),
-                (AVVideoMaxKeyFrameIntervalDurationKey.unwrap(), obj(&*keyframe)),
+                (AVVideoAllowFrameReorderingKey.unwrap(), any(&*reorder)),
+                (AVVideoAverageBitRateKey.unwrap(), any(&*rate)),
+                (AVVideoExpectedSourceFrameRateKey.unwrap(), any(&*expected)),
+                (AVVideoMaxKeyFrameIntervalDurationKey.unwrap(), any(&*keyframe)),
             ];
             if !hevc {
-                props.push((AVVideoProfileLevelKey.unwrap(), obj(AVVideoProfileLevelH264HighAutoLevel.unwrap())));
+                props.push((AVVideoProfileLevelKey.unwrap(), any(AVVideoProfileLevelH264HighAutoLevel.unwrap())));
             }
             let compression = dict(&props);
             let codec = if hevc { AVVideoCodecTypeHEVC.unwrap() } else { AVVideoCodecTypeH264.unwrap() };
             // Capture cards deliver BT.709 video. Saying so in the file stops
             // players from guessing.
             let color = dict(&[
-                (AVVideoColorPrimariesKey.unwrap(), obj(AVVideoColorPrimaries_ITU_R_709_2.unwrap())),
-                (AVVideoTransferFunctionKey.unwrap(), obj(AVVideoTransferFunction_ITU_R_709_2.unwrap())),
-                (AVVideoYCbCrMatrixKey.unwrap(), obj(AVVideoYCbCrMatrix_ITU_R_709_2.unwrap())),
+                (AVVideoColorPrimariesKey.unwrap(), any(AVVideoColorPrimaries_ITU_R_709_2.unwrap())),
+                (AVVideoTransferFunctionKey.unwrap(), any(AVVideoTransferFunction_ITU_R_709_2.unwrap())),
+                (AVVideoYCbCrMatrixKey.unwrap(), any(AVVideoYCbCrMatrix_ITU_R_709_2.unwrap())),
             ]);
             let (nw, nh) = (NSNumber::new_i32(w as i32), NSNumber::new_i32(h as i32));
             let mut pairs = vec![
-                (AVVideoCodecKey.unwrap(), obj(codec)),
-                (AVVideoWidthKey.unwrap(), obj(&*nw)),
-                (AVVideoHeightKey.unwrap(), obj(&*nh)),
-                (AVVideoCompressionPropertiesKey.unwrap(), obj(&*compression)),
-                (AVVideoColorPropertiesKey.unwrap(), obj(&*color)),
+                (AVVideoCodecKey.unwrap(), any(codec)),
+                (AVVideoWidthKey.unwrap(), any(&*nw)),
+                (AVVideoHeightKey.unwrap(), any(&*nh)),
+                (AVVideoCompressionPropertiesKey.unwrap(), any(&*compression)),
+                (AVVideoColorPropertiesKey.unwrap(), any(&*color)),
             ];
             // A picture squeezed into the frame is marked as such, so
             // players stretch it back out.
             let shape = options.display_aspect.and_then(|a| pixel_aspect(w, h, a)).map(|(num, den)| {
                 let (num, den) = (NSNumber::new_i32(num), NSNumber::new_i32(den));
                 dict(&[
-                    (AVVideoPixelAspectRatioHorizontalSpacingKey.unwrap(), obj(&*num)),
-                    (AVVideoPixelAspectRatioVerticalSpacingKey.unwrap(), obj(&*den)),
+                    (AVVideoPixelAspectRatioHorizontalSpacingKey.unwrap(), any(&*num)),
+                    (AVVideoPixelAspectRatioVerticalSpacingKey.unwrap(), any(&*den)),
                 ])
             });
             if let Some(shape) = &shape {
-                pairs.push((AVVideoPixelAspectRatioKey.unwrap(), obj(&**shape)));
+                pairs.push((AVVideoPixelAspectRatioKey.unwrap(), any(&**shape)));
             }
             let settings = dict(&pairs);
             let video = AVAssetWriterInput::assetWriterInputWithMediaType_outputSettings(
@@ -288,7 +288,7 @@ impl Writer {
                 kCVPixelBufferWidthKey.as_ref(),
                 kCVPixelBufferHeightKey.as_ref(),
             );
-            let source = dict(&[(format_key, obj(&*nf)), (width_key, obj(&*nw)), (height_key, obj(&*nh))]);
+            let source = dict(&[(format_key, any(&*nf)), (width_key, any(&*nw)), (height_key, any(&*nh))]);
             let adaptor =
                 AVAssetWriterInputPixelBufferAdaptor::assetWriterInputPixelBufferAdaptorWithAssetWriterInput_sourcePixelBufferAttributes(
                     &video,
@@ -302,10 +302,10 @@ impl Writer {
                 let ch = NSNumber::new_u32(channels.clamp(1, 2));
                 let br = NSNumber::new_i32(if channels >= 2 { 192_000 } else { 96_000 });
                 let settings = dict(&[
-                    (AVFormatIDKey.unwrap(), obj(&*format)),
-                    (AVSampleRateKey.unwrap(), obj(&*sr)),
-                    (AVNumberOfChannelsKey.unwrap(), obj(&*ch)),
-                    (AVEncoderBitRateKey.unwrap(), obj(&*br)),
+                    (AVFormatIDKey.unwrap(), any(&*format)),
+                    (AVSampleRateKey.unwrap(), any(&*sr)),
+                    (AVNumberOfChannelsKey.unwrap(), any(&*ch)),
+                    (AVEncoderBitRateKey.unwrap(), any(&*br)),
                 ]);
                 let input = AVAssetWriterInput::assetWriterInputWithMediaType_outputSettings(
                     AVMediaTypeAudio.unwrap(),
@@ -385,7 +385,7 @@ impl Recorder {
             skipped: Default::default(),
             state: Mutex::new(State::Idle),
             started: Mutex::new(None),
-            levels: AtomicU8::new(0),
+            levels: Mutex::new(LevelsMode::Auto),
             inset: Mutex::new(None),
             feed: Arc::new(InsetFeed::default()),
             failure: Mutex::new(None),
@@ -397,7 +397,7 @@ impl Recorder {
 
     /// Keep recordings on the same levels as the live picture.
     pub fn set_levels(&self, mode: LevelsMode) {
-        self.levels.store(mode as u8, Ordering::Relaxed);
+        *self.levels.lock() = mode;
     }
 
     /// Where the webcam inset goes in recorded frames, or `None` for no
@@ -533,12 +533,12 @@ impl Recorder {
 }
 
 #[inline(always)]
-fn luma(v: u8) -> u8 {
+fn expand_luma(v: u8) -> u8 {
     (((v.max(16) - 16) as u16 * 149 + 64) >> 7).min(255) as u8
 }
 
 #[inline(always)]
-fn chroma(v: u8) -> u8 {
+fn expand_chroma(v: u8) -> u8 {
     ((((v as i16 - 128) * 291 + 128) >> 8) + 128).clamp(0, 255) as u8
 }
 
@@ -564,17 +564,17 @@ fn expand_levels(buf: &CVPixelBuffer) -> bool {
                     let row = std::slice::from_raw_parts_mut(base.add(y * stride), w * 2);
                     for pair in row.chunks_exact_mut(2) {
                         if luma_first {
-                            pair[0] = luma(pair[0]);
-                            pair[1] = chroma(pair[1]);
+                            pair[0] = expand_luma(pair[0]);
+                            pair[1] = expand_chroma(pair[1]);
                         } else {
-                            pair[0] = chroma(pair[0]);
-                            pair[1] = luma(pair[1]);
+                            pair[0] = expand_chroma(pair[0]);
+                            pair[1] = expand_luma(pair[1]);
                         }
                     }
                 }
             }
             b"420v" => {
-                for (plane, f) in [(0usize, luma as fn(u8) -> u8), (1, chroma)] {
+                for (plane, f) in [(0usize, expand_luma as fn(u8) -> u8), (1, expand_chroma)] {
                     let stride = CVPixelBufferGetBytesPerRowOfPlane(buf, plane);
                     let rows = CVPixelBufferGetHeightOfPlane(buf, plane);
                     let base = CVPixelBufferGetBaseAddressOfPlane(buf, plane) as *mut u8;
@@ -718,10 +718,10 @@ impl SampleTap for Recorder {
             return false;
         };
 
-        let fix = match self.levels.load(Ordering::Relaxed) {
-            m if m == LevelsMode::Standard as u8 => false,
-            m if m == LevelsMode::Expanded as u8 => true,
-            _ => decoded,
+        let fix = match *self.levels.lock() {
+            LevelsMode::Standard => false,
+            LevelsMode::Expanded => true,
+            LevelsMode::Auto => decoded,
         };
         // The screen is told only about an edit that really happened.
         let fixed = fix && expand_levels(&buf);
@@ -783,13 +783,13 @@ mod tests {
         // back within one code value across the legal range.
         for v in 16u8..=235 {
             let squeezed = (16.0 + v as f32 * 219.0 / 255.0).round() as u8;
-            assert!((luma(squeezed) as i16 - v as i16).abs() <= 1, "luma {v}");
+            assert!((expand_luma(squeezed) as i16 - v as i16).abs() <= 1, "luma {v}");
         }
         for v in 16u8..=240 {
             let squeezed = (128.0 + (v as f32 - 128.0) * 224.0 / 255.0).round() as u8;
-            assert!((chroma(squeezed) as i16 - v as i16).abs() <= 1, "chroma {v}");
+            assert!((expand_chroma(squeezed) as i16 - v as i16).abs() <= 1, "chroma {v}");
         }
-        assert_eq!(chroma(128), 128);
+        assert_eq!(expand_chroma(128), 128);
     }
 
     #[test]
