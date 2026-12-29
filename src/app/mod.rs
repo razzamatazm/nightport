@@ -11,7 +11,9 @@ use egui_phosphor::regular as icon;
 use parking_lot::Mutex;
 
 use crate::audio::{self, AudioDevice, AudioDevices, Monitor};
-use crate::capture::{self, Capture, CaptureState, ColorMatrix, Permission, StartRequest, VideoDevice};
+use crate::capture::{
+    self, is_capture_card, Capture, CaptureState, ColorMatrix, Permission, StartRequest, VideoDevice,
+};
 use crate::inset::InsetSpec;
 use crate::record::{self, Recorder};
 use crate::settings::{self, Aspect, InsetShape, LevelsMode, Settings};
@@ -25,6 +27,9 @@ mod session;
 mod settings_panel;
 mod test_hook;
 
+#[cfg(windows)]
+pub use displays::monitors;
+
 const BG: Color32 = Color32::from_rgb(0x0a, 0x0a, 0x0a);
 const PANEL: Color32 = Color32::from_rgb(0x11, 0x11, 0x14);
 const PANEL_2: Color32 = Color32::from_rgb(0x1a, 0x1a, 0x20);
@@ -34,17 +39,10 @@ const BORDER: Color32 = Color32::from_rgb(0x26, 0x26, 0x2b);
 const CORAL: Color32 = Color32::from_rgb(0xf8, 0x64, 0x61);
 const TEAL: Color32 = Color32::from_rgb(0x27, 0xd4, 0xb3);
 
-const CAPTURE_CARD_HINTS: [&str; 9] =
-    ["shadowcast", "genki", "elgato", "avermedia", "cam link", "capture", "hdmi", "mirabox", "razer ripsaw"];
 const VIRTUAL_HINTS: [&str; 8] = ["camo", "virtual", "obs", "snap camera", "ndi", "manycam", "xsplit", "desk view"];
 
 /// How far the inset can zoom into the camera's picture.
 const MAX_INSET_ZOOM: f32 = 6.0;
-
-fn is_capture_card(name: &str) -> bool {
-    let n = name.to_lowercase();
-    CAPTURE_CARD_HINTS.iter().any(|h| n.contains(h))
-}
 
 fn is_virtual(name: &str) -> bool {
     let n = name.to_lowercase();
@@ -196,7 +194,7 @@ pub struct App {
     toast: Option<Toast>,
 
     menu: menu::MenuBar,
-    /// The window as AppKit sees it, for moving it between displays.
+    /// The window as the system sees it, for moving it between displays.
     place: Option<displays::WindowPlace>,
     settings_open: bool,
     fullscreen: bool,
@@ -436,7 +434,7 @@ impl App {
         self.settings.show_stats = !self.settings.show_stats;
     }
 
-    /// Run what the menu bar asked for, through the entry points the keys
+    /// Run what the menu asked for, through the entry points the keys
     /// and the toolbar use.
     fn menu_commands(&mut self, ctx: &egui::Context) {
         use menu::Command;
@@ -558,7 +556,7 @@ impl App {
             }
         }
 
-        // The window's green button enters and leaves fullscreen without
+        // On macOS the window's green button enters and leaves fullscreen without
         // going through `toggle_fullscreen`.
         if let Some(fullscreen) = ctx.input(|i| i.viewport().fullscreen) {
             self.fullscreen = fullscreen;
@@ -598,7 +596,7 @@ impl App {
         if pressed(Key::Comma) {
             self.toggle_settings();
         }
-        if pressed(Key::Escape) {
+        if pressed(Key::Escape) && !egui::Popup::is_any_open(ctx) {
             if self.settings_open {
                 self.settings_open = false;
             } else if self.fullscreen {
@@ -668,6 +666,8 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.pump(&ctx);
         self.hotkeys(&ctx);
+        #[cfg(windows)]
+        self.menu.shortcuts(&ctx);
         self.menu_commands(&ctx);
 
         let full = ui.max_rect();
@@ -713,7 +713,8 @@ impl eframe::App for App {
             self.last_activity = Instant::now();
         }
         let idle_for = self.last_activity.elapsed();
-        let show = !live || self.settings_open || idle_for < Duration::from_millis(2500);
+        let show =
+            !live || self.settings_open || egui::Popup::is_any_open(&ctx) || idle_for < Duration::from_millis(2500);
         let alpha = ctx.animate_bool_with_time(egui::Id::unique("chrome"), show, 0.18);
         if live && show {
             ctx.request_repaint_after(Duration::from_millis(2600).saturating_sub(idle_for));
@@ -732,6 +733,8 @@ impl eframe::App for App {
             self.settings_window(&ctx);
         }
         self.toast_ui(&ctx);
+        #[cfg(windows)]
+        self.menu.about(&ctx);
         self.ui_shot_hook(&ctx);
         let state = self.menu_state();
         self.menu.sync(&state);

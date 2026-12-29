@@ -14,7 +14,8 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioDevice {
-    /// CoreAudio UID. The same string AVFoundation uses for the device.
+    /// CoreAudio UID, which is the same string AVFoundation uses for the
+    /// device, or the endpoint id on Windows.
     pub id: String,
     pub name: String,
 }
@@ -25,6 +26,20 @@ pub struct AudioDevices {
     pub outputs: Vec<AudioDevice>,
     /// Id of the output the system currently plays through, if there is one.
     pub default_output: Option<String>,
+}
+
+impl AudioDevices {
+    /// The input that carries a capture device's sound, found by the
+    /// device's name. Windows puts its own words round that: "HD (ShadowCast 3)".
+    pub fn input_named(&self, name: &str) -> Option<&AudioDevice> {
+        self.inputs.iter().find(|d| d.name == name).or_else(|| {
+            let lower = name.to_lowercase();
+            self.inputs.iter().find(|d| {
+                let n = d.name.to_lowercase();
+                n.contains(&lower) || lower.contains(&n)
+            })
+        })
+    }
 }
 
 pub fn devices() -> AudioDevices {

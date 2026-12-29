@@ -16,8 +16,7 @@ impl App {
             let (headline, detail) = match (&device, state, permission) {
                 (_, _, Permission::Denied) => (
                     "Camera access is off".to_string(),
-                    "Allow Genki Arcade under System Settings › Privacy & Security › Camera, then relaunch."
-                        .to_string(),
+                    format!("Allow {} under {}, then relaunch.", capture::ACCESS_NAME, capture::CAMERA_SETTINGS),
                 ),
                 (_, CaptureState::Failed(e), _) => ("Could not start capture".to_string(), e.clone()),
                 (Some(_), CaptureState::Starting, _) => ("Starting…".to_string(), String::new()),
@@ -149,6 +148,8 @@ impl App {
                 ui.set_opacity(alpha);
                 panel_frame(alpha).show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        #[cfg(windows)]
+                        self.menu.button(ui);
                         let recording = self.recorder.elapsed();
                         let paused = self.recorder.paused();
                         let (dot, label) = match (state, recording) {
@@ -383,7 +384,7 @@ impl App {
                 });
             });
         if let Some(path) = reveal {
-            let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
+            crate::folder::reveal(&path);
         }
     }
 }

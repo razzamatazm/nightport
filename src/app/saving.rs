@@ -2,11 +2,11 @@
 
 use super::*;
 
-/// Open the recordings folder in Finder.
+/// Open the recordings folder in the system's file manager.
 pub(super) fn show_recordings(chosen: Option<&std::path::Path>) {
     let dir = settings::movies_dir(chosen).path;
     let _ = std::fs::create_dir_all(&dir);
-    let _ = std::process::Command::new("open").arg(dir).spawn();
+    crate::folder::open(&dir);
 }
 
 /// What a saved replay's notification says about its length. A clip

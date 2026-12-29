@@ -4,7 +4,6 @@
 //! instead of a preset, and asks the data output for whatever pixel format the
 //! device delivers natively, so uncompressed modes reach the GPU untouched.
 
-use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -38,11 +37,16 @@ use objc2_core_video::{
     CVPixelBufferUnlockBaseAddress,
 };
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString};
-use parking_lot::Mutex;
 
 use super::{
-    ColorMatrix, FourCc, FrameInfo, FrameSlot, Negotiated, Permission, PixelLayout, Plane, VideoDevice, VideoMode,
+    ColorMatrix, Failed, FourCc, FrameInfo, FrameSlot, Negotiated, Permission, PixelLayout, Plane, StartRequest,
+    VideoDevice, VideoMode,
 };
+
+/// What the system's privacy settings call this app, and where they are.
+pub const ACCESS_NAME: &str = "Genki Arcade";
+pub const CAMERA_SETTINGS: &str = "System Settings › Privacy & Security › Camera";
+pub const MICROPHONE_SETTINGS: &str = "System Settings › Privacy & Security › Microphone";
 
 // ---------------------------------------------------------------------------
 // Frames
@@ -408,25 +412,8 @@ pub fn request_microphone(done: impl Fn(bool) + Send + 'static) {
 // Session
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct StartRequest {
-    pub device_id: String,
-    pub mode: VideoMode,
-    pub fps: f64,
-    /// Audio device to carry in the same session, so recordings get audio on
-    /// the session clock. Monitoring does not use this path.
-    pub audio_device_id: Option<String>,
-}
-
-#[derive(Clone, Debug)]
-pub enum CaptureState {
-    Idle,
-    Starting,
-    Running(Negotiated),
-    Failed(String),
-}
-
-struct Session {
+/// An open device. Dropping it closes the device.
+pub(super) struct Session {
     session: Retained<AVCaptureSession>,
     device: Retained<AVCaptureDevice>,
     video_out: Retained<AVCaptureVideoDataOutput>,
@@ -454,10 +441,18 @@ fn err(e: Retained<objc2_foundation::NSError>) -> String {
     e.localizedDescription().to_string()
 }
 
-fn open(
+/// Run one piece of the capture thread's work, freeing what it autoreleases.
+pub(super) fn scope<R>(work: impl FnOnce() -> R) -> R {
+    autoreleasepool(|_| work())
+}
+
+/// A device that goes away or fails once running is noticed by the device
+/// watcher, so nothing is reported through `_failed`.
+pub(super) fn open(
     req: &StartRequest,
     slot: &Arc<FrameSlot>,
     tap: &Option<Arc<dyn SampleTap>>,
+    _failed: Failed,
 ) -> Result<(Session, Negotiated), String> {
     // SAFETY: AVFoundation calls on objects created or looked up here. The device is locked before its
     // format is set, and every early return after that releases the lock.
@@ -577,85 +572,5 @@ fn open(
         let negotiated =
             Negotiated { width: dims.width as u32, height: dims.height as u32, fps, signal: Some(req.mode.signal()) };
         Ok((Session { session, device, video_out, audio_out, _delegate: delegate, _queue: queue }, negotiated))
-    }
-}
-
-enum Cmd {
-    Start(StartRequest),
-    Stop,
-}
-
-/// Owns a capture session on its own thread, so opening a device (which
-/// blocks for the better part of a second) never stalls the UI.
-pub struct Capture {
-    tx: Sender<Cmd>,
-    state: Arc<Mutex<CaptureState>>,
-    pub slot: Arc<FrameSlot>,
-}
-
-impl Capture {
-    pub fn new(tap: Option<Arc<dyn SampleTap>>, wake: impl Fn() + Send + Sync + Clone + 'static) -> Self {
-        let (tx, rx) = channel();
-        let state = Arc::new(Mutex::new(CaptureState::Idle));
-        let slot = FrameSlot::new(wake.clone());
-        {
-            let state = state.clone();
-            let slot = slot.clone();
-            std::thread::Builder::new()
-                .name("capture".into())
-                .spawn(move || worker(rx, state, slot, tap, wake))
-                .expect("spawn capture thread");
-        }
-        Self { tx, state, slot }
-    }
-
-    pub fn start(&self, req: StartRequest) {
-        *self.state.lock() = CaptureState::Starting;
-        let _ = self.tx.send(Cmd::Start(req));
-    }
-
-    pub fn stop(&self) {
-        *self.state.lock() = CaptureState::Idle;
-        let _ = self.tx.send(Cmd::Stop);
-    }
-
-    pub fn state(&self) -> CaptureState {
-        self.state.lock().clone()
-    }
-}
-
-fn worker(
-    rx: Receiver<Cmd>,
-    state: Arc<Mutex<CaptureState>>,
-    slot: Arc<FrameSlot>,
-    tap: Option<Arc<dyn SampleTap>>,
-    wake: impl Fn(),
-) {
-    let mut session: Option<Session> = None;
-    while let Ok(mut cmd) = rx.recv() {
-        // Only the newest request matters.
-        while let Ok(next) = rx.try_recv() {
-            cmd = next;
-        }
-        autoreleasepool(|_| {
-            // Release the device before reopening it.
-            session = None;
-            slot.take();
-            match cmd {
-                Cmd::Stop => {}
-                Cmd::Start(req) => match open(&req, &slot, &tap) {
-                    Ok((s, negotiated)) => {
-                        session = Some(s);
-                        let mut st = state.lock();
-                        // A stop may have landed while the device was opening.
-                        if matches!(*st, CaptureState::Starting) {
-                            *st = CaptureState::Running(negotiated);
-                        }
-                    }
-                    Err(e) => *state.lock() = CaptureState::Failed(e),
-                },
-            }
-        });
-        wake();
     }
 }

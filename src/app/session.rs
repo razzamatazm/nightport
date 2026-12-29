@@ -6,7 +6,7 @@ impl App {
     pub(super) fn camera_permission(&self) -> Permission {
         let (cached, at) = self.permission.get();
         // A grant never reverts while the app runs. Anything else is
-        // rechecked now and then, in case it changed in System Settings.
+        // rechecked now and then, in case it changed in the system's settings.
         if cached == Permission::Granted || at.elapsed() < Duration::from_millis(500) {
             return cached;
         }
@@ -177,13 +177,7 @@ impl App {
         // Only a capture card's own sound is followed. A webcam picked as
         // the picture would otherwise bring its microphone with it.
         let name = &self.main_device().filter(|d| is_capture_card(&d.name))?.name;
-        inputs.iter().find(|d| &d.name == name).or_else(|| {
-            let lower = name.to_lowercase();
-            inputs.iter().find(|d| {
-                let n = d.name.to_lowercase();
-                n.contains(&lower) || lower.contains(&n)
-            })
-        })
+        self.devices.audio.input_named(name)
     }
 
     pub(super) fn desired_main(&self) -> Option<StartRequest> {

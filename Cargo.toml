@@ -25,6 +25,33 @@ env_logger = "0.11"
 dirs = "6"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 pollster = "0.4"
+raw-window-handle = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+memchr = "2"
+rayon = "1"
+windows = { version = "0.62", features = [
+    "Win32_Devices_Display",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_MediaFoundation",
+    "Win32_Media_Multimedia",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Ole",
+    "Win32_System_Performance",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
@@ -33,7 +60,6 @@ dispatch2 = "0.3"
 objc2-foundation = "0.3"
 # The menu bar, the list of displays, the window's frame and level, and the folder chooser.
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSMenu", "NSMenuItem", "NSEvent", "NSWindow", "NSScreen", "NSView", "NSGraphics", "NSRunningApplication", "NSCell", "NSOpenPanel", "NSPanel", "NSSavePanel", "block2", "objc2-core-foundation"] }
-raw-window-handle = "0.6"
 objc2-core-foundation = "0.3"
 objc2-av-foundation = { version = "0.3", features = ["objc2-core-media", "objc2-core-video", "objc2-core-foundation", "objc2-avf-audio", "objc2-core-audio-types", "dispatch2", "block2"] }
 objc2-core-media = "0.3"

@@ -1,7 +1,6 @@
-//! The connected displays, and moving the window between them for
-//! fullscreen. macOS has no "go fullscreen on that display": a window goes
-//! fullscreen on the display it is on. So the window is moved to the chosen
-//! display first, and put back where it was once fullscreen has ended.
+//! macOS has no "go fullscreen on that display": a window goes fullscreen on
+//! the display it is on. So the window is moved to the chosen display first,
+//! and put back where it was once fullscreen has ended.
 
 use std::cell::Cell;
 use std::time::{Duration, Instant};

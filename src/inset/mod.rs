@@ -5,18 +5,18 @@
 //! frames here: the webcam's capture queue scales its newest frame to the
 //! size the recording needs, in the recording's own colour encoding, and the
 //! recorder stamps that onto a copy of each frame before it is encoded.
-
 use std::sync::Arc;
 
-use objc2_core_media::CMSampleBuffer;
-use objc2_core_video::{
-    CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRow,
-    CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane,
-    CVPixelBufferGetPixelFormatType, CVPixelBufferGetPlaneCount, CVPixelBufferGetWidth,
-};
 use parking_lot::Mutex;
 
-use crate::capture::{matrix_tag, ColorMatrix, Locked, PixelLayout, SampleTap};
+use crate::capture::{ColorMatrix, PixelLayout};
+
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::*;
+#[cfg(windows)]
+mod windows;
 
 /// Where the inset sits, as the UI describes it.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -110,29 +110,6 @@ impl InsetFeed {
     pub fn latest(&self) -> Option<Arc<InsetImage>> {
         self.image.lock().clone()
     }
-}
-
-impl SampleTap for InsetFeed {
-    fn video(&self, sample: &CMSampleBuffer, _decoded: bool) -> bool {
-        let Some(want) = *self.want.lock() else {
-            return false;
-        };
-        // SAFETY: plain accessors on a sample buffer that stays alive for this call.
-        if let Some(buf) = unsafe { sample.image_buffer() } {
-            let mut work = self.work.lock();
-            if let Some(image) = render(&buf, want, &mut work) {
-                let last = self.image.lock().replace(Arc::new(image));
-                // If the recorder is not holding the image this one replaces, its planes are free to
-                // fill next time. If it is, they go when it lets go, and the next frame allocates.
-                if let Some(last) = last.and_then(Arc::into_inner) {
-                    work.spare = Some([last.y, last.cb, last.cr]);
-                }
-            }
-        }
-        false
-    }
-
-    fn audio(&self, _sample: &CMSampleBuffer) {}
 }
 
 fn coefficients(matrix: ColorMatrix) -> (f32, f32) {
@@ -394,65 +371,37 @@ fn encode(line: &[Vec<f32>; 3], out: [&mut [u8]; 3], want: &Want, rgb: impl Fn([
     }
 }
 
-/// One plane of a pixel buffer as a slice, or `None` if it is missing or
-/// too small for `rows` rows of `row_bytes`.
-///
-/// # Safety
-/// `base` and `stride` must describe a plane of a buffer that holds at
-/// least `rows` rows and stays locked for reading for as long as the slice
-/// is in use.
-unsafe fn plane<'a>(base: *const u8, stride: usize, rows: usize, row_bytes: usize) -> Option<&'a [u8]> {
-    if base.is_null() || stride < row_bytes || rows == 0 {
-        return None;
-    }
-    // The last row is not counted at full stride: nothing promises padding after it.
-    Some(std::slice::from_raw_parts(base, stride * (rows - 1) + row_bytes))
-}
-
 /// Scale and crop a webcam frame to what the recording asked for.
-fn render(buf: &CVPixelBuffer, want: Want, work: &mut Work) -> Option<InsetImage> {
-    let (kind, full_range) = PixelLayout::of(CVPixelBufferGetPixelFormatType(buf))?;
-    let (sw, sh) = (CVPixelBufferGetWidth(buf), CVPixelBufferGetHeight(buf));
+fn render(view: &View, want: Want, work: &mut Work) -> Option<InsetImage> {
     // Packed 4:2:2 stores pixels in pairs, so an odd width has no complete last pair.
-    if sw < 2 || sh < 2 || sw % 2 != 0 || want.w < 2 || want.h < 2 {
+    if view.w < 2 || view.h < 2 || !view.w.is_multiple_of(2) || want.w < 2 || want.h < 2 {
         return None;
     }
-    let matrix = matrix_tag(buf).unwrap_or(ColorMatrix::assumed(sh));
-    let row_bytes = kind.row_bytes(sw);
-    // SAFETY: the buffer is locked for reading until after `scale` returns, and the slices made from
-    // it do not leave this block. Each plane is asked for no more rows than CoreVideo reports it has.
-    let planes = unsafe {
-        let _lock = Locked::read(buf)?;
-        let found = if kind == PixelLayout::Nv12 {
-            let stride = [CVPixelBufferGetBytesPerRowOfPlane(buf, 0), CVPixelBufferGetBytesPerRowOfPlane(buf, 1)];
-            let complete = CVPixelBufferGetPlaneCount(buf) >= 2
-                && CVPixelBufferGetHeightOfPlane(buf, 0) >= sh
-                && CVPixelBufferGetHeightOfPlane(buf, 1) >= sh.div_ceil(2);
-            // Checked before any slice is made, so none claims rows a plane does not have.
-            let luma = || plane(CVPixelBufferGetBaseAddressOfPlane(buf, 0) as *const u8, stride[0], sh, row_bytes);
-            let chroma =
-                || plane(CVPixelBufferGetBaseAddressOfPlane(buf, 1) as *const u8, stride[1], sh.div_ceil(2), row_bytes);
-            if complete {
-                luma().zip(chroma()).map(|(luma, chroma)| ([luma, chroma], stride))
-            } else {
-                None
-            }
-        } else {
-            let stride = CVPixelBufferGetBytesPerRow(buf);
-            plane(CVPixelBufferGetBaseAddress(buf) as *const u8, stride, sh, row_bytes)
-                .map(|packed| ([packed, &[][..]], [stride, 0]))
-        };
-        found.map(|(planes, stride)| {
-            let view = View { w: sw, h: sh, kind, planes, stride, matrix, full_range };
-            // Fill the last image's planes again if the recorder had finished with them.
-            let mut planes = work.spare.take().unwrap_or_default();
-            scale(&view, &want, &mut work.scaler, &mut planes);
-            planes
-        })
-    };
-    let [y, cb, cr] = planes?;
+    // Fill the last image's planes again if the recorder had finished with them.
+    let mut planes = work.spare.take().unwrap_or_default();
+    scale(view, &want, &mut work.scaler, &mut planes);
+    let [y, cb, cr] = planes;
     let alpha = want.round.then(|| work.mask(want.w, want.h));
     Some(InsetImage { w: want.w, h: want.h, y, cb, cr, alpha })
+}
+
+impl InsetFeed {
+    /// Make a new image from a webcam frame, if the recorder wants one.
+    /// `draw` is only called when it does.
+    fn feed(&self, draw: impl FnOnce(Want, &mut Work) -> Option<InsetImage>) {
+        let Some(want) = *self.want.lock() else {
+            return;
+        };
+        let mut work = self.work.lock();
+        if let Some(image) = draw(want, &mut work) {
+            let last = self.image.lock().replace(Arc::new(image));
+            // If the recorder is not holding the image this one replaces, its planes are free to
+            // fill next time. If it is, they go when it lets go, and the next frame allocates.
+            if let Some(last) = last.and_then(Arc::into_inner) {
+                work.spare = Some([last.y, last.cb, last.cr]);
+            }
+        }
+    }
 }
 
 /// Coverage of the ellipse inscribed in a `w` by `h` box, with a soft
@@ -488,133 +437,79 @@ fn put(under: &mut u8, over: u8, alpha: u16) {
     }
 }
 
-/// Copy one pixel buffer into another of the same format and size.
-pub fn copy(src: &CVPixelBuffer, dst: &CVPixelBuffer) -> bool {
-    // SAFETY: both buffers are locked for the duration. Each row copy is bounded by the smaller stride
-    // and the smaller row count of the two.
-    unsafe {
-        let (Some(_src), Some(_dst)) = (Locked::read(src), Locked::write(dst)) else {
-            return false;
-        };
-        let planes = CVPixelBufferGetPlaneCount(src);
-        let mut ok = planes == CVPixelBufferGetPlaneCount(dst);
-        let rows = |s: *const u8, ss: usize, d: *mut u8, ds: usize, h: usize| {
-            if s.is_null() || d.is_null() {
-                return false;
-            }
-            let n = ss.min(ds);
-            for y in 0..h {
-                std::ptr::copy_nonoverlapping(s.add(y * ss), d.add(y * ds), n);
-            }
-            true
-        };
-        if ok && planes == 0 {
-            let h = CVPixelBufferGetHeight(src).min(CVPixelBufferGetHeight(dst));
-            ok = rows(
-                CVPixelBufferGetBaseAddress(src) as *const u8,
-                CVPixelBufferGetBytesPerRow(src),
-                CVPixelBufferGetBaseAddress(dst) as *mut u8,
-                CVPixelBufferGetBytesPerRow(dst),
-                h,
-            );
-        } else if ok {
-            for p in 0..planes {
-                let h = CVPixelBufferGetHeightOfPlane(src, p).min(CVPixelBufferGetHeightOfPlane(dst, p));
-                ok &= rows(
-                    CVPixelBufferGetBaseAddressOfPlane(src, p) as *const u8,
-                    CVPixelBufferGetBytesPerRowOfPlane(src, p),
-                    CVPixelBufferGetBaseAddressOfPlane(dst, p) as *mut u8,
-                    CVPixelBufferGetBytesPerRowOfPlane(dst, p),
-                    h,
-                );
-            }
-        }
-        ok
-    }
-}
-
-/// Whether `stamp` can draw into this pixel format.
-pub fn can_stamp(format: u32) -> bool {
-    matches!(PixelLayout::of(format), Some((PixelLayout::Nv12 | PixelLayout::Uyvy | PixelLayout::Yuyv, _)))
+/// A frame on its way to an encoder, to draw into.
+pub struct Canvas<'a> {
+    pub w: usize,
+    pub h: usize,
+    pub kind: PixelLayout,
+    /// Luma (or the packed pixels) and, for NV12, the interleaved chroma.
+    pub planes: [&'a mut [u8]; 2],
+    pub stride: [usize; 2],
 }
 
 /// Draw the inset into a frame with its top-left corner at (x0, y0). Both
 /// must be even, as must the image's size, so chroma pairs line up.
-pub fn stamp(buf: &CVPixelBuffer, image: &InsetImage, x0: usize, y0: usize) {
-    let Some((kind, _)) = PixelLayout::of(CVPixelBufferGetPixelFormatType(buf)) else {
-        return;
-    };
-    let (fw, fh) = (CVPixelBufferGetWidth(buf), CVPixelBufferGetHeight(buf));
+pub fn stamp(canvas: &mut Canvas, image: &InsetImage, x0: usize, y0: usize) {
+    let (kind, fw, fh) = (canvas.kind, canvas.w, canvas.h);
     if !x0.is_multiple_of(2) || !y0.is_multiple_of(2) || x0 >= fw || y0 >= fh {
         return;
     }
     let w = image.w.min(fw - x0) & !1;
     let h = image.h.min(fh - y0) & !1;
-    // SAFETY: the buffer is locked for writing. The box was clipped to the frame above, so every row
-    // slice lies inside its plane.
-    unsafe {
-        let Some(_lock) = Locked::write(buf) else {
-            return;
-        };
-        let avg = |a: u8, b: u8| (a as u16 + b as u16).div_ceil(2) as u8;
-        let alpha = |i: usize| image.alpha.as_ref().map_or(255u16, |a| a[i] as u16);
-        match kind {
-            PixelLayout::Uyvy | PixelLayout::Yuyv => {
-                let stride = CVPixelBufferGetBytesPerRow(buf);
-                let base = CVPixelBufferGetBaseAddress(buf) as *mut u8;
-                for row in 0..h {
-                    let out = std::slice::from_raw_parts_mut(base.add((y0 + row) * stride + x0 * 2), w * 2);
-                    let i = row * image.w;
-                    for (pair, px) in out.chunks_exact_mut(4).zip((0..w).step_by(2)) {
-                        let (a0, a1) = (alpha(i + px), alpha(i + px + 1));
-                        if a0 == 0 && a1 == 0 {
-                            continue;
-                        }
-                        let ac = (a0 + a1).div_ceil(2);
-                        let cb = avg(image.cb[i + px], image.cb[i + px + 1]);
-                        let cr = avg(image.cr[i + px], image.cr[i + px + 1]);
-                        // Byte positions of Y0, Cb, Y1, Cr in each layout.
-                        let [y0i, cbi, y1i, cri] = if kind == PixelLayout::Uyvy { [1, 0, 3, 2] } else { [0, 1, 2, 3] };
-                        put(&mut pair[y0i], image.y[i + px], a0);
-                        put(&mut pair[y1i], image.y[i + px + 1], a1);
-                        put(&mut pair[cbi], cb, ac);
-                        put(&mut pair[cri], cr, ac);
+    let [first, second] = &mut canvas.planes;
+    let [stride, chroma_stride] = canvas.stride;
+    let avg = |a: u8, b: u8| (a as u16 + b as u16).div_ceil(2) as u8;
+    let alpha = |i: usize| image.alpha.as_ref().map_or(255u16, |a| a[i] as u16);
+    match kind {
+        PixelLayout::Uyvy | PixelLayout::Yuyv => {
+            for row in 0..h {
+                let out = &mut first[(y0 + row) * stride + x0 * 2..][..w * 2];
+                let i = row * image.w;
+                for (pair, px) in out.chunks_exact_mut(4).zip((0..w).step_by(2)) {
+                    let (a0, a1) = (alpha(i + px), alpha(i + px + 1));
+                    if a0 == 0 && a1 == 0 {
+                        continue;
                     }
+                    let ac = (a0 + a1).div_ceil(2);
+                    let cb = avg(image.cb[i + px], image.cb[i + px + 1]);
+                    let cr = avg(image.cr[i + px], image.cr[i + px + 1]);
+                    // Byte positions of Y0, Cb, Y1, Cr in each layout.
+                    let [y0i, cbi, y1i, cri] = if kind == PixelLayout::Uyvy { [1, 0, 3, 2] } else { [0, 1, 2, 3] };
+                    put(&mut pair[y0i], image.y[i + px], a0);
+                    put(&mut pair[y1i], image.y[i + px + 1], a1);
+                    put(&mut pair[cbi], cb, ac);
+                    put(&mut pair[cri], cr, ac);
                 }
             }
-            PixelLayout::Nv12 => {
-                let stride = CVPixelBufferGetBytesPerRowOfPlane(buf, 0);
-                let base = CVPixelBufferGetBaseAddressOfPlane(buf, 0) as *mut u8;
-                for row in 0..h {
-                    let out = std::slice::from_raw_parts_mut(base.add((y0 + row) * stride + x0), w);
-                    let i = row * image.w;
-                    for (px, v) in out.iter_mut().enumerate() {
-                        put(v, image.y[i + px], alpha(i + px));
-                    }
-                }
-                let stride = CVPixelBufferGetBytesPerRowOfPlane(buf, 1);
-                let base = CVPixelBufferGetBaseAddressOfPlane(buf, 1) as *mut u8;
-                let quad = |plane: &[u8], i: usize| {
-                    ((plane[i] as u16
-                        + plane[i + 1] as u16
-                        + plane[i + image.w] as u16
-                        + plane[i + image.w + 1] as u16
-                        + 2)
-                        / 4) as u8
-                };
-                for row in (0..h).step_by(2) {
-                    let out = std::slice::from_raw_parts_mut(base.add((y0 + row) / 2 * stride + x0), w);
-                    let i = row * image.w;
-                    for (pair, px) in out.chunks_exact_mut(2).zip((0..w).step_by(2)) {
-                        let j = i + px;
-                        let ac = (alpha(j) + alpha(j + 1) + alpha(j + image.w) + alpha(j + image.w + 1) + 2) / 4;
-                        put(&mut pair[0], quad(&image.cb, j), ac);
-                        put(&mut pair[1], quad(&image.cr, j), ac);
-                    }
-                }
-            }
-            PixelLayout::Bgra => {}
         }
+        PixelLayout::Nv12 => {
+            for row in 0..h {
+                let out = &mut first[(y0 + row) * stride + x0..][..w];
+                let i = row * image.w;
+                for (px, v) in out.iter_mut().enumerate() {
+                    put(v, image.y[i + px], alpha(i + px));
+                }
+            }
+            let quad = |plane: &[u8], i: usize| {
+                ((plane[i] as u16
+                    + plane[i + 1] as u16
+                    + plane[i + image.w] as u16
+                    + plane[i + image.w + 1] as u16
+                    + 2)
+                    / 4) as u8
+            };
+            for row in (0..h).step_by(2) {
+                let out = &mut second[(y0 + row) / 2 * chroma_stride + x0..][..w];
+                let i = row * image.w;
+                for (pair, px) in out.chunks_exact_mut(2).zip((0..w).step_by(2)) {
+                    let j = i + px;
+                    let ac = (alpha(j) + alpha(j + 1) + alpha(j + image.w) + alpha(j + image.w + 1) + 2) / 4;
+                    put(&mut pair[0], quad(&image.cb, j), ac);
+                    put(&mut pair[1], quad(&image.cr, j), ac);
+                }
+            }
+        }
+        PixelLayout::Bgra => {}
     }
 }
 
@@ -633,11 +528,6 @@ pub fn pixel_box(rect: [f32; 4], frame_w: usize, frame_h: usize) -> Option<(usiz
 
 #[cfg(test)]
 mod tests {
-    use std::ptr::NonNull;
-
-    use objc2_core_foundation::CFRetained;
-    use objc2_core_video::CVPixelBufferCreate;
-
     use super::*;
 
     #[test]
@@ -841,9 +731,9 @@ mod tests {
     }
 
     /// Every pixel format the webcam side accepts, as `kind_of` reads it.
-    const LAYOUTS: [&[u8; 4]; 5] = [b"420v", b"420f", b"2vuy", b"yuvs", b"BGRA"];
+    pub(super) const LAYOUTS: [&[u8; 4]; 5] = [b"420v", b"420f", b"2vuy", b"yuvs", b"BGRA"];
 
-    fn want_at(w: usize, h: usize) -> Want {
+    pub(super) fn want_at(w: usize, h: usize) -> Want {
         Want {
             w,
             h,
@@ -899,61 +789,6 @@ mod tests {
             }
         }
         println!("largest difference from the reference: {most}");
-    }
-
-    /// A pixel buffer of one flat grey, made the way CoreVideo lays it out.
-    fn grey_buffer(format: &[u8; 4], w: usize, h: usize) -> CFRetained<CVPixelBuffer> {
-        let mut out: *mut CVPixelBuffer = std::ptr::null_mut();
-        // SAFETY: plain creation with no attributes. `out` is a live local to write the result to,
-        // and on success it holds an owned reference, which `CFRetained` takes over.
-        let buf = unsafe {
-            let status = CVPixelBufferCreate(None, w, h, u32::from_be_bytes(*format), None, NonNull::from(&mut out));
-            assert_eq!(status, 0);
-            CFRetained::from_raw(NonNull::new(out).unwrap())
-        };
-        // SAFETY: the buffer is locked for writing, and each fill covers the rows and stride
-        // CoreVideo reports for that plane.
-        unsafe {
-            let _lock = Locked::write(&buf).unwrap();
-            if CVPixelBufferGetPlaneCount(&buf) == 0 {
-                let len = CVPixelBufferGetBytesPerRow(&buf) * CVPixelBufferGetHeight(&buf);
-                std::ptr::write_bytes(CVPixelBufferGetBaseAddress(&buf) as *mut u8, 128, len);
-            }
-            for p in 0..CVPixelBufferGetPlaneCount(&buf) {
-                let len = CVPixelBufferGetBytesPerRowOfPlane(&buf, p) * CVPixelBufferGetHeightOfPlane(&buf, p);
-                std::ptr::write_bytes(CVPixelBufferGetBaseAddressOfPlane(&buf, p) as *mut u8, 128, len);
-            }
-        }
-        buf
-    }
-
-    #[test]
-    fn render_reads_real_pixel_buffers_and_reuses_its_mask() {
-        let mut work = Work::default();
-        for format in LAYOUTS {
-            // An odd height, so NV12's chroma plane has a row more than half the luma's.
-            let buf = grey_buffer(format, 64, 37);
-            let want = Want { round: true, full_range: true, ..want_at(32, 18) };
-            let image = render(&buf, want, &mut work).unwrap();
-            let (kind, full) = PixelLayout::of(u32::from_be_bytes(*format)).unwrap();
-            // Untagged and under 720 lines, so the source is taken as BT.601.
-            let grey = if kind == PixelLayout::Bgra {
-                [128.0 / 255.0; 3]
-            } else {
-                to_rgb([128.0; 3], ColorMatrix::Bt601, full)
-            };
-            let [y, cb, cr] = from_rgb(grey, want.matrix, want.full_range);
-            assert_eq!((image.w, image.h), (32, 18));
-            assert!(image.y.iter().all(|v| *v == y), "{kind:?} luma");
-            assert!(image.cb.iter().all(|v| *v == cb) && image.cr.iter().all(|v| *v == cr), "{kind:?} chroma");
-            // The mask is the one made for the first frame of this size.
-            let again = render(&buf, want, &mut work).unwrap();
-            assert!(Arc::ptr_eq(image.alpha.as_ref().unwrap(), again.alpha.as_ref().unwrap()));
-            assert_eq!(**image.alpha.as_ref().unwrap(), disc(32, 18));
-            let resized = render(&buf, Want { round: true, ..want_at(48, 26) }, &mut work).unwrap();
-            assert_eq!(resized.alpha.as_ref().unwrap().len(), 48 * 26);
-            assert!(render(&buf, Want { round: false, ..want }, &mut work).unwrap().alpha.is_none());
-        }
     }
 
     /// Prints what a frame costs, old and new. Not a test of anything: run

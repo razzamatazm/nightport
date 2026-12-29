@@ -1,8 +1,5 @@
-//! Instant replay: the last stretch of a session, kept encoded in memory
-//! and written to a file when asked.
-//!
-//! While the buffer is on, the recorder runs two asset writers beside the
-//! one a recording uses: one for the picture, handed the same compressed
+//! The replay buffer on macOS. The recorder runs two asset writers beside
+//! the one a recording uses: one for the picture, handed the same compressed
 //! frames a recording gets, and one for the sound. Neither writes a file.
 //! Each hands back its output a second at a time, as fragments of a
 //! fragmented MP4, the picture's each beginning on a keyframe, and the
@@ -36,27 +33,9 @@ use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_foundation::{NSData, NSString, NSURL};
 use parking_lot::Mutex;
 
-/// The buffer lengths on offer, in seconds. The keys 1 to 4 save a tail of
-/// each length.
-pub const LENGTHS: [u32; 4] = [15, 30, 60, 120];
+use super::{pick, Held, FRAGMENT_SECONDS, SLACK_SECONDS};
 
-/// How long each fragment is, and so how far apart the keyframes are. A
-/// clip starts on one, so it can be this much shorter than asked for.
-pub const FRAGMENT_SECONDS: i64 = 1;
-
-/// Fragments kept beyond the buffer's length. A clip of the full length
-/// starts on the first keyframe inside it, and that fragment has to
-/// outlast the wait for the one in progress at the press.
-const SLACK_SECONDS: f64 = 2.5;
-
-/// One fragment: a keyframe and everything up to the next.
-#[derive(Clone)]
-struct Fragment {
-    /// Where its picture begins and ends on the capture clock, in seconds.
-    from: f64,
-    to: f64,
-    data: Arc<Vec<u8>>,
-}
+type Fragment = super::Fragment<Vec<u8>>;
 
 /// Which of the buffer's two writers a fragment came from.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -90,13 +69,6 @@ struct Inner {
     keep: f64,
     /// When the buffer began, on the capture clock.
     start: f64,
-}
-
-/// How much the ring holds.
-#[derive(Clone, Copy, Default, PartialEq, Debug)]
-pub struct Held {
-    pub seconds: f64,
-    pub bytes: usize,
 }
 
 /// What a save writes: fragments in order, and the instant to stop at.
@@ -228,15 +200,6 @@ impl Lane {
             }
         }
     }
-}
-
-/// The fragments of a clip of at most `last` seconds that ends at `upto`:
-/// from the first that begins inside that stretch, so the clip opens on a
-/// keyframe, through the one holding `upto`.
-fn pick(fragments: &VecDeque<Fragment>, upto: f64, last: f64) -> impl Iterator<Item = &Fragment> {
-    // A frame's worth of give, so a press exactly `last` after a keyframe keeps it.
-    let earliest = upto - last - 1e-3;
-    fragments.iter().filter(move |f| f.from >= earliest && f.from <= upto)
 }
 
 /// The boxes of an MP4 laid end to end in `data`: each one's four-letter

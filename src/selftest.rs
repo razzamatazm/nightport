@@ -251,7 +251,7 @@ pub fn record(out: &str) -> Result<(), String> {
     let devices = capture::video_devices();
     let dev = devices.iter().find(|d| d.name.to_lowercase().contains("shadowcast")).ok_or("device not found")?;
     let (mode, _) = mode_arg(dev)?;
-    let audio = crate::audio::devices().inputs.into_iter().find(|d| d.name == dev.name);
+    let audio = crate::audio::devices().input_named(&dev.name).cloned();
     println!(
         "recording {}x{} @{:.0} {}  audio: {}",
         mode.width,
@@ -345,7 +345,7 @@ pub fn replay(out: &str) -> Result<(), String> {
     let devices = capture::video_devices();
     let dev = devices.iter().find(|d| d.name.to_lowercase().contains("shadowcast")).ok_or("device not found")?;
     let (mode, _) = mode_arg(dev)?;
-    let audio = crate::audio::devices().inputs.into_iter().find(|d| d.name == dev.name);
+    let audio = crate::audio::devices().input_named(&dev.name).cloned();
     let number = |name: &str, default: u64| arg(name).and_then(|s| s.parse().ok()).unwrap_or(default);
     let (seconds, buffer) = (number("--seconds", 12), number("--buffer", u64::from(crate::replay::LENGTHS[2])) as u32);
     println!(
@@ -387,6 +387,9 @@ pub fn replay(out: &str) -> Result<(), String> {
             count(&recorder.replay_frames),
             count(&recorder.replay_skipped)
         );
+        // Windows runs the buffer on an encoder of its own, which stands back for a recording.
+        #[cfg(windows)]
+        println!("        left to the recording {}", count(&recorder.replay_yielded));
     };
     // A normal recording around the save, to show neither costs the other a frame.
     let recording = arg("--with-recording");
@@ -451,7 +454,7 @@ pub fn replay(out: &str) -> Result<(), String> {
             let _ = tx.send(r);
         })?;
         // A press while that save is writing is turned away.
-        if let Err(notice) = recorder.save_replay(last, "/dev/null".into(), |_| {}) {
+        if let Err(notice) = recorder.save_replay(last, std::path::PathBuf::new(), |_| {}) {
             println!("second press: {notice}");
         }
         let (path, length) = rx.recv_timeout(Duration::from_secs(120)).map_err(|_| "save timed out".to_string())??;

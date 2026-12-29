@@ -1,8 +1,3 @@
-//! Keeping the Mac awake while a game is on screen.
-//!
-//! A controller gives the Mac no keyboard or mouse input, so without this
-//! the display dims and the screen saver starts in the middle of a game.
-
 use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2_foundation::{NSActivityOptions, NSProcessInfo, NSString};

@@ -228,6 +228,9 @@ impl App {
                     held.bytes as f64 / 1e6,
                     if self.replay_has_mic { "mixed in" } else { "not mixed in" }
                 );
+                // Windows runs the buffer on an encoder of its own, which stands back for a recording.
+                #[cfg(windows)]
+                println!("replay left {} frames to a recording", count(&self.recorder.replay_yielded));
             }
             if has("--mic-meter") {
                 println!(

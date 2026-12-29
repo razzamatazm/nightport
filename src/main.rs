@@ -1,6 +1,8 @@
 mod app;
 mod audio;
 mod capture;
+// The Mac's shared encoder. Windows has its own under `record/windows`.
+#[cfg(target_os = "macos")]
 mod encoder;
 mod folder;
 mod inset;

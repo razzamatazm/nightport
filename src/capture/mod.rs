@@ -1,7 +1,9 @@
-//! Platform-neutral capture types. The only backend today is AVFoundation
-//! (macos.rs); a Media Foundation backend slots in behind the same surface.
+//! Platform-neutral capture: modes, frames, and the thread that owns a
+//! session. The backends are AVFoundation (macos.rs) and Media Foundation
+//! (windows.rs), behind the same surface.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -11,6 +13,21 @@ use parking_lot::Mutex;
 mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::*;
+#[cfg(windows)]
+mod jpeg;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::*;
+
+const CAPTURE_CARD_HINTS: [&str; 9] =
+    ["shadowcast", "genki", "elgato", "avermedia", "cam link", "capture", "hdmi", "mirabox", "razer ripsaw"];
+
+/// True when a device's name reads like a capture card rather than a camera.
+pub fn is_capture_card(name: &str) -> bool {
+    let n = name.to_lowercase();
+    CAPTURE_CARD_HINTS.iter().any(|h| n.contains(h))
+}
 
 /// Four-character code, as the device reports it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -28,16 +45,16 @@ impl FourCc {
             format!("{:#010x}", self.0)
         }
     }
-    /// True when the device sends compressed frames that the OS decodes.
+    /// True when the device sends compressed frames that are decoded here.
     pub fn is_compressed(self) -> bool {
-        !matches!(&self.0.to_be_bytes(), b"420v" | b"420f" | b"2vuy" | b"yuvs" | b"BGRA" | b"x420" | b"xf20" | b"v210")
+        self.rank() == 3
     }
     /// Lower keeps more of the signal.
     pub fn rank(self) -> u32 {
         match &self.0.to_be_bytes() {
             b"BGRA" => 0,
-            b"2vuy" | b"yuvs" | b"v210" => 1,
-            b"420v" | b"420f" | b"x420" | b"xf20" => 2,
+            b"2vuy" | b"yuvs" | b"v210" | b"UYVY" | b"YUY2" => 1,
+            b"420v" | b"420f" | b"x420" | b"xf20" | b"NV12" => 2,
             _ => 3,
         }
     }
@@ -53,9 +70,9 @@ impl FourCc {
     /// Name a human recognises from capture card spec sheets.
     pub fn friendly(self) -> &'static str {
         match &self.0.to_be_bytes() {
-            b"420v" | b"420f" => "NV12",
-            b"2vuy" => "UYVY",
-            b"yuvs" => "YUY2",
+            b"420v" | b"420f" | b"NV12" => "NV12",
+            b"2vuy" | b"UYVY" => "UYVY",
+            b"yuvs" | b"YUY2" => "YUY2",
             b"dmb1" | b"jpeg" | b"mjpg" | b"MJPG" => "MJPEG",
             b"BGRA" => "BGRA",
             b"avc1" => "H.264",
@@ -73,13 +90,15 @@ pub struct VideoMode {
     /// Highest frame rate in this range.
     pub max_fps: f64,
     pub min_fps: f64,
-    /// True when the device sends this mode compressed and the OS decodes
-    /// it. macOS reports such modes with an uncompressed code, so this is
+    /// True when the device sends this mode compressed, to be decoded on
+    /// arrival. macOS reports such modes with an uncompressed code, so this is
     /// inferred by the backend rather than read from `fourcc`.
     pub compressed: bool,
     /// Backend index of the device format this mode came from.
     pub format_index: usize,
-    /// Backend index of the frame rate range inside that format.
+    /// Backend index of the frame rate range inside that format. Windows
+    /// lists each rate as a format of its own, and this is the device's
+    /// stream instead.
     pub range_index: usize,
 }
 
@@ -202,14 +221,14 @@ impl ColorMatrix {
 }
 
 impl PixelLayout {
-    /// How a CoreVideo pixel format is laid out and whether it is full
+    /// How a CoreVideo or Media Foundation pixel format is laid out and whether it is full
     /// range. `None` for formats the app does not handle.
     pub fn of(format: u32) -> Option<(Self, bool)> {
         Some(match &format.to_be_bytes() {
-            b"420v" => (Self::Nv12, false),
+            b"420v" | b"NV12" => (Self::Nv12, false),
             b"420f" => (Self::Nv12, true),
-            b"2vuy" => (Self::Uyvy, false),
-            b"yuvs" => (Self::Yuyv, false),
+            b"2vuy" | b"UYVY" => (Self::Uyvy, false),
+            b"yuvs" | b"YUY2" => (Self::Yuyv, false),
             b"BGRA" => (Self::Bgra, true),
             _ => return None,
         })
@@ -308,15 +327,17 @@ impl FpsMeter {
     }
 }
 
+#[derive(Clone)]
 pub struct FrameInfo {
     pub width: u32,
     pub height: u32,
     pub layout: PixelLayout,
     pub full_range: bool,
     pub matrix: ColorMatrix,
-    /// True when the buffer came without colour tags, which on macOS means
-    /// it went through the system JPEG decoder rather than straight off the
-    /// wire.
+    /// True when the frame went through the system's JPEG decoder rather than
+    /// straight off the wire, which on macOS shows as a buffer without colour
+    /// tags. Never on Windows: JPEG is decoded here, to the values the device
+    /// coded.
     pub decoded: bool,
     /// True when the recorder has already rewritten this frame's levels to
     /// ordinary limited range.
@@ -331,6 +352,117 @@ pub enum Permission {
     Granted,
     Denied,
     NotDetermined,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StartRequest {
+    pub device_id: String,
+    pub mode: VideoMode,
+    pub fps: f64,
+    /// Audio device to carry in the same session, so recordings get audio on
+    /// the session clock. Monitoring does not use this path.
+    pub audio_device_id: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub enum CaptureState {
+    Idle,
+    Starting,
+    Running(Negotiated),
+    Failed(String),
+}
+
+/// Told when a session that opened stops by itself, with what to show.
+type Failed = Box<dyn Fn(String) + Send>;
+
+enum Cmd {
+    Start(StartRequest),
+    Stop,
+}
+
+/// Owns a capture session on its own thread, so opening a device (which
+/// blocks for the better part of a second) never stalls the UI.
+pub struct Capture {
+    tx: Sender<Cmd>,
+    state: Arc<Mutex<CaptureState>>,
+    pub slot: Arc<FrameSlot>,
+}
+
+impl Capture {
+    pub fn new(tap: Option<Arc<dyn SampleTap>>, wake: impl Fn() + Send + Sync + Clone + 'static) -> Self {
+        let (tx, rx) = channel();
+        let state = Arc::new(Mutex::new(CaptureState::Idle));
+        let slot = FrameSlot::new(wake.clone());
+        {
+            let state = state.clone();
+            let slot = slot.clone();
+            std::thread::Builder::new()
+                .name("capture".into())
+                .spawn(move || worker(rx, state, slot, tap, wake))
+                .expect("spawn capture thread");
+        }
+        Self { tx, state, slot }
+    }
+
+    pub fn start(&self, req: StartRequest) {
+        *self.state.lock() = CaptureState::Starting;
+        let _ = self.tx.send(Cmd::Start(req));
+    }
+
+    pub fn stop(&self) {
+        *self.state.lock() = CaptureState::Idle;
+        let _ = self.tx.send(Cmd::Stop);
+    }
+
+    pub fn state(&self) -> CaptureState {
+        self.state.lock().clone()
+    }
+}
+
+fn worker(
+    rx: Receiver<Cmd>,
+    state: Arc<Mutex<CaptureState>>,
+    slot: Arc<FrameSlot>,
+    tap: Option<Arc<dyn SampleTap>>,
+    wake: impl Fn() + Send + Clone + 'static,
+) {
+    let mut session: Option<Session> = None;
+    while let Ok(mut cmd) = rx.recv() {
+        // Only the newest request matters.
+        while let Ok(next) = rx.try_recv() {
+            cmd = next;
+        }
+        scope(|| {
+            // Release the device before reopening it.
+            session = None;
+            slot.take();
+            let Cmd::Start(req) = cmd else { return };
+            let failed: Failed = {
+                let (state, wake) = (state.clone(), wake.clone());
+                Box::new(move |e| {
+                    let mut st = state.lock();
+                    // Not after a stop: the user is done with this session.
+                    if !matches!(*st, CaptureState::Idle) {
+                        *st = CaptureState::Failed(e);
+                    }
+                    drop(st);
+                    wake();
+                })
+            };
+            match open(&req, &slot, &tap, failed) {
+                Ok((s, negotiated)) => {
+                    session = Some(s);
+                    let mut st = state.lock();
+                    // A stop may have landed while the device was opening.
+                    if matches!(*st, CaptureState::Starting) {
+                        *st = CaptureState::Running(negotiated);
+                    }
+                }
+                Err(e) => *state.lock() = CaptureState::Failed(e),
+            }
+        });
+        wake();
+    }
 }
 
 #[cfg(test)]

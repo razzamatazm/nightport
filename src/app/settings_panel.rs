@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use super::{fps_label, level_bar, panel_frame, App, Folder, CORAL, FG, MAX_INSET_ZOOM, MUTED, PANEL_2};
 use crate::audio::meter_position;
-use crate::capture::Permission;
+use crate::capture::{self, Permission};
 use crate::settings::{self, Aspect, Codec, InsetShape, LevelsMode, Quality};
 use crate::video::Scaling;
 
@@ -25,9 +25,11 @@ impl App {
             self.ask_for_audio();
         }
         let mic_note = match mic_access {
-            Permission::Denied => {
-                Some("Microphone access is off. Allow Genki Arcade under\nSystem Settings › Privacy & Security › Microphone.".to_string())
-            }
+            Permission::Denied => Some(format!(
+                "Microphone access is off. Allow {} under\n{}.",
+                capture::ACCESS_NAME,
+                capture::MICROPHONE_SETTINGS
+            )),
             Permission::NotDetermined => Some("Waiting for microphone access.".to_string()),
             Permission::Granted => self.mic_error.clone(),
         };
@@ -289,8 +291,8 @@ impl App {
                 row(ui, "", |ui| {
                     let note = match s.codec {
                         Codec::Auto => "H.264 up to 1440p60 and 1080p120, HEVC above.",
-                        Codec::H264 => "Plays everywhere. Drops frames at 1440p120 and 4K60.",
-                        Codec::Hevc => "Smaller files, no dropped frames. Needs a recent player.",
+                        Codec::H264 => crate::record::H264_NOTE,
+                        Codec::Hevc => crate::record::HEVC_NOTE,
                     };
                     ui.label(RichText::new(note).size(11.5).color(MUTED));
                 });
@@ -348,7 +350,7 @@ impl App {
                     if ui.button("Open screenshots").clicked() {
                         let dir = settings::pictures_dir(s.screenshots_dir.as_deref()).path;
                         let _ = std::fs::create_dir_all(&dir);
-                        let _ = std::process::Command::new("open").arg(dir).spawn();
+                        crate::folder::open(&dir);
                     }
                     if ui.button("Open recordings").clicked() {
                         super::saving::show_recordings(s.recordings_dir.as_deref());

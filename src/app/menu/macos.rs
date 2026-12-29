@@ -1,7 +1,4 @@
-//! The macOS menu bar. Items send a `Command` back to the app, which runs the
-//! same entry point the bare key and the toolbar button call, so the three
-//! cannot drift. The app hands the menu its state once a frame and the items
-//! follow it: titles, checks, and whether they can be chosen.
+//! The macOS menu bar.
 
 use std::cell::RefCell;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -11,29 +8,11 @@ use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuDelegate, NSMenuItem};
 
-use super::displays;
+use super::{Command, State};
+use crate::app::displays;
 use objc2_foundation::{ns_string, NSDictionary, NSNumber, NSString, NSUserDefaults};
 
 const APP_NAME: &str = "Genki Arcade";
-
-/// What a menu item asks the app to do.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Command {
-    Settings,
-    Quit,
-    Screenshot,
-    Record,
-    /// Pause the recording, or carry on with it.
-    Pause,
-    /// Save everything the replay buffer holds.
-    SaveReplay,
-    ShowRecordings,
-    Fullscreen,
-    /// Use this display for fullscreen. `None` is the one the window is on.
-    FullscreenOn(Option<String>),
-    Stats,
-    AlwaysOnTop,
-}
 
 /// Commands that need nothing but their name. An item carries its place in
 /// this list, plus one, as its tag.
@@ -49,26 +28,6 @@ const SIMPLE: [Command; 10] = [
     Command::Pause,
     Command::SaveReplay,
 ];
-
-/// What the items show. Compared each frame; the menu is touched only when
-/// something changed.
-#[derive(Clone, PartialEq, Default)]
-pub struct State {
-    /// A capture session is running, so there is a picture to save.
-    pub session: bool,
-    pub recording: bool,
-    /// A recording can start or stop now.
-    pub can_record: bool,
-    /// The recording is paused.
-    pub paused: bool,
-    /// The replay buffer is on and a session is live, so there is a replay to save.
-    pub can_replay: bool,
-    pub fullscreen: bool,
-    /// The display chosen for fullscreen, by its id.
-    pub fullscreen_display: Option<String>,
-    pub stats: bool,
-    pub always_on_top: bool,
-}
 
 struct TargetIvars {
     tx: Sender<Command>,
