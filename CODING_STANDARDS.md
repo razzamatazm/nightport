@@ -8,7 +8,7 @@ judge.
 
 Anything drawn over or into the picture reaches the viewer three ways: the
 screen (`shaders/present.wgsl`), screenshots (`video::capture_still`) and
-recordings (`inset.rs`, on the CPU). All three must take their geometry from
+recordings (`inset/`, on the CPU). All three must take their geometry from
 the same function and the same settings, as `video::crop_window` and
 `App::pip_fractions` do for the inset. A change that adjusts one path and not
 the others is a defect, even when the screen looks right.
@@ -26,7 +26,7 @@ UI thread do not belong there.
 The recorder feeds two consumers from that queue: the recording and the
 replay buffer. The levels fix, the inset copy and the microphone mix are
 done once per frame or block for both (`Recorder::fix_levels`,
-`with_inset`, `mix`). Work that should reach files belongs there, not in
+`with_inset`, `mix`; on Windows `Recorder::prepare` and `audio`). Work that should reach files belongs there, not in
 one consumer, or the two drift.
 
 The picture is encoded once for both. The Mac's one hardware encoder
@@ -69,6 +69,9 @@ The buffer handed to `SampleTap::video` goes on to the screen. The one
 in-place edit is the levels fix, which the recorder reports back so the
 screen decodes it correctly. Anything else drawn for the file goes on a copy
 from the encoder's pool.
+
+On Windows a frame cannot be written at all once it is shared, and the
+recorder makes its own copy in the encoder's format.
 
 ## Colour claims come with numbers
 

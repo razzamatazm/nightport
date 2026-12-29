@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, feature = "bundle"), windows_subsystem = "windows")]
+
 mod app;
 mod audio;
 mod capture;
@@ -95,7 +97,8 @@ fn main() -> eframe::Result {
         return Ok(());
     }
 
-    let options = eframe::NativeOptions {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Genki Arcade")
             .with_inner_size([1280.0, 720.0])
@@ -112,5 +115,10 @@ fn main() -> eframe::Result {
         },
         ..Default::default()
     };
+    // On the Mac the icon comes from the app bundle.
+    #[cfg(windows)]
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
+        options.viewport.icon = Some(std::sync::Arc::new(icon));
+    }
     eframe::run_native("Genki Arcade", options, Box::new(|cc| Ok(Box::new(app::App::new(cc)))))
 }

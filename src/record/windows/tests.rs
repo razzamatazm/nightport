@@ -33,6 +33,12 @@ fn record(path: &std::path::Path, codec: Codec, seconds: i64, marks: &[i64]) {
     let marked = |ticks: i64, length: i64| marks.iter().any(|m| (0..length).contains(&(ticks - m * 10_000_000)));
     let began = Instant::now();
     for i in 0..seconds * 60 {
+        // Half a second left out, between the first mark and the second.
+        match i {
+            84 => recorder.pause(),
+            114 => recorder.resume(),
+            _ => {}
+        }
         let bright = marked(i * 10_000_000 / 60, 10_000_000 / 60);
         recorder.video(&frame(i, 60, (1280, 720), |_| if bright { 235 } else { 128 }));
         if i % 3 == 2 {
@@ -47,12 +53,14 @@ fn record(path: &std::path::Path, codec: Codec, seconds: i64, marks: &[i64]) {
     let (tx, rx) = channel();
     recorder.stop(move |result| drop(tx.send(result)));
     assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), Ok(path.to_path_buf()));
-    assert_eq!(recorder.written.load(Ordering::Relaxed) as i64, seconds * 60);
+    assert_eq!(recorder.written.load(Ordering::Relaxed) as i64, seconds * 60 - 30);
     assert_eq!(recorder.skipped.load(Ordering::Relaxed), 0);
 }
 
-/// Writes a file in each codec with a flash and a click at 1, 2 and 3 s, to
-/// the folder named by `ARCADE_TEST_OUT`, for another program to look at.
+/// Writes a file in each codec to the folder named by `ARCADE_TEST_OUT`, for
+/// another program to look at. With the pause, the flashes and the clicks
+/// belong at 1, 1.5 and 2.5 s: frames 60, 90 and 150, samples 48000, 72000
+/// and 120000.
 #[test]
 #[ignore]
 fn flashes_and_clicks() {

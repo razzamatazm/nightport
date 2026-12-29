@@ -27,7 +27,8 @@ use windows::Win32::Media::Multimedia::WAVE_FORMAT_IEEE_FLOAT;
 use windows::Win32::System::Com::{CoCreateInstance, CoIncrementMTAUsage, CoTaskMemFree, CLSCTX_ALL};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentThread, SetThreadPriority, WaitForSingleObject, THREAD_PRIORITY_HIGHEST,
+    CreateEventW, GetCurrentProcess, GetCurrentThread, SetPriorityClass, SetThreadPriority, WaitForSingleObject,
+    ABOVE_NORMAL_PRIORITY_CLASS, THREAD_PRIORITY_HIGHEST,
 };
 
 use super::jpeg::Decoder;
@@ -56,6 +57,15 @@ pub fn init() {
             if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_FULL) {
                 log::error!("Media Foundation did not start: {e}");
             }
+            // With every core taken by other programs at the same priority, 4K60 fell to 9 fps.
+            if let Err(e) = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) {
+                log::warn!("priority: {e}");
+            }
+        }
+        // The threads that share the work on each frame, which the capture's own thread waits for.
+        let shared = rayon::ThreadPoolBuilder::new().start_handler(|_| raise_priority());
+        if let Err(e) = shared.build_global() {
+            log::warn!("frame threads: {e}");
         }
     });
 }
@@ -248,9 +258,10 @@ fn fourcc_of(subtype: &GUID) -> FourCc {
     }
 }
 
-/// True for the formats the app draws or decodes.
+/// True for the formats the app draws or decodes, and can record. RGB is
+/// left out: its rows run from the bottom up, and no device seen offers it alone.
 fn usable(fourcc: FourCc) -> bool {
-    fourcc == MJPEG || PixelLayout::of(fourcc.0).is_some()
+    fourcc == MJPEG || PixelLayout::of(fourcc.0).is_some_and(|(layout, _)| layout != PixelLayout::Bgra)
 }
 
 const MJPEG: FourCc = FourCc::new(b"MJPG");
@@ -875,7 +886,7 @@ mod tests {
         assert_eq!(fourcc_of(&MFVideoFormat_NV12), FourCc::new(b"NV12"));
         assert_eq!(fourcc_of(&MFVideoFormat_MJPG), MJPEG);
         assert_eq!(fourcc_of(&MFVideoFormat_YUY2).friendly(), "YUY2");
-        assert!(usable(fourcc_of(&MFVideoFormat_RGB32)));
+        assert!(!usable(fourcc_of(&MFVideoFormat_RGB32)));
         assert!(!usable(fourcc_of(&MFVideoFormat_H264)));
     }
 

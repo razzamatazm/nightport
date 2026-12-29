@@ -1,21 +1,23 @@
 # Genki Arcade, native
 
 A Rust rewrite of the Genki Arcade desktop app. No browser engine: capture
-comes straight from AVFoundation, the picture is converted and scaled on the
-GPU with wgpu, audio is passed through with cpal, and recordings are written
-by AVAssetWriter from the same sample buffers the screen shows.
+comes straight from the system (AVFoundation, or Media Foundation on
+Windows), the picture is converted and scaled on the GPU with wgpu, audio is
+passed through with cpal, and recordings are made by the hardware encoder
+from the same frames the screen shows.
 
-macOS 14 or later only for now. The capture backend sits behind
-`src/capture/mod.rs`, so a Windows (Media Foundation) backend can be added
-without touching the renderer, audio or UI.
+Runs on macOS 14 or later and on Windows 11. See "On Windows" below for what
+differs there. Linux is not supported.
 
 ## Build and run
 
     cargo run --release          # run from a terminal
-    scripts/bundle.sh --open     # build "target/Genki Arcade.app" and launch it
+    scripts/bundle.sh --open     # macOS: build "target/Genki Arcade.app" and launch it
+    pwsh scripts/bundle.ps1 -Open  # Windows: build "target/Genki Arcade.exe" and launch it
 
 The toolchain is pinned to Rust 1.95 in `rust-toolchain.toml`; rustup fetches
-it on first build.
+it on first build. On Windows it also needs the C++ workload of the Visual
+Studio Build Tools, for the linker.
 
 macOS ties camera and microphone consent to the code signature.
 `scripts/bundle.sh` signs with the first code-signing identity in your
@@ -82,6 +84,31 @@ Certificates, add "Apple Development". Check with
 Dropped from the web app: analytics, the upsell and news cards, the PWA
 install flow, and translations (English only).
 
+## On Windows
+
+Everything above and below works on Windows too, except where this section
+says otherwise. Verified on Windows 11 with an RTX 3070 Ti, a Ryzen 7 5800X
+and a ShadowCast 3; the numbers are in `docs/verifying.md`.
+
+- The menu is behind the button at the left of the status bar. Its
+  shortcuts use Ctrl where the Mac has Cmd, F11 is full screen, and Ctrl-Q
+  or closing the window quits.
+- Recordings go to `Videos\Genki Arcade`, screenshots to
+  `Pictures\Genki Arcade`, and settings live in
+  `%APPDATA%\Genki Arcade\settings.json`.
+- The compressed modes are decoded by the app itself, so their levels are
+  right as delivered and there is nothing for Auto to undo.
+- The replay buffer keeps every frame while a recording is written.
+- HEVC needs an encoder in the graphics hardware. Without one, Automatic
+  records H.264, and picking HEVC by hand reports that there is none.
+- `Genki Arcade.exe` is one file that needs nothing installed. It is not
+  signed, so SmartScreen warns the first time it runs. There is no installer
+  and no automatic update.
+
+Not tested on Windows: a webcam (so the inset has only been run without a
+picture in it), an AMD or Intel encoder, more than one display, and
+Windows 10. `--latency` builds and starts but has not been measured.
+
 ## Ultrawide
 
 The ShadowCast only sends 16:9 frames (up to 3840x2160), so a 21:9 desktop
@@ -127,7 +154,8 @@ is encoded once and the compressed frames go to both the file and the
 buffer. A recording therefore begins and resumes on a keyframe asked for
 at that frame, which the buffer gets as well, and while the buffer is on a
 recording has a keyframe every second, as the buffer does, instead of
-every two.
+every two. On Windows the buffer has an encoder of its own and also
+keeps every frame.
 
 While a recording is being written the buffer holds the recording's
 stream and no other. If the codec, the quality or the shape differ from
@@ -185,7 +213,7 @@ Always on Top keeps the window above other apps' windows. When a capture card is
 connected and access was granted before, capture starts as the app opens
 (Settings, General turns that off).
 
-Settings live in `~/Library/Application Support/Genki Arcade/settings.json`.
+On the Mac settings live in `~/Library/Application Support/Genki Arcade/settings.json`.
 
 ## Diagnostics
 
@@ -205,7 +233,7 @@ These run headless and exit.
         [--recording-seconds N] [--recording-codec h264|hevc]
     arcade --audio-test shadowcast        # run the monitor and print buffer stats
     arcade --latency [--mode ...] [--samples N]   # time a flash through the card; needs
-                                          # this Mac's video output cabled into it
+                                          # this computer's video output cabled into it
 
 `scripts/check.sh` runs formatting, clippy and the tests; the pre-commit
 hook (`git config core.hooksPath .githooks`) and CI run the same script. CI runs
@@ -224,20 +252,27 @@ where a clip's sound goes against its picture.
 
 ## Layout
 
-    src/capture/     device enumeration, format choice, the capture session
+    src/capture/     device enumeration, format choice, the capture session; jpeg.rs decodes
+                     the card's compressed modes on Windows
     src/video.rs     GPU upload, colour conversion, presentation, stills
     src/shaders/     convert.wgsl (YUV to RGB), present.wgsl (scale and effects)
     src/audio.rs     low-latency passthrough
-    src/encoder.rs   the hardware encoder, and the copying of its output to the files
-    src/record.rs    recording, microphone mix, pause and resume, the replay buffer's writers
-    src/replay.rs    instant replay: the buffer in memory and saving from it
-    src/inset.rs     the webcam inset as drawn into recordings
+    src/encoder.rs   the Mac's hardware encoder, and the copying of its output to the files
+    src/record/      recording: mod.rs (codec, bitrate, where pauses cut, microphone mix),
+                     macos.rs (AVAssetWriter, the replay buffer's writers), windows/ (mod.rs
+                     the recorder, picture.rs frames for the encoder, encoder.rs, sound.rs
+                     AAC, mp4.rs the file)
+    src/replay/      instant replay: the buffer in memory and saving from it
+    src/inset/       the webcam inset as drawn into recordings
     src/app/         the UI: mod.rs (window, frame loop, hotkeys), session.rs (devices and
                      engines), saving.rs (screenshots, recordings), overlay.rs (bars, inset,
-                     stats), settings_panel.rs, menu.rs (the menu bar), displays.rs (the
+                     stats), settings_panel.rs, menu/ (the menu bar), displays/ (the
                      fullscreen display), test_hook.rs
-    src/power.rs     keeps the display awake while live
-    src/folder.rs    the system folder chooser
+    src/power/       keeps the display awake while live
+    src/folder/      the system folder chooser
     src/settings.rs  persisted settings
     src/selftest.rs  the diagnostics above
     src/latency.rs   the loopback latency test
+
+A folder with `macos.rs` and `windows.rs` holds the two systems' versions of
+one interface; its `mod.rs` holds that interface and all they share.

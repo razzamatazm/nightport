@@ -1,11 +1,14 @@
 # Genki Arcade, native
 
-Rust capture app for macOS. The web app in the parent directory is separate
-and shares no code.
+Rust capture app for macOS and Windows. The web app in the parent directory
+is separate and shares no code.
 
 - Check before finishing a change: `scripts/check.sh` (also the pre-commit hook).
 - Verifying on real hardware, the `--ui-shot` test flags, and the ShadowCast's
   quirks: `docs/verifying.md`. Read it before testing capture, audio or
   recording, or when a picture looks washed out or a frame rate looks wrong.
+- A change to shared code has to build on both systems. From either, lint the
+  other with `cargo clippy --all-targets --target` and `aarch64-apple-darwin`
+  or `x86_64-pc-windows-msvc`, in a `CARGO_TARGET_DIR` of its own.
 - Build, keys, diagnostics flags, module layout: `README.md`.
 - Review rules: `CODING_STANDARDS.md`.

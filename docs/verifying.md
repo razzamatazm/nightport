@@ -278,7 +278,7 @@ writer will not make fragments from a picture it is handed compressed and
 a sound it compresses itself ("AVAssetWriter does not support encoding of
 audio track and passthrough of video track at same time for file type
 profile MPEG4AppleHLS"). The clip's sound is placed from the start times
-written in the first fragment of each (`sound_ahead` in `src/replay.rs`).
+written in the first fragment of each (`sound_ahead` in `src/replay/macos.rs`).
 Read back through AVFoundation alone, each track of a scratch file counts
 from zero and the sound lands up to 20 ms from the picture; with the final
 file's time scale left at 600 it lands up to 1.7 ms early.
@@ -394,7 +394,7 @@ one is connected; it should read 600.
 
 On this card the sound for a moment arrives before its picture, by a few
 blocks at 1080p60 and more at 4K60. The recorder holds each block until
-the picture has passed it (`Writer::hold` in `src/record.rs`), because
+the picture has passed it (`Writer::hold` in `src/record/macos.rs`), because
 only then is it known whether a pause falls inside it. Cutting sound as
 it arrives put the cut up to 9 ms from the picture's.
 
@@ -445,8 +445,87 @@ its signature.
   cabled into the card defaults to 120 Hz.
 - H.264 hardware encoding skips about 7% of frames at 4K60, and a burst of
   frames at 1440p120 when a screenshot is saved. With Codec on Automatic, recordings
-  above 300 million pixels a second (`needs_hevc` in `src/record.rs`) use HEVC,
+  above 300 million pixels a second (`needs_hevc` in `src/record/mod.rs`) use HEVC,
   which skips none.
+
+## ShadowCast 3 on Windows
+
+Measured on Windows 11 with an RTX 3070 Ti, a Ryzen 7 5800X and a PS5 at
+60 Hz as the source.
+
+- `--formats` lists each signal under its own name, so none has to be told
+  apart by its place in the list:
+
+  | Signal | Largest and fastest |
+  | --- | --- |
+  | YUY2, uncompressed 4:2:2 | 720p120, 1080p60, 1440p50, 4K25 |
+  | NV12, uncompressed 4:2:0 | 1080p120, 1440p60, 4K30 |
+  | MJPG, compressed 4:2:2 | 720p120, 1080p120, 1440p120, 4K60 |
+
+  So 4K60 and 1440p120 are reached compressed, and 1080p120 either way.
+- Windows adds NV12 modes of its own that are its decoder at work on the
+  MJPG ones. `device_modes` in `src/capture/windows.rs` leaves them out.
+- MJPEG does **not** arrive range-compressed twice. The app decodes it
+  itself (`src/capture/jpeg.rs`), black reads 16, and the levels
+  are right as they come (figures below). The modes are tagged as full range, which
+  is wrong and is ignored for a capture card. Frames are marked as not
+  decoded by the system, so Auto has nothing to undo.
+- A "120" uncompressed mode follows the source's rate, as on the Mac.
+
+Ten-second recordings, sound included:
+
+| Mode | Signal | Frames written, skipped |
+| --- | --- | --- |
+| 1080p60 | YUY2 | 600, 0 |
+| 1080p120 (source at 60 Hz) | NV12 | 675, 0 |
+| 1440p120 | MJPEG | 1195, 0 |
+| 4K60 | MJPEG | 598, 0 |
+| 4K60 with the replay buffer on, two replays saved | MJPEG | 600, 0; the buffer skipped 0 |
+
+The capture dropped no frame in the plain runs. With recording, buffer and
+saves together it dropped 1 of 1127.
+
+Colour, mean difference over blocks of 16x16 pixels in RGB code values, on a
+picture that did not move. ffmpeg read the same modes raw, and its frames
+were converted apart from the app:
+
+| Mode | Two grabs | App against ffmpeg, same mode | App against YUY2 | ffmpeg against YUY2 |
+| --- | --- | --- | --- | --- |
+| YUY2 1080p60 | 0.04 | 0.15 | | |
+| NV12 1080p120 | 0.06 | 0.09 | 0.35 | 0.41 |
+| MJPEG 1080p60 | 0.06 | 0.19 | 0.40 | 0.36 |
+| MJPEG 1440p120 | 0.04 | | 0.39 | |
+| MJPEG 4K60 | 0.06 | 0.09 | 0.70 | 0.63 |
+
+So what separates the modes is in what the card sends. NV12 is further from
+YUY2 than the 0.09 measured on the Mac, in ffmpeg's reading as in the app's.
+
+What to know before changing the encoder (`src/record/windows/`):
+
+- Opening one takes 100 to 460 ms, the second time as well as the first, so
+  there is no warm-up. Frames wait in memory meanwhile, for up to a second.
+- An encoder left to itself manages 93 fps at 4K, and two at once 53 each.
+  Above 300 million pixels a second it is told to hurry
+  (`CODECAPI_AVEncCommonQualityVsSpeed`), which gives 171, and 114 each.
+- Microsoft's AAC encoder adds no delay of its own but its first packet does
+  not decode whole. It is given one packet of silence, which the file's edit
+  list cuts.
+- With twenty busy processes on sixteen threads the app used to get 9 frames
+  a second at 4K60. It now runs above normal priority and gets 60.
+
+The tests that need the encoder:
+
+    ARCADE_TEST_OUT=C:/scratch cargo test --release -- --ignored record::windows
+
+`flashes_and_clicks` leaves two files, one for each codec, with a pause cut
+out. Flashes belong on frames 60, 90 and 150 and clicks on samples 48000,
+72000 and 120000; both files read exactly that. Once, in the first runs and
+with a compiler on every core, this group ended in an access violation that
+165 random recordings and repeated runs under load did not bring back. If it
+returns, get a stack.
+
+Sound in a replay clip against a recording of the same moment, by
+correlation: within 20 samples (0.4 ms).
 
 ## Measuring latency
 

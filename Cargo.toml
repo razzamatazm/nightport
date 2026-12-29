@@ -8,6 +8,10 @@ description = "Native low-latency capture card viewer"
 name = "arcade"
 path = "src/main.rs"
 
+[features]
+# Set by scripts/bundle.ps1: the Windows program opens no console window.
+bundle = []
+
 [dependencies]
 eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts"] }
 egui = "0.38"
@@ -52,6 +56,9 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
