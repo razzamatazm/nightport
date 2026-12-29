@@ -45,7 +45,9 @@ Certificates, add "Apple Development". Check with
   follows a capture card's sound, never a microphone; picking an input by
   hand in Settings overrides that.
 - Recordings are the source feed at source resolution and frame rate: H.264
-  up to 1440p60 and 1080p120, HEVC for 1440p120 and 4K (Settings, Recording, Codec forces either), AAC audio. The webcam inset is drawn into the
+  up to 1440p60 and 1080p120, HEVC for 1440p120 and 4K (Settings, Recording, Codec forces either), AAC audio.
+  Settings, Recording, Quality sets the video bitrate: Standard (15 Mbps at
+  1080p60, 40 Mbps at 4K60), High at 1.5 times that, Compact at 0.6 times. The webcam inset is drawn into the
   recording where it sits on screen, and a microphone can be mixed over the
   game sound (Settings, Audio, Microphone). Effects, picture adjustments and
   mirror are not baked into recordings. Screenshots include everything.
@@ -113,6 +115,7 @@ These run headless and exit.
         [--levels full|limited|twice] [--matrix 601|709] [--effect crt|sharpen]
         [--describe]
     arcade --record out.mp4 [--mode ...] [--seconds N] [--mic NAME] [--aspect 43:18]
+        [--codec h264|hevc] [--quality compact|high]
     arcade --audio-test shadowcast        # run the monitor and print buffer stats
     arcade --latency [--mode ...] [--samples N]   # time a flash through the card; needs
                                           # this Mac's video output cabled into it

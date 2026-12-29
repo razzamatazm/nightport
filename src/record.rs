@@ -44,7 +44,7 @@ use parking_lot::Mutex;
 use crate::audio::MicSource;
 use crate::capture::{ColorMatrix, Locked, PixelLayout, SampleTap};
 use crate::inset::{self, InsetFeed, InsetSpec, Want};
-use crate::settings::{Codec, LevelsMode};
+use crate::settings::{Codec, LevelsMode, Quality};
 
 struct Writer {
     writer: Retained<AVAssetWriter>,
@@ -71,6 +71,7 @@ pub struct Options {
     /// Shape the picture is shown at, when not the shape of its pixels.
     pub display_aspect: Option<f64>,
     pub codec: Codec,
+    pub quality: Quality,
 }
 
 // SAFETY: the writer has one user at a time. While recording it sits behind
@@ -209,10 +210,11 @@ fn needs_hevc(w: usize, h: usize, fps: f64) -> bool {
     (w * h) as f64 * fps > 300e6
 }
 
-fn bitrate(w: usize, h: usize, fps: f64, hevc: bool) -> i32 {
+fn bitrate(w: usize, h: usize, fps: f64, hevc: bool, quality: Quality) -> i32 {
     // About 0.12 bits per pixel for H.264 (15 Mbps at 1080p60); HEVC needs
-    // roughly two thirds of that (40 Mbps at 4K60).
-    let per_pixel = if hevc { 0.08 } else { 0.12 };
+    // roughly two thirds of that (40 Mbps at 4K60). The quality setting
+    // scales that, inside the same limits.
+    let per_pixel = if hevc { 0.08 } else { 0.12 } * quality.scale();
     ((w * h) as f64 * fps.clamp(24.0, 120.0) * per_pixel).clamp(4e6, 90e6) as i32
 }
 
@@ -239,7 +241,7 @@ impl Writer {
                 Codec::H264 => false,
                 Codec::Hevc => true,
             };
-            let rate = NSNumber::new_i32(bitrate(w, h, fps, hevc));
+            let rate = NSNumber::new_i32(bitrate(w, h, fps, hevc, options.quality));
             let expected = NSNumber::new_f64(fps);
             let keyframe = NSNumber::new_f64(2.0);
             // No B-frames: the encoder keeps pace with a live source, and
@@ -795,6 +797,92 @@ mod tests {
     use super::*;
 
     #[test]
+    fn quality_scales_the_bitrate() {
+        // Standard is the rate recordings had before the setting existed.
+        assert_eq!(bitrate(1920, 1080, 60.0, false, Quality::Standard), 14_929_920);
+        assert_eq!(bitrate(3840, 2160, 60.0, true, Quality::Standard), 39_813_120);
+        for (w, h, fps, hevc) in [(1920, 1080, 60.0, false), (2560, 1440, 120.0, true), (3840, 2160, 60.0, true)] {
+            let standard = bitrate(w, h, fps, hevc, Quality::Standard) as f64;
+            let ratio = |q| bitrate(w, h, fps, hevc, q) as f64 / standard;
+            assert!((ratio(Quality::High) - 1.5).abs() < 1e-6, "{w}x{h} high");
+            assert!((ratio(Quality::Compact) - 0.6).abs() < 1e-6, "{w}x{h} compact");
+        }
+        // The limits hold at every quality: 4K60 H.264 on High would ask
+        // for 90 Mbps and a small picture on Compact for under 4.
+        assert_eq!(bitrate(3840, 2160, 120.0, false, Quality::High), 90_000_000);
+        assert_eq!(bitrate(640, 480, 30.0, false, Quality::Compact), 4_000_000);
+    }
+
+    /// Encodes five seconds of 1080p60 noise at each quality and checks the
+    /// files come out near 0.6 : 1 : 1.5. Needs the hardware encoder, so it
+    /// is not part of the ordinary run:
+    /// `cargo test --release -- --ignored --nocapture quality_reaches_the_file`.
+    #[test]
+    #[ignore]
+    fn quality_reaches_the_file() {
+        let (w, h, fps, frames) = (1920usize, 1080usize, 60.0, 300);
+        let format = u32::from_be_bytes(*b"420v");
+        let encode = |quality: Quality| -> f64 {
+            let path = std::env::temp_dir().join(format!("arcade-quality-{}-{quality:?}.mp4", std::process::id()));
+            let _ = std::fs::remove_file(&path);
+            let options = Options { fps, quality, codec: Codec::H264, ..Default::default() };
+            // SAFETY: reading a constant the framework never changes.
+            let zero = unsafe { objc2_core_media::kCMTimeZero };
+            let writer = Writer::open(path.clone(), w, h, format, options, None, Some(zero)).expect("writer opens");
+            let mut seed = 0x2545_f491_4f6c_dd1du64;
+            for i in 0..frames {
+                // SAFETY: this thread is the writer's only user. Each buffer comes fresh from the pool,
+                // is locked while its planes are filled within their strides, and is appended once.
+                unsafe {
+                    let pool = writer.adaptor.pixelBufferPool().expect("pool");
+                    let mut out = std::ptr::null_mut();
+                    CVPixelBufferPool::create_pixel_buffer(None, &pool, NonNull::from(&mut out));
+                    let frame = CFRetained::from_raw(NonNull::new(out).expect("buffer"));
+                    {
+                        let _lock = Locked::write(&frame).expect("lock");
+                        for plane in 0..2 {
+                            let stride = CVPixelBufferGetBytesPerRowOfPlane(&frame, plane);
+                            let rows = CVPixelBufferGetHeightOfPlane(&frame, plane);
+                            let base = CVPixelBufferGetBaseAddressOfPlane(&frame, plane) as *mut u8;
+                            for y in 0..rows {
+                                for v in std::slice::from_raw_parts_mut(base.add(y * stride), w) {
+                                    seed ^= seed << 13;
+                                    seed ^= seed >> 7;
+                                    seed ^= seed << 17;
+                                    // Light noise over a mid grey: busy enough that the encoder spends
+                                    // every bit it is allowed.
+                                    *v = 120 + (seed >> 60) as u8;
+                                }
+                            }
+                        }
+                    }
+                    while !writer.video.isReadyForMoreMediaData() {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    assert!(writer.adaptor.appendPixelBuffer_withPresentationTime(&frame, CMTime::new(i, 60)));
+                    if i + 1 == frames {
+                        writer.video.markAsFinished();
+                    }
+                }
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let done: Done = Box::new(move |r| drop(tx.send(r)));
+            finish(writer, done, Arc::new(std::sync::atomic::AtomicU32::new(1)));
+            rx.recv_timeout(Duration::from_secs(20)).expect("finished").expect("file is whole");
+            let bits = std::fs::metadata(&path).expect("file").len() as f64 * 8.0;
+            let _ = std::fs::remove_file(&path);
+            bits / (frames as f64 / fps)
+        };
+        let rates = Quality::ALL.map(|q| (q, encode(q)));
+        let standard = rates[1].1;
+        for (q, rate) in rates {
+            let asked = bitrate(w, h, fps, false, q) as f64;
+            println!("{q:?}: {:.2} Mbps, asked {:.2}, {:.2} of Standard", rate / 1e6, asked / 1e6, rate / standard);
+            assert!((rate / asked - 1.0).abs() < 0.2, "{q:?} came out at {rate}, asked {asked}");
+        }
+    }
+
+    #[test]
     fn expansion_restores_device_code_values() {
         // The decoder maps a device value v to 16 + v * 219 / 255 for luma
         // and 128 + (v - 128) * 224 / 255 for chroma. Expanding must land
@@ -820,9 +908,10 @@ mod tests {
 
     #[test]
     fn bitrate_scales_with_the_picture() {
-        assert!((14_000_000..17_000_000).contains(&bitrate(1920, 1080, 60.0, false)));
-        assert!(bitrate(3840, 2160, 60.0, true) > bitrate(1920, 1080, 60.0, false));
-        assert!(bitrate(3840, 2160, 60.0, false) <= 90_000_000);
+        let standard = |w, h, fps, hevc| bitrate(w, h, fps, hevc, Quality::Standard);
+        assert!((14_000_000..17_000_000).contains(&standard(1920, 1080, 60.0, false)));
+        assert!(standard(3840, 2160, 60.0, true) > standard(1920, 1080, 60.0, false));
+        assert!(standard(3840, 2160, 60.0, false) <= 90_000_000);
         assert!(needs_hevc(3840, 2160, 60.0) && needs_hevc(2560, 1440, 120.0));
         assert!(!needs_hevc(2560, 1440, 60.0) && !needs_hevc(1920, 1080, 120.0));
     }

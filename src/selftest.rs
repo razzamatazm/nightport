@@ -52,6 +52,15 @@ fn aspect_arg() -> Option<f64> {
     Some(n.parse::<f64>().ok()? / d.parse::<f64>().ok()?)
 }
 
+/// `--quality compact|high`, for `--record` and `--ui-shot`.
+pub fn quality_arg() -> crate::settings::Quality {
+    match arg("--quality").as_deref() {
+        Some("compact") => crate::settings::Quality::Compact,
+        Some("high") => crate::settings::Quality::High,
+        _ => crate::settings::Quality::Standard,
+    }
+}
+
 /// Ask for camera access if it has never been asked, and fail without it.
 pub fn camera_access() -> Result<(), String> {
     if capture::camera_permission() == Permission::NotDetermined {
@@ -245,7 +254,14 @@ pub fn record(out: &str) -> Result<(), String> {
     };
     recorder.start(
         out.into(),
-        crate::record::Options { with_audio: audio.is_some(), fps, mic: source, display_aspect, codec },
+        crate::record::Options {
+            with_audio: audio.is_some(),
+            fps,
+            mic: source,
+            display_aspect,
+            codec,
+            quality: quality_arg(),
+        },
     );
     let seconds = arg("--seconds").and_then(|s| s.parse().ok()).unwrap_or(4);
     std::thread::sleep(Duration::from_secs(seconds));

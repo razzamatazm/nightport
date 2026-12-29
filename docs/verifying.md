@@ -36,6 +36,7 @@ printed as `saved PATH`.
 | `--ultrawide` | Shape set to 21:9. |
 | `--mic NAME` | Mix a microphone into the recording. |
 | `--h264`, `--hevc` | Force the recording codec (the Codec setting). |
+| `--quality compact`, `--quality high` | The Quality setting. |
 | `--settings`, `--stats`, `--idle` | Settings panel open, stats overlay on, do not start capture. |
 | `--crt`, `--sharpen` | Effect. |
 

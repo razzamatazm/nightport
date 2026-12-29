@@ -72,8 +72,14 @@ impl App {
             }
             let shown = self.shown_aspect();
             self.rec_aspect = shown.or_else(|| self.main_src.size().map(|(w, h)| w as f32 / h as f32));
-            let codec = self.settings.codec;
-            let options = record::Options { with_audio, fps, mic: source, display_aspect: shown.map(f64::from), codec };
+            let options = record::Options {
+                with_audio,
+                fps,
+                mic: source,
+                display_aspect: shown.map(f64::from),
+                codec: self.settings.codec,
+                quality: self.settings.quality,
+            };
             self.recorder.start(dir.join(format!("Genki Arcade {}.mp4", settings::stamp())), options);
         }
     }

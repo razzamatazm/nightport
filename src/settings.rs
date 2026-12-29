@@ -90,6 +90,38 @@ impl Codec {
     }
 }
 
+/// How many bits a recording spends on the picture.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum Quality {
+    /// Smaller files.
+    Compact,
+    #[default]
+    Standard,
+    /// Larger files that hold up better in fast scenes.
+    High,
+}
+
+impl Quality {
+    pub const ALL: [Quality; 3] = [Quality::Compact, Quality::Standard, Quality::High];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Quality::Compact => "Compact",
+            Quality::Standard => "Standard",
+            Quality::High => "High",
+        }
+    }
+
+    /// Video bitrate against Standard's.
+    pub fn scale(self) -> f64 {
+        match self {
+            Quality::Compact => 0.6,
+            Quality::Standard => 1.0,
+            Quality::High => 1.5,
+        }
+    }
+}
+
 /// Outline of the webcam inset.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 pub enum InsetShape {
@@ -133,6 +165,7 @@ pub struct Settings {
     pub mic_device: Option<String>,
     pub mic_gain: f32,
     pub codec: Codec,
+    pub quality: Quality,
     pub mirror: bool,
     pub effect: Effect,
     pub scaling: Scaling,
@@ -174,6 +207,7 @@ impl Default for Settings {
             mic_device: None,
             mic_gain: 1.0,
             codec: Codec::Auto,
+            quality: Quality::Standard,
             mirror: false,
             effect: Effect::None,
             scaling: Scaling::Smooth,

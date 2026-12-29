@@ -54,6 +54,7 @@ impl App {
         if has("--hevc") {
             self.settings.codec = crate::settings::Codec::Hevc;
         }
+        self.settings.quality = crate::selftest::quality_arg();
         if has("--ultrawide") {
             self.settings.aspect = Aspect::Ultrawide;
         }
