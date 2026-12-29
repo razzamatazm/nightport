@@ -1,6 +1,7 @@
 mod app;
 mod audio;
 mod capture;
+mod encoder;
 mod folder;
 mod inset;
 mod latency;

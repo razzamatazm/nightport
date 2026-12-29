@@ -302,17 +302,18 @@ pub fn record(out: &str) -> Result<(), String> {
     if let Some(recorded) = recorder.elapsed() {
         println!("timer reads {:.2} s{}", recorded.as_secs_f32(), if recorder.paused() { ", paused" } else { "" });
     }
-    println!(
-        "measured {:.2} fps; encoder took {} frames, skipped {}",
-        capture.slot.measured_fps(),
-        recorder.written.load(Ordering::Relaxed),
-        recorder.skipped.load(Ordering::Relaxed)
-    );
+    let measured = capture.slot.measured_fps();
     let (tx, rx) = std::sync::mpsc::channel();
     recorder.stop(move |r| {
         let _ = tx.send(r);
     });
     let path = rx.recv_timeout(Duration::from_secs(20)).map_err(|_| "finish timed out".to_string())??;
+    // Counted once the file is whole: the last frames are still in the encoder at the stop.
+    println!(
+        "measured {measured:.2} fps; encoder took {} frames, skipped {}",
+        recorder.written.load(Ordering::Relaxed),
+        recorder.skipped.load(Ordering::Relaxed)
+    );
     println!(
         "wrote {}  ({} frames captured, {} dropped)",
         path.display(),
@@ -329,8 +330,10 @@ pub fn record(out: &str) -> Result<(), String> {
 /// runs before the save (12), and `--last` the tail to save: a number of
 /// seconds, or `all` for the whole buffer, which is the default. Several
 /// are saved one after another, each to `out` with the length added to its
-/// name. `--with-recording PATH` also makes a ten second normal recording
-/// around the save, starting five seconds before it. `--mic`, `--aspect`,
+/// name. `--with-recording PATH` also makes a normal recording around the
+/// save, starting five seconds before it and ten seconds long, or
+/// `--recording-seconds N`. `--pause AT:FOR` pauses that recording, timed
+/// from its start. `--mic`, `--aspect`,
 /// `--codec` and `--quality` are as for `--record`.
 pub fn replay(out: &str) -> Result<(), String> {
     use crate::record::{Options, Recorder, ReplayOptions};
@@ -373,16 +376,29 @@ pub fn replay(out: &str) -> Result<(), String> {
     let report = |recorder: &Recorder, t: f32| {
         let held = recorder.replay_held().unwrap_or_default();
         println!(
-            "t={t:.0}s  held {:.1} s, {:.1} MB; buffered {} frames, skipped {}, left to the recording {}",
+            "t={t:.0}s  held {:.1} s, {:.1} MB; buffered {} frames, skipped {}",
             held.seconds,
             held.bytes as f64 / 1e6,
             count(&recorder.replay_frames),
-            count(&recorder.replay_skipped),
-            count(&recorder.replay_yielded)
+            count(&recorder.replay_skipped)
         );
     };
     // A normal recording around the save, to show neither costs the other a frame.
     let recording = arg("--with-recording");
+    let recording_seconds = number("--recording-seconds", 10);
+    let pauses = pauses_arg();
+    let pause = |recorder: &Recorder, since: Instant| {
+        let t = since.elapsed().as_secs_f32();
+        if paused_at(&pauses, t) != recorder.paused() {
+            if recorder.paused() {
+                recorder.resume();
+                println!("recording resumed at {t:.2} s");
+            } else {
+                recorder.pause();
+                println!("recording paused at {t:.2} s");
+            }
+        }
+    };
     let (began, mut reported, mut recording_began) = (Instant::now(), 0u64, None);
     while began.elapsed() < Duration::from_secs(seconds) {
         if let CaptureState::Failed(e) = capture.state() {
@@ -399,6 +415,9 @@ pub fn replay(out: &str) -> Result<(), String> {
             recorder.start(path.into(), options);
             recording_began = Some(Instant::now());
             println!("recording started at t={:.2} s", began.elapsed().as_secs_f32());
+        }
+        if let Some(since) = recording_began {
+            pause(&recorder, since);
         }
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -433,15 +452,17 @@ pub fn replay(out: &str) -> Result<(), String> {
         println!("saved {}: {length:.2} s, {:.2} s after the press", path.display(), pressed.elapsed().as_secs_f32());
     }
     if let Some(since) = recording_began {
-        while since.elapsed() < Duration::from_secs(10) {
+        while since.elapsed() < Duration::from_secs(recording_seconds) {
+            pause(&recorder, since);
             std::thread::sleep(Duration::from_millis(2));
         }
-        println!("recording: encoder took {} frames, skipped {}", count(&recorder.written), count(&recorder.skipped));
         let (tx, rx) = std::sync::mpsc::channel();
         recorder.stop(move |r| {
             let _ = tx.send(r);
         });
         let path = rx.recv_timeout(Duration::from_secs(20)).map_err(|_| "finish timed out".to_string())??;
+        // Counted once the file is whole: the last frames are still in the encoder at the stop.
+        println!("recording: encoder took {} frames, skipped {}", count(&recorder.written), count(&recorder.skipped));
         println!("wrote {}", path.display());
     }
     report(&recorder, began.elapsed().as_secs_f32());

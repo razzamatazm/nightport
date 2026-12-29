@@ -221,10 +221,9 @@ impl App {
                 let count = |c: &std::sync::atomic::AtomicU32| c.load(std::sync::atomic::Ordering::Relaxed);
                 let held = self.recorder.replay_held().unwrap_or_default();
                 println!(
-                    "replay buffered {} frames, skipped {}, left to a recording {}; holds {:.1} s, {:.1} MB; microphone {}",
+                    "replay buffered {} frames, skipped {}; holds {:.1} s, {:.1} MB; microphone {}",
                     count(&self.recorder.replay_frames),
                     count(&self.recorder.replay_skipped),
-                    count(&self.recorder.replay_yielded),
                     held.seconds,
                     held.bytes as f64 / 1e6,
                     if self.replay_has_mic { "mixed in" } else { "not mixed in" }
