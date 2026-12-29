@@ -114,10 +114,12 @@ ten seconds long (`--recording-seconds N` changes that, and `--pause
 AT:FOR` pauses it, timed from its start; `--recording-codec h264|hevc`
 gives it a codec the buffer does not have), and prints that recording's
 frames taken and skipped. Zero skipped is the bar for the recording and
-for the buffer alike: the two share one encoder (`src/encoder.rs`).
+for the buffer alike: on the Mac the two share one encoder
+(`src/encoder.rs`). On Windows each has its own, and a second line gives the
+frames the buffer left to the recording because the hardware was behind.
 `RUST_LOG=arcade=info` prints where each clip and each recording starts on
 the capture clock, and whether a recording went on the buffer's encoder or
-one of its own. It should say the buffer's.
+one of its own. On the Mac it should say the buffer's.
 
 In the window, `--replay-on` with `--replay-save` exercises the same call
 the keys make, and `--menu-click "File>Save Replay"` the menu item:

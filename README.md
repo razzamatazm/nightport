@@ -136,8 +136,8 @@ While it is on and a session is live, the feed is encoded into memory.
 That costs:
 
 - Encoder time and some CPU for the whole session, not only while
-  recording. A recording made while the buffer is on costs no second
-  encode: see below.
+  recording. On the Mac a recording made while the buffer is on costs no
+  second encode: see below.
 - Memory: the video bitrate times the length, at most. A minute of 4K60 at
   Standard quality is about 320 MB, a minute of 1080p60 about 120 MB, and
   two minutes of 4K60 at High about 920 MB. A still picture takes far
@@ -151,16 +151,21 @@ quality or the shape starts it again; changing the length does not.
 
 A recording and the buffer are independent: either can start and stop
 without the other noticing, and pausing a recording does not pause the
-buffer. Both keep every frame at every mode. The Mac's one hardware
-encoder cannot carry two full streams of the larger pictures, so the feed
-is encoded once and the compressed frames go to both the file and the
+buffer.
+
+On Windows each has an encoder of its own. The buffer keeps every frame
+while the hardware can carry both, and gives way to the recording when it
+cannot. Its codec, quality and shape have no bearing on the recording's.
+
+On the Mac both keep every frame at every mode. Its one hardware encoder
+cannot carry two full streams of the larger pictures, so the feed is
+encoded once and the compressed frames go to both the file and the
 buffer. A recording therefore begins and resumes on a keyframe asked for
 at that frame, which the buffer gets as well, and while the buffer is on a
 recording has a keyframe every second, as the buffer does, instead of
-every two. On Windows the buffer has an encoder of its own and keeps
-every frame while the hardware can carry both.
+every two.
 
-While a recording is being written the buffer holds the recording's
+While a recording is being written on the Mac the buffer holds the recording's
 stream and no other. If the codec, the quality or the shape differ from
 the buffer's at the press (they were changed in the moment before it, and
 the buffer had not yet started again), the buffer is emptied and starts
