@@ -68,6 +68,9 @@ impl App {
             self.settings.mic_device =
                 self.devices.audio.inputs.iter().find(|d| d.name.to_lowercase().contains(&name)).map(|d| d.id.clone());
         }
+        if let Some(gain) = crate::selftest::arg("--mic-gain").and_then(|g| g.parse().ok()) {
+            self.settings.mic_gain = gain;
+        }
         if has("--1440") {
             (self.settings.width, self.settings.height, self.settings.fps) = (2560, 1440, 120.0);
         }
@@ -93,6 +96,14 @@ impl App {
         self.last_activity = Instant::now();
         ctx.request_repaint_after(Duration::from_millis(100));
         let left = at.saturating_duration_since(Instant::now());
+        let has = |flag: &str| std::env::args().any(|a| a == flag);
+        // `--mic-meter` reports what the settings panel's meter saw, and
+        // `--settings-close` shuts the panel a second before the end, which
+        // should close the microphone with it.
+        self.test_mic_peak = self.test_mic_peak.max(self.mic_level);
+        if has("--settings-close") && left < Duration::from_millis(1000) {
+            self.settings_open = false;
+        }
 
         if std::env::args().any(|a| a == "--rec") {
             let recording = self.recorder.elapsed().is_some();
@@ -122,6 +133,14 @@ impl App {
 
         if !asked && left.is_zero() {
             self.ui_shot = Some((path.clone(), at, true));
+            if has("--mic-meter") {
+                println!(
+                    "microphone {} at the end; loudest peak {:.4} ({:.0}% of the meter)",
+                    if self.mic.is_some() { "open" } else { "closed" },
+                    self.test_mic_peak,
+                    crate::audio::meter_position(self.test_mic_peak) * 100.0
+                );
+            }
             let ctx2 = ctx.clone();
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |image| {
                 let bytes: Vec<u8> = image.pixels().iter().flat_map(|c| c.to_array()).collect();

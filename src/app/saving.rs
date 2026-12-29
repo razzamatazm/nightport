@@ -89,7 +89,11 @@ impl App {
                 } else {
                     match audio::open_mic(&id, self.mic_gain.clone()) {
                         Ok((mic, s)) => {
+                            // Replaces the one the settings panel's meter may have open.
                             self.mic = Some(mic);
+                            self.mic_for = Some(id);
+                            self.mic_error = None;
+                            self.rec_has_mic = true;
                             source = Some(s);
                         }
                         Err(e) => problem = Some(e),

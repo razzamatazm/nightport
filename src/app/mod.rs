@@ -160,9 +160,20 @@ pub struct App {
     level: f32,
 
     recorder: Arc<Recorder>,
-    /// The microphone, open only while a recording wants it.
+    /// The microphone, open while a recording mixes it in or the settings
+    /// panel shows its level.
     mic: Option<audio::Mic>,
+    /// The device `mic` was opened for, or the last one that failed to open.
+    mic_for: Option<String>,
+    mic_error: Option<String>,
+    /// True while the current recording is the one holding `mic` open.
+    rec_has_mic: bool,
+    mic_level: f32,
     mic_gain: Arc<std::sync::atomic::AtomicU32>,
+    /// Microphone access, cached like `permission`.
+    mic_access: std::cell::Cell<(Permission, Instant)>,
+    /// Access was asked for from the settings panel; once is enough.
+    mic_asked: bool,
     events_tx: Sender<Event>,
     events_rx: Receiver<Event>,
     toast: Option<Toast>,
@@ -185,6 +196,8 @@ pub struct App {
     test_extra: Duration,
     /// Test hook (`--settings-scroll N`): how far down the settings panel is scrolled.
     test_scroll: Option<f32>,
+    /// Test hook (`--mic-meter`): the highest level the microphone meter reached.
+    test_mic_peak: f32,
 }
 
 impl App {
@@ -254,6 +267,12 @@ impl App {
             level: 0.0,
             recorder,
             mic: None,
+            mic_for: None,
+            mic_error: None,
+            rec_has_mic: false,
+            mic_level: 0.0,
+            mic_access: std::cell::Cell::new((capture::microphone_permission(), Instant::now())),
+            mic_asked: false,
             mic_gain: Arc::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits())),
             events_tx,
             events_rx,
@@ -271,6 +290,7 @@ impl App {
             test_step: 0,
             test_extra: Duration::ZERO,
             test_scroll: None,
+            test_mic_peak: 0.0,
         };
         if app.apply_test_args() {
             return app;
@@ -434,6 +454,14 @@ impl App {
 
         let peak = self.audio_shared.take_peak();
         self.level = peak.max(self.level * 0.85);
+        match &self.mic {
+            Some(mic) => self.mic_level = mic.take_peak().max(self.mic_level * 0.85),
+            None => self.mic_level = 0.0,
+        }
+        if self.settings_open && self.mic.is_some() {
+            // Keeps the meter moving on the idle screen, where nothing else repaints.
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
 
         if !self.ephemeral && self.settings != self.saved && self.saved_at.elapsed() > Duration::from_secs(1) {
             self.settings.save();
@@ -611,6 +639,12 @@ fn panel_frame(alpha: f32) -> egui::Frame {
         .stroke(Stroke::new(1.0, BORDER.gamma_multiply(alpha)))
         .corner_radius(CornerRadius::same(14))
         .inner_margin(egui::Margin::symmetric(10, 8))
+}
+
+/// A level meter's bar: the left `level` (0..1) of `rect`.
+fn level_bar(painter: &egui::Painter, rect: Rect, level: f32) {
+    let bar = Rect::from_min_size(rect.min, vec2(rect.width() * level.clamp(0.0, 1.0), rect.height()));
+    painter.rect_filled(bar, 1.0, TEAL);
 }
 
 fn tool(ui: &mut egui::Ui, glyph: &str, tip: &str, active: bool, tint: Color32) -> egui::Response {

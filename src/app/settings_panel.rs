@@ -4,7 +4,9 @@ use egui::{vec2, Align2, FontId, RichText, Sense};
 
 use std::path::{Path, PathBuf};
 
-use super::{fps_label, panel_frame, App, Folder, CORAL, FG, MAX_INSET_ZOOM, MUTED};
+use super::{fps_label, level_bar, panel_frame, App, Folder, CORAL, FG, MAX_INSET_ZOOM, MUTED, PANEL_2};
+use crate::audio::meter_position;
+use crate::capture::Permission;
 use crate::settings::{self, Aspect, Codec, InsetShape, LevelsMode, Quality};
 use crate::video::Scaling;
 
@@ -16,6 +18,20 @@ impl App {
         let recording = self.recorder.elapsed().is_some();
         let max_height = (ctx.content_rect().height() - 130.0).max(160.0);
         let mut choose = None;
+        // What the meter row under the microphone picker has to say.
+        let mic_access = self.mic_permission();
+        if self.settings.mic_device.is_some() && mic_access == Permission::NotDetermined && !self.mic_asked {
+            self.mic_asked = true;
+            self.ask_for_audio();
+        }
+        let mic_note = match mic_access {
+            Permission::Denied => {
+                Some("Microphone access is off. Allow Genki Arcade under\nSystem Settings › Privacy & Security › Microphone.".to_string())
+            }
+            Permission::NotDetermined => Some("Waiting for microphone access.".to_string()),
+            Permission::Granted => self.mic_error.clone(),
+        };
+        let mic_level = meter_position(self.mic_level);
         egui::Area::new(egui::Id::unique("settings"))
             .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -84.0))
             .order(egui::Order::Foreground)
@@ -171,6 +187,15 @@ impl App {
                     });
                 });
                 if s.mic_device.is_some() {
+                    row(ui, "", |ui| match &mic_note {
+                        Some(note) => drop(ui.label(RichText::new(note).size(11.5).color(CORAL))),
+                        None => {
+                            // The level after the gain below, as a recording would get it.
+                            let (track, _) = ui.allocate_exact_size(vec2(260.0, 6.0), Sense::hover());
+                            ui.painter().rect_filled(track, 1.0, PANEL_2);
+                            level_bar(ui.painter(), track, mic_level);
+                        }
+                    });
                     row(ui, "Mic level", |ui| {
                         ui.add(egui::Slider::new(&mut s.mic_gain, 0.0..=2.0).fixed_decimals(2));
                     });

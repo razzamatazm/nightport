@@ -49,7 +49,10 @@ Certificates, add "Apple Development". Check with
   Settings, Recording, Quality sets the video bitrate: Standard (15 Mbps at
   1080p60, 40 Mbps at 4K60), High at 1.5 times that, Compact at 0.6 times. The webcam inset is drawn into the
   recording where it sits on screen, and a microphone can be mixed over the
-  game sound (Settings, Audio, Microphone). Effects, picture adjustments and
+  game sound (Settings, Audio, Microphone). While the settings panel is open
+  a meter under the picker shows the microphone's level after its gain, so
+  a silent one is caught before recording; the microphone is closed again
+  when the panel closes. Effects, picture adjustments and
   mirror are not baked into recordings. Screenshots include everything.
 - Saves recordings to `~/Movies/Genki Arcade` and screenshots to
   `~/Pictures/Genki Arcade`, or to folders chosen in Settings, Folders. If a

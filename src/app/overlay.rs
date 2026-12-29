@@ -210,11 +210,11 @@ impl App {
                             if on && live {
                                 // Thin level meter under the icon: proof that sound is arriving.
                                 let r = resp.rect;
-                                let bar = Rect::from_min_size(
+                                let track = Rect::from_min_size(
                                     egui::pos2(r.left() + 8.0, r.bottom() - 5.0),
-                                    vec2((r.width() - 16.0) * self.level.clamp(0.0, 1.0), 2.0),
+                                    vec2(r.width() - 16.0, 2.0),
                                 );
-                                ui.painter().rect_filled(bar, 1.0, TEAL);
+                                level_bar(ui.painter(), track, self.level);
                             }
                             if resp.clicked() {
                                 self.settings.audio_on = !on;

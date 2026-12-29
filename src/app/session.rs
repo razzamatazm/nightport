@@ -15,6 +15,41 @@ impl App {
         now
     }
 
+    pub(super) fn mic_permission(&self) -> Permission {
+        let (cached, at) = self.mic_access.get();
+        if cached == Permission::Granted || at.elapsed() < Duration::from_millis(500) {
+            return cached;
+        }
+        let now = capture::microphone_permission();
+        self.mic_access.set((now, Instant::now()));
+        now
+    }
+
+    /// Open or close the microphone for the level meter in the settings
+    /// panel. A recording that mixes the microphone in holds it open
+    /// whatever the panel does, until the file has its last sound.
+    fn sync_mic(&mut self) {
+        if self.rec_has_mic && (self.recorder.elapsed().is_some() || self.recorder.busy()) {
+            return;
+        }
+        self.rec_has_mic = false;
+        let metered = self.settings_open && self.mic_permission() == Permission::Granted;
+        let wanted = self.settings.mic_device.clone().filter(|_| metered);
+        if wanted == self.mic_for {
+            return;
+        }
+        self.mic = None;
+        self.mic_error = None;
+        if let Some(id) = &wanted {
+            // Only the level is wanted here; the reading end is dropped.
+            match audio::open_mic(id, self.mic_gain.clone()) {
+                Ok((mic, _)) => self.mic = Some(mic),
+                Err(e) => self.mic_error = Some(e),
+            }
+        }
+        self.mic_for = wanted;
+    }
+
     // -- device resolution ---------------------------------------------------
 
     /// The capture device in use. A device the user chose is waited for when
@@ -176,15 +211,11 @@ impl App {
             }
             self.monitor_key = key;
         }
-        // The microphone stays open until the file has its last sound.
-        if self.mic.is_some() && self.recorder.elapsed().is_none() && !self.recorder.busy() {
-            self.mic = None;
-        }
+        self.sync_mic();
         self.recorder.set_levels(self.settings.levels);
         self.recorder.set_inset(self.inset_spec());
         self.mic_gain.store(self.settings.mic_gain.to_bits(), std::sync::atomic::Ordering::Relaxed);
         if let Some(reason) = self.recorder.take_failure() {
-            self.mic = None;
             self.notify(format!("Recording stopped: {reason}"), None, true);
         }
         self.audio_shared.set_volume(self.settings.volume);

@@ -257,6 +257,28 @@ impl Monitor {
 /// An open microphone. Dropping it closes the device.
 pub struct Mic {
     _stream: cpal::Stream,
+    peak: Arc<AtomicU32>,
+    gain: Arc<AtomicU32>,
+}
+
+impl Mic {
+    /// Peak level since the last call, 0..1, with the gain applied: what
+    /// a recording would be given.
+    pub fn take_peak(&self) -> f32 {
+        let peak = f32::from_bits(self.peak.swap(0, Ordering::Relaxed));
+        (peak * f32::from_bits(self.gain.load(Ordering::Relaxed))).clamp(0.0, 1.0)
+    }
+}
+
+/// Where a peak sits on a meter that runs from -60 dB to full scale. A
+/// linear meter would show speech as a sliver and room noise as nothing;
+/// on this one a live microphone always shows something and only digital
+/// silence shows an empty bar.
+pub fn meter_position(peak: f32) -> f32 {
+    if peak <= 0.0 {
+        return 0.0;
+    }
+    ((20.0 * peak.log10() + 60.0) / 60.0).clamp(0.0, 1.0)
 }
 
 /// The reading end of a microphone, handed to the recorder. It follows the
@@ -272,7 +294,8 @@ pub struct MicSource {
 /// ten milliseconds or more, so this is deeper than the monitor's buffer.
 const MIC_BUFFER_SECONDS: f64 = 0.04;
 
-/// Open a microphone for mixing into a recording. `gain` holds an `f32`.
+/// Open a microphone, for mixing into a recording or for its level alone.
+/// `gain` holds an `f32`.
 pub fn open_mic(id: &str, gain: Arc<AtomicU32>) -> Result<(Mic, MicSource), String> {
     let host = cpal::default_host();
     let input = find(&host, id).ok_or("Microphone is not connected")?;
@@ -280,21 +303,31 @@ pub fn open_mic(id: &str, gain: Arc<AtomicU32>) -> Result<(Mic, MicSource), Stri
     let in_rate = config.sample_rate() as f64;
     let channels = config.channels() as usize;
     let (mut producer, consumer) = rtrb::RingBuffer::<f32>::new(in_rate as usize * 2);
+    let peak = Arc::new(AtomicU32::new(0));
+    let loudest = peak.clone();
     let callback = move |data: &[f32], _: &cpal::InputCallbackInfo| {
+        let mut peak = 0f32;
         for frame in data.chunks_exact(channels) {
             // One voice: fold the first two channels to mono.
             let m = if channels > 1 { (frame[0] + frame[1]) * 0.5 } else { frame[0] };
+            peak = peak.max(m.abs());
+            // With nothing reading the other end (the meter alone), the
+            // ring fills and stays full.
             if producer.slots() >= 2 {
                 let _ = producer.push(m);
                 let _ = producer.push(m);
             }
+        }
+        if peak > f32::from_bits(loudest.load(Ordering::Relaxed)) {
+            loudest.store(peak.to_bits(), Ordering::Relaxed);
         }
     };
     let stream = input
         .build_input_stream(open_config(&config, false), callback, |e| log::warn!("microphone: {e}"), None)
         .map_err(|e| format!("Microphone: {e}"))?;
     stream.play().map_err(|e| e.to_string())?;
-    Ok((Mic { _stream: stream }, MicSource { pending: Some(consumer), resampler: None, in_rate, gain }))
+    let mic = Mic { _stream: stream, peak, gain: gain.clone() };
+    Ok((mic, MicSource { pending: Some(consumer), resampler: None, in_rate, gain }))
 }
 
 impl MicSource {
@@ -560,6 +593,16 @@ mod tests {
         let hz = crossings / (tail.len() as f64 / out_rate);
         assert!((hz - tone * drift).abs() < 3.0, "pitch {hz}");
         assert!(tail.iter().all(|s| s.abs() <= 1.01));
+    }
+
+    #[test]
+    fn the_meter_runs_from_minus_sixty_decibels() {
+        assert_eq!(meter_position(0.0), 0.0);
+        assert_eq!(meter_position(0.0005), 0.0);
+        assert!((meter_position(0.001) - 0.0).abs() < 1e-4);
+        assert!((meter_position(0.0316) - 0.5).abs() < 0.01);
+        assert_eq!(meter_position(1.0), 1.0);
+        assert_eq!(meter_position(4.0), 1.0);
     }
 
     const RATE: f64 = 48_000.0;

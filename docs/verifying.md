@@ -34,7 +34,10 @@ printed as `saved PATH`, and each notice the window shows as `notice: TEXT`.
 | `--pip` | Webcam inset on. Needed to test the inset in recordings. |
 | `--circle`, `--square` | Inset outline. `--circle` also zooms 2.2x off-centre. |
 | `--ultrawide` | Shape set to 21:9. |
-| `--mic NAME` | Mix a microphone into the recording. |
+| `--mic NAME` | Select a microphone: mixed into the recording, and metered while the settings panel is open. |
+| `--mic-gain X` | The Mic level setting. |
+| `--mic-meter` | Print whether the microphone is open at the end, and the loudest level its meter showed. |
+| `--settings-close` | Close the settings panel a second before the end. The meter's microphone should close with it. |
 | `--h264`, `--hevc` | Force the recording codec (the Codec setting). |
 | `--quality compact`, `--quality high` | The Quality setting. |
 | `--rec-dir PATH`, `--shot-dir PATH` | The two folder settings. Ignored, as in any test run, unless `--use-folders` is given. |
@@ -72,6 +75,18 @@ counts between runs.
 
 In zsh, pass flags as separate words. A variable holding several
 (`$args`) is passed as one word and silently ignored.
+
+To test the microphone meter against a known level, play a tone into a
+loopback device (BlackHole here) and pick that device as the microphone:
+
+    ffmpeg -re -f lavfi -i "sine=frequency=440:sample_rate=48000,volume=0.8" -ac 2 \
+        -f audiotoolbox -audio_device_index N - &
+    target/release/arcade --ui-shot /tmp/m.png --settings --idle --mic blackhole --mic-gain 2 --mic-meter
+
+`ffmpeg -f lavfi -i sine -f audiotoolbox -list_devices true -` lists the
+device numbers. That tone read 0.0354, 0.0707 and 0.1414 at gains of 0.5, 1
+and 2. The microphone indicator in the menu bar cannot be read from a test:
+`--mic-meter` reports that the app closed its stream, not what macOS shows.
 
 ## Permissions
 
