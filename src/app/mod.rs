@@ -425,6 +425,7 @@ impl App {
                 Command::Screenshot if self.main_active.is_some() => self.take_screenshot(ctx),
                 Command::Record if self.main_active.is_some() => self.toggle_recording(ctx),
                 Command::Screenshot | Command::Record => {}
+                Command::Pause => self.toggle_pause(),
                 Command::ShowRecordings => saving::show_recordings(self.settings.recordings_dir.as_deref()),
                 Command::Fullscreen => self.toggle_fullscreen(ctx),
                 Command::FullscreenOn(display) => self.settings.fullscreen_display = display,
@@ -443,6 +444,7 @@ impl App {
             // Stopping is always possible; starting waits for a picture and
             // for the last file to finish saving.
             can_record: session && (recording || (self.main_src.size().is_some() && !self.recorder.busy())),
+            paused: self.recorder.paused(),
             fullscreen: self.fullscreen,
             fullscreen_display: self.settings.fullscreen_display.clone(),
             stats: self.settings.show_stats,

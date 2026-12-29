@@ -121,6 +121,7 @@ pressed with Cmd held does nothing unless it is listed here.
 | Ctrl-Cmd-F | Enter or exit full screen |
 | Cmd-S | Take a screenshot |
 | Cmd-R | Start or stop recording |
+| Cmd-K | Pause or resume the recording |
 | Cmd-I | Stats overlay |
 | Cmd-W, Cmd-Q | Close the window and quit, finishing any recording first |
 
