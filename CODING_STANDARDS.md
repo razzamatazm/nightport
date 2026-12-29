@@ -39,6 +39,12 @@ encoder's load, or to what runs on its output thread (`Feed::open`'s
 callback, `Track::offer`), needs the frame counts above with the buffer on
 and a recording running, and neither may skip a frame.
 
+Nothing on the capture queue waits for the encoder. It makes its caller
+wait once it holds fourteen frames, so frames go to it through the feed's
+own queue and thread (`Feed::encode`), and an encoder is opened on a
+thread of its own, never on the queue. An encoder is not left idle while
+it has a recording either: it falls behind when frames come again.
+
 A compressed frame leans on the one before it. A writer that misses one
 takes nothing until the next keyframe (`Gate`), and a frame handed to the
 encoder comes back later, on another thread, so what it is for goes in

@@ -478,6 +478,9 @@ struct Buffer {
     ring: Arc<Ring>,
     /// Width, height and pixel format of the frames it was opened for.
     size: (usize, usize, u32),
+    /// The sound's format was known when it opened. If not, it has no
+    /// sound track, and starts again once the format is known.
+    knew_sound: bool,
 }
 
 impl Drop for Buffer {
@@ -1529,6 +1532,14 @@ impl Recorder {
             *self.replay_ring.lock() = None;
             close_later(replay.buffer.take());
         }
+        // The sound's format came after the wait for it ran out, and the
+        // buffer opened without a sound track. It starts again with one.
+        let silent = replay.buffer.as_ref().is_some_and(|buffer| !buffer.knew_sound);
+        if silent && replay.want.as_ref().is_some_and(|w| w.with_audio) && self.audio_format.lock().is_some() {
+            log::info!("replay buffer starts again: the sound's format is known now");
+            *self.replay_ring.lock() = None;
+            close_later(replay.buffer.take());
+        }
         if replay.buffer.is_some() || replay.broken {
             return;
         }
@@ -1590,7 +1601,8 @@ impl Recorder {
                 Writer::open(Output::Memory(ring.clone(), pts), feed, Role::Replay(id), audio_format, None)
             });
             log::info!("replay buffer opened in {} ms, on {on}", began.elapsed().as_millis());
-            *result.lock() = Some(opened.map(|writer| Buffer { writer, ring, size }));
+            let knew_sound = audio_format.is_some();
+            *result.lock() = Some(opened.map(|writer| Buffer { writer, ring, size, knew_sound }));
         });
         match spawned {
             Ok(_) => replay.opening = Some((slot, size)),

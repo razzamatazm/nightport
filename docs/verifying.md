@@ -146,21 +146,34 @@ The last frame of each clip against the last frame of a recording of the
 same picture: mean difference 0.000 code values at all three sizes, black
 at 0 and white at 255.
 
-A normal ten second recording with the buffer on (Length 30), and a
-replay of the whole buffer saved five seconds into it. The clip's rate is
-that of its frames across all 30 seconds, the recorded stretch included:
+A 30 second recording with the buffer on (Length 30) and a replay of the
+whole buffer saved five seconds into it, against the same recording with
+the buffer off. PS5 menu as the source. The clip's rate is that of its
+frames across all 30 seconds, the recorded stretch included:
 
-| Mode | Recording: written, skipped | Buffer over 45 s: taken, skipped | Clip |
+| Mode | Buffer on: written, skipped | Buffer off: written, skipped | Clip |
 | --- | --- | --- | --- |
-| 1080p60 | 599, 0 | 2669, 0 | 29.77 s, 60.00 fps |
-| 1080p120 (the source's rate, about 104) | 1035, 0 | 4536, 0 | 29.82 s, 104.74 fps |
-| 1440p60 (about 54 over USB) | 525, 0 | 2472, 0 | 29.67 s, 55.31 fps |
-| 1440p120 | 1200, 0 | 5321, 0 | 29.73 s, 120.00 fps |
-| 4K60 | 600, 0 | 2629, 0 | 29.72 s, 59.93 fps |
+| 1080p60 | 1793, 0 | 1780, 0 | 29.72 s, 59.87 fps |
+| 1080p120 (the source's rate, about 105) | 3099, 0 | 3194, 0 | 29.70 s, 105.39 fps |
+| 1440p60 (about 58 over USB) | 1745, 0 | 1755, 0 | 29.32 s, 58.19 fps |
+| 1440p120, twice | 3601, 0 and 3550, 0 | 3581, 0 and 3494, 0 | 29.68 s, 120.00 fps and 29.74 s, 119.93 fps |
+| 4K60, twice | 1781, 0 and 1792, 0 | 1784, 0 and 1793, 0 | 29.45 s, 58.98 fps and 29.60 s, 59.93 fps |
 
-The capture dropped no frames in any of these. In each clip the frame the
+The build before the shared encoder wrote 1791 at 4K60 and 3584 at
+1440p120 with the buffer off, in the same session. The capture dropped no
+frames in any of these. A recording with the buffer on ran 29.98 to 30.00
+s and one with it off 29.80 to 29.92 s: alone, it begins once its own
+encoder has opened, a tenth of a second after the press. In every file
+the sound spans the picture to within 0.08 s. In each clip the frame the
 recording began on is a keyframe, between the buffer's own once a second,
 and the recording's file opens on that same frame.
+
+These were taken on a Mac that was busy with other things (load average
+12 to 17 on ten cores), and it shows: a run in five has a few gaps of two
+or three frame times where the capture delivered late, in this build and
+the one before alike. Count skipped frames, which are the encoder's, and
+compare against the other build in the same session before blaming a gap
+on a change.
 
 The recording and the buffer keep every frame because the feed is encoded
 once for both. Before that each had an encoder session of its own, and the
@@ -170,12 +183,29 @@ taking every frame, a 4K60 recording skipped 100 of 530 frames, 1440p120
 session to favour speed, or giving the two different codecs, changed
 nothing. A recording that asks for a different stream from the buffer's
 gets an encoder of its own and the buffer starts again on it (see the
-README); the log says so.
+README); the log says so. With the buffer on HEVC and `--recording-codec
+h264` at 4K60 the log read "replay buffer starts again: the recording asks
+for a different stream", the clip saved during the recording was H.264,
+and the buffer started again on HEVC when the recording stopped. That
+recording skipped 24 of 586 frames: H.264 does not keep up at 4K60, which
+is why Auto picks HEVC there.
 
 The encoder holds one to four frames when it keeps pace and up to ten in
-its first second, at 4K60 and at 1440p120. A frame is skipped when it holds
-sixteen (`BEHIND` in `src/encoder.rs`); at six, a buffer lost four to
-seven frames in its first second.
+its first second. A busy picture costs it more than a frame's time for a
+second or two (10 ms for one frame in two at 1440p120 on the PS5 menu),
+and it then falls a dozen frames behind and works them off. It takes
+fourteen and makes its caller wait for room, so the feed keeps a queue of
+its own in front of it and skips only when 0.4 s of frames are waiting
+(`BEHIND_SECONDS` in `src/encoder.rs`). Skipping at twelve frames lost 5
+to 21 frames in 30 seconds of 1440p120 where the build before lost none,
+and letting the capture queue wait on the encoder lost one frame in eight
+and up to 0.8 s of sound for a second at a time. With the feeding thread
+held up for a third of a second on purpose, 43 frames waited at 1440p120
+and none were skipped.
+
+An encoder left idle falls behind for a second when frames come again.
+That is why a paused recording with the buffer off still feeds its
+encoder, on frames that go nowhere.
 
 `cargo test --release -- --ignored --nocapture
 one_encoder_feeds_a_recording_and_the_replay_buffer` runs the same
@@ -184,10 +214,20 @@ arrangement with no card: twelve seconds of 4K60 noise, a recording from
 the frames in both files and checks the recording plays straight through
 its pause.
 
+Thirty seconds of the buffer alone, no recording, against the build
+before the shared encoder (user plus system CPU, and the most memory
+held):
+
+| Mode | This build | Before |
+| --- | --- | --- |
+| 4K60 | 8.67 and 8.60 s, 249 and 252 MB | 8.98 and 9.22 s, 256 and 239 MB |
+| 1440p120 | 11.11 and 11.06 s, 293 and 220 MB | 10.86 and 10.96 s, 194 and 255 MB |
+
 With the setting off no second encoder is opened (the log shows only the
-recorder's warm-up), and a 14 second 4K window run with a recording used
-4.64 and 4.66 s of CPU against 4.63 and 4.61 s for the build before the
-buffer existed. With the buffer on the same run used 5.30 s.
+recorder's warm-up). The window figures here are from before the shared
+encoder: a 14 second 4K window run with a recording used 4.64 and 4.66 s
+of CPU against 4.63 and 4.61 s for the build before the buffer existed,
+and 5.30 s with the buffer on.
 
 ### Memory
 
@@ -229,6 +269,8 @@ track that starts late is padded rather than moved.
 | 1440p120, last 15 s and all | 80.97 ms | 81.02, 80.99 ms |
 | 4K60, the same | 78.21 ms | 78.20, 78.18 ms |
 | 4K60, last 5 s and all, with the picture and the sound in writers of their own | 71.75 ms | 71.66, 71.72 ms |
+| The same on the shared encoder with its queue, twice | 4.80 and 2.81 ms | 4.75, 4.35 and 2.85, 2.91 ms |
+| 1440p120, the same, twice | 3.66 and 96.70 ms | 3.50, 3.77 and 96.62, 97.10 ms |
 | Window, 1080p120, five clips of 15 to 60 s | 23.55 ms | 23.72 to 23.73 ms |
 
 The buffer keeps its picture and its sound in two writers, because one
@@ -240,6 +282,26 @@ written in the first fragment of each (`sound_ahead` in `src/replay.rs`).
 Read back through AVFoundation alone, each track of a scratch file counts
 from zero and the sound lands up to 20 ms from the picture; with the final
 file's time scale left at 600 it lands up to 1.7 ms early.
+
+Compare a recording with its own clips, never with another run. A
+recording made with the buffer off, under the same clicks seconds later,
+read 5.5 to 7.9 ms from the one made with it on, earlier in three pairs
+and later in the fourth: each run opens the microphone afresh, and its
+blocks are 5.3 ms long.
+
+A paused recording with the buffer on, 4K60, fifteen runs: the sound cut
+matched the picture cut to 0.2 ms in twelve, read 0.5 and 1.5 ms off in
+two, and one run lost frames at the join. The clip saved after the resume
+plays straight through the paused stretch, clicks 100 ms apart.
+
+A buffer once opened with no sound track for good: its wait for the
+sound's format ran from when the setting was switched on, before the
+device opens, and a 4K picture could then arrive after the wait and before
+the first sound. Two clips in about twenty paused 4K60 runs came out
+silent that way. The wait now runs from the first frame, and a buffer
+that still opens without sound starts again when the format arrives. It
+did not happen again in 22 runs, which at that rate is suggestive and not
+proof.
 
 A clip that begins where the buffer began is missing its first click:
 that is the microphone's resampler filling, as at the start of a
