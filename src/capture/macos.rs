@@ -341,6 +341,12 @@ fn modes_of(device: &AVCaptureDevice) -> Vec<VideoMode> {
     modes
 }
 
+/// The physical device an audio device is part of. Not asked on macOS,
+/// where a card's sound is found by its name.
+pub fn unit_of_sound(_id: &str) -> Option<String> {
+    None
+}
+
 pub fn video_devices() -> Vec<VideoDevice> {
     // SAFETY: read-only queries on devices returned by discovery.
     autoreleasepool(|_| unsafe {
@@ -354,6 +360,7 @@ pub fn video_devices() -> Vec<VideoDevice> {
             .map(|d| VideoDevice {
                 id: d.uniqueID().to_string(),
                 name: d.localizedName().to_string(),
+                unit: None,
                 modes: modes_of(&d),
             })
             .collect()

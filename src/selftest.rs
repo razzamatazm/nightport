@@ -251,7 +251,7 @@ pub fn record(out: &str) -> Result<(), String> {
     let devices = capture::video_devices();
     let dev = devices.iter().find(|d| d.name.to_lowercase().contains("shadowcast")).ok_or("device not found")?;
     let (mode, _) = mode_arg(dev)?;
-    let audio = crate::audio::devices().input_named(&dev.name).cloned();
+    let audio = crate::audio::devices().input_of(dev).cloned();
     println!(
         "recording {}x{} @{:.0} {}  audio: {}",
         mode.width,
@@ -345,7 +345,7 @@ pub fn replay(out: &str) -> Result<(), String> {
     let devices = capture::video_devices();
     let dev = devices.iter().find(|d| d.name.to_lowercase().contains("shadowcast")).ok_or("device not found")?;
     let (mode, _) = mode_arg(dev)?;
-    let audio = crate::audio::devices().input_named(&dev.name).cloned();
+    let audio = crate::audio::devices().input_of(dev).cloned();
     let number = |name: &str, default: u64| arg(name).and_then(|s| s.parse().ok()).unwrap_or(default);
     let (seconds, buffer) = (number("--seconds", 12), number("--buffer", u64::from(crate::replay::LENGTHS[2])) as u32);
     println!(

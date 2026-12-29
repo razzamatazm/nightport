@@ -144,7 +144,7 @@ impl App {
                 let n = d.name.to_lowercase();
                 n.contains("shadowcast") || n.contains("genki")
             })
-            .or_else(|| list.iter().find(|d| is_capture_card(&d.name)))
+            .or_else(|| list.iter().find(|d| d.is_card()))
             .or_else(|| list.iter().find(|d| !is_virtual(&d.name)))
             .or_else(|| list.first())
     }
@@ -166,8 +166,8 @@ impl App {
         (w, h, fps)
     }
 
-    /// Audio input to monitor. Follows the capture device by name unless the
-    /// user chose one. Never falls back to a microphone: that would feed the
+    /// Audio input to monitor. Follows the capture device unless the user
+    /// chose one. Never falls back to a microphone: that would feed the
     /// room back through the speakers.
     pub(super) fn audio_input(&self) -> Option<&AudioDevice> {
         let inputs = &self.devices.audio.inputs;
@@ -176,8 +176,7 @@ impl App {
         }
         // Only a capture card's own sound is followed. A webcam picked as
         // the picture would otherwise bring its microphone with it.
-        let name = &self.main_device().filter(|d| is_capture_card(&d.name))?.name;
-        self.devices.audio.input_named(name)
+        self.devices.audio.input_of(self.main_device().filter(|d| d.is_card())?)
     }
 
     pub(super) fn desired_main(&self) -> Option<StartRequest> {
@@ -203,7 +202,7 @@ impl App {
                 return Some(d);
             }
         }
-        others().find(|d| !is_virtual(&d.name) && !is_capture_card(&d.name)).or_else(|| others().next())
+        others().find(|d| !is_virtual(&d.name) && !d.is_card()).or_else(|| others().next())
     }
 
     pub(super) fn desired_pip(&self) -> Option<StartRequest> {

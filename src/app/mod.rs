@@ -11,9 +11,7 @@ use egui_phosphor::regular as icon;
 use parking_lot::Mutex;
 
 use crate::audio::{self, AudioDevice, AudioDevices, Monitor};
-use crate::capture::{
-    self, is_capture_card, Capture, CaptureState, ColorMatrix, Permission, StartRequest, VideoDevice,
-};
+use crate::capture::{self, Capture, CaptureState, ColorMatrix, Permission, StartRequest, VideoDevice};
 use crate::inset::InsetSpec;
 use crate::record::{self, Recorder};
 use crate::settings::{self, Aspect, InsetShape, LevelsMode, Settings};
@@ -337,7 +335,7 @@ impl App {
         if app.settings.auto_start && app.camera_permission() == Permission::Granted {
             let explicit = app.settings.video_device.is_some();
             if let Some(dev) = app.main_device() {
-                if explicit || is_capture_card(&dev.name) {
+                if explicit || dev.is_card() {
                     app.want_running = true;
                     app.ask_for_audio();
                 }

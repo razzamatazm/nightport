@@ -556,6 +556,41 @@ apart; the flash and click test above shows that the recorder adds none.
 Sound in a replay clip against a recording of the same moment, by
 correlation: within 20 samples (0.4 ms).
 
+## Other capture cards
+
+Only the ShadowCast 3 has been run. What differs in others, and how far it
+has been checked:
+
+- **Being taken for a card.** `capture::is_capture_card` goes by the name,
+  and by the USB maker for MacroSilicon chips, which are in most cards sold
+  without a well-known name. A card taken for a webcam gets no sound, does
+  not start by itself, and has its MJPEG read as full-range BT.601. The names
+  tested are ones their owners reported, not cards we had.
+- **Its sound.** On Windows the sound input is the one in the same container
+  as the picture, and only failing that the one with the same name. Many
+  cards name the two parts differently. `a_cards_picture_and_sound_are_one_unit`
+  checks the lookup on any device this computer has ever had connected; it
+  passes on a ShadowCast 3. On the Mac the name is all that is used.
+- **MJPEG without restart markers.** One such frame cannot be shared between
+  cores, so on Windows several are decoded side by side.
+  `rate_of_jpegs` prints the rate. On a Ryzen 7 5800X, with frames made by
+  ffmpeg, against one at a time (`RAYON_NUM_THREADS=1`):
+
+  | Frame | One at a time | Side by side |
+  | --- | --- | --- |
+  | 1080p, 273 KB | 245 fps | 695 fps |
+  | 1440p, 447 KB | 143 fps | 403 fps |
+  | 4K, 907 KB | 67 fps | 189 fps |
+
+  `recording_beside_jpegs` runs the same at 60 a second with a recorder's
+  conversion beside it. With 4K frames of 2.1 MB none of 600 was lost, on 16
+  threads or on 4, and the conversion took 1.8 ms, 8.4 at worst. The decoding
+  has threads of its own for this: on the shared ones, a conversion could
+  wait 50 ms for a whole frame to be decoded.
+
+- **Colour.** Cards differ in what they put in their MJPEG. Settings, Levels
+  overrides the range.
+
 ## Measuring latency
 
 `--latency` times a flash from this Mac's screen through the card and back

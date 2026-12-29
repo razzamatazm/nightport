@@ -12,12 +12,16 @@ use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
+use crate::capture::{self, VideoDevice};
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioDevice {
     /// CoreAudio UID, which is the same string AVFoundation uses for the
     /// device, or the endpoint id on Windows.
     pub id: String,
     pub name: String,
+    /// The physical device this is a part of. See `VideoDevice::unit`.
+    pub unit: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -29,17 +33,28 @@ pub struct AudioDevices {
 }
 
 impl AudioDevices {
-    /// The input that carries a capture device's sound, found by the
-    /// device's name. Windows puts its own words round that: "HD (ShadowCast 3)".
-    pub fn input_named(&self, name: &str) -> Option<&AudioDevice> {
-        self.inputs.iter().find(|d| d.name == name).or_else(|| {
-            let lower = name.to_lowercase();
-            self.inputs.iter().find(|d| {
-                let n = d.name.to_lowercase();
-                n.contains(&lower) || lower.contains(&n)
-            })
-        })
+    /// The input that carries a capture device's sound: one that is part of
+    /// the same physical device, or else one that shares its name. Many cards
+    /// name the two parts differently, "USB Video" and "USB Digital Audio".
+    pub fn input_of(&self, video: &VideoDevice) -> Option<&AudioDevice> {
+        let together: Vec<_> = self.inputs.iter().filter(|d| d.unit.is_some() && d.unit == video.unit).collect();
+        // An input known to be part of something else is not this card's, whatever its name: it can
+        // be a webcam's microphone.
+        let unknown: Vec<_> = self.inputs.iter().filter(|d| d.unit.is_none() || video.unit.is_none()).collect();
+        // A card can have a line input too, so the name still counts among its own.
+        named(&together, &video.name).or_else(|| together.first().copied()).or_else(|| named(&unknown, &video.name))
     }
+}
+
+/// The input called `name`, or whose name holds it or is held in it.
+/// Windows puts its own words round a device's name: "HD (ShadowCast 3)".
+fn named<'a>(inputs: &[&'a AudioDevice], name: &str) -> Option<&'a AudioDevice> {
+    let lower = name.to_lowercase();
+    let near = |d: &&&AudioDevice| {
+        let n = d.name.to_lowercase();
+        n.contains(&lower) || lower.contains(&n)
+    };
+    inputs.iter().find(|d| d.name == name).or_else(|| inputs.iter().find(near)).copied()
 }
 
 pub fn devices() -> AudioDevices {
@@ -55,7 +70,8 @@ pub fn devices() -> AudioDevices {
         let (Ok(id), Ok(desc)) = (d.id(), d.description()) else {
             continue;
         };
-        let dev = AudioDevice { id: id.id().to_string(), name: desc.name().to_string() };
+        let id = id.id().to_string();
+        let dev = AudioDevice { unit: capture::unit_of_sound(&id), name: desc.name().to_string(), id };
         if d.supports_input() {
             out.inputs.push(dev.clone());
         }
@@ -715,5 +731,41 @@ mod tests {
         starve(&mut r);
         assert!(!run_clean(&mut producer, &mut r, DECAY_SECONDS + 1.0));
         assert_eq!(r.target, START);
+    }
+
+    fn input(name: &str, unit: Option<&str>) -> AudioDevice {
+        AudioDevice { id: name.into(), name: name.into(), unit: unit.map(String::from) }
+    }
+
+    fn sound_of(name: &str, unit: Option<&str>, inputs: Vec<AudioDevice>) -> Option<String> {
+        let video = VideoDevice { id: "v".into(), name: name.into(), unit: unit.map(String::from), modes: Vec::new() };
+        AudioDevices { inputs, ..Default::default() }.input_of(&video).map(|d| d.name.clone())
+    }
+
+    #[test]
+    fn a_cards_sound_is_found_by_the_device_it_is_part_of() {
+        let inputs = || {
+            vec![
+                input("Microphone (USB Video Mic)", Some("webcam")),
+                input("Line (Card)", Some("card")),
+                input("HDMI (Card Pro)", Some("card")),
+                input("Digital Audio Interface (USB Digital Audio)", Some("stick")),
+            ]
+        };
+        let found = |name, unit| sound_of(name, unit, inputs());
+        assert_eq!(found("USB Video", Some("stick")).unwrap(), "Digital Audio Interface (USB Digital Audio)");
+        // Of a card's own inputs, the one with its name.
+        assert_eq!(found("Card Pro", Some("card")).unwrap(), "HDMI (Card Pro)");
+        assert_eq!(found("Something", Some("card")).unwrap(), "Line (Card)");
+        // A card with no sound input of its own does not get the webcam's.
+        assert_eq!(found("USB Video", Some("silent")), None);
+    }
+
+    #[test]
+    fn a_name_will_do_when_the_device_is_not_known() {
+        let inputs = || vec![input("Microphone (Webcam)", None), input("HD (ShadowCast 3)", None)];
+        assert_eq!(sound_of("ShadowCast 3", None, inputs()).unwrap(), "HD (ShadowCast 3)");
+        assert_eq!(sound_of("ShadowCast 3", Some("card"), inputs()).unwrap(), "HD (ShadowCast 3)");
+        assert_eq!(sound_of("USB Video", None, inputs()), None);
     }
 }

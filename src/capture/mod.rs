@@ -20,13 +20,47 @@ mod windows;
 #[cfg(windows)]
 pub use windows::*;
 
-const CAPTURE_CARD_HINTS: [&str; 9] =
-    ["shadowcast", "genki", "elgato", "avermedia", "cam link", "capture", "hdmi", "mirabox", "razer ripsaw"];
+/// Found in the names that capture cards give themselves.
+const CARD_NAMES: [&str; 14] = [
+    "shadowcast",
+    "genki",
+    "elgato",
+    "avermedia",
+    "cam link",
+    "capture",
+    "hdmi",
+    "mirabox",
+    "ripsaw",
+    "live gamer",
+    "nzxt signal",
+    "evga xr1",
+    "usb3 video",
+    "usb3.0 video",
+];
 
-/// True when a device's name reads like a capture card rather than a camera.
-pub fn is_capture_card(name: &str) -> bool {
-    let n = name.to_lowercase();
-    CAPTURE_CARD_HINTS.iter().any(|h| n.contains(h))
+/// Webcams from makers of capture cards.
+const WEBCAM_NAMES: [&str; 3] = ["facecam", "webcam", "live streamer cam"];
+
+/// USB makers whose video devices are all capture chips. MacroSilicon's are
+/// inside most cards sold without a well-known name, and those call
+/// themselves anything. The larger makers sell webcams as well.
+const CARD_MAKERS: [&str; 2] = ["534d", "345f"];
+
+/// True when a device is a capture card, as far as its name and id tell,
+/// rather than a camera.
+pub fn is_capture_card(name: &str, id: &str) -> bool {
+    let (name, id) = (name.to_lowercase(), id.to_lowercase());
+    // Windows writes the maker as "vid_534d"; macOS ends its id with maker and product, "0x1420000534d2109".
+    let maker = match id.split_once("vid_") {
+        Some((_, rest)) => rest.get(..4),
+        None if id.starts_with("0x") => id.len().checked_sub(8).and_then(|at| id.get(at..at + 4)),
+        None => None,
+    };
+    if maker.is_some_and(|m| CARD_MAKERS.contains(&m)) {
+        return true;
+    }
+    // Not to be confused with "USB Video Device", which is what Windows calls a webcam.
+    name == "usb video" || CARD_NAMES.iter().any(|h| name.contains(h)) && !WEBCAM_NAMES.iter().any(|h| name.contains(h))
 }
 
 /// Four-character code, as the device reports it.
@@ -141,10 +175,17 @@ impl VideoMode {
 pub struct VideoDevice {
     pub id: String,
     pub name: String,
+    /// The physical device this is a part of, where the system says. A
+    /// card's sound input is another part of the same one.
+    pub unit: Option<String>,
     pub modes: Vec<VideoMode>,
 }
 
 impl VideoDevice {
+    pub fn is_card(&self) -> bool {
+        is_capture_card(&self.name, &self.id)
+    }
+
     /// Distinct resolutions, largest first.
     pub fn resolutions(&self) -> Vec<(u32, u32)> {
         let mut v: Vec<(u32, u32)> = self.modes.iter().map(|m| (m.width, m.height)).collect();
@@ -487,6 +528,7 @@ mod tests {
         VideoDevice {
             id: "card".into(),
             name: "Card".into(),
+            unit: None,
             modes: vec![
                 mode(1280, 720, 120.0, b"yuvs", false, 0),
                 mode(1280, 720, 60.0, b"yuvs", false, 0),
@@ -500,6 +542,38 @@ mod tests {
                 mode(3840, 2160, 60.0, b"420v", true, 6),
                 mode(3840, 2160, 30.0, b"420v", true, 6),
             ],
+        }
+    }
+
+    #[test]
+    fn capture_cards_are_told_from_webcams() {
+        let stick = r"\\?\usb#vid_534d&pid_2109&mi_00#7&1&0&0000#{e5323777-f976-4f5b-9b55-b94699c46e44}\global";
+        let webcam = r"\\?\usb#vid_046d&pid_0825&mi_00#7&1&0&0000#{e5323777-f976-4f5b-9b55-b94699c46e44}\global";
+        for (name, id) in [
+            ("ShadowCast 3", ""),
+            ("USB Video", webcam),
+            ("USB3. 0 capture", ""),
+            ("C1-2 USB3 Video", ""),
+            ("Game Capture HD60 X", ""),
+            ("Elgato 4K X", ""),
+            ("Cam Link 4K", ""),
+            ("Live Gamer Ultra-Video", ""),
+            ("Razer Ripsaw HD HDMI", ""),
+            ("Anything", stick),
+            ("Anything", "0x1420000534d2109"),
+        ] {
+            assert!(is_capture_card(name, id), "{name} {id}");
+        }
+        for (name, id) in [
+            ("USB Video Device", webcam),
+            ("Elgato Facecam MK.2", ""),
+            ("AVerMedia Live Streamer CAM 313", ""),
+            ("Razer Kiyo Pro", ""),
+            ("FaceTime HD Camera", "0x8020000005ac8514"),
+            ("Camera", "0x534d"),
+            ("Camera", ""),
+        ] {
+            assert!(!is_capture_card(name, id), "{name} {id}");
         }
     }
 

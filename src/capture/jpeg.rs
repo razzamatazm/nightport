@@ -248,6 +248,12 @@ impl Decoder {
         Ok(header)
     }
 
+    /// Whether a frame has restart markers, which let `decode` share it out
+    /// between cores. `None` if it cannot be read.
+    pub fn divides(&self, data: &[u8]) -> Option<bool> {
+        self.header(data).ok().map(|h| h.restart != 0)
+    }
+
     /// Decode a frame that must be `width` by `height` into `out` as Y0 Cb
     /// Y1 Cr, `width * 2` bytes a row. Code values are not rescaled.
     pub fn decode(&self, data: &[u8], width: usize, height: usize, out: &mut Vec<u8>) -> Result<(), &'static str> {
@@ -627,7 +633,9 @@ mod tests {
     fn strips_give_what_one_pass_gives() {
         let (_, jpeg, _) = CASES[0];
         let decoder = Decoder::new();
-        assert!(decoder.header(jpeg).unwrap().restart > 0);
+        assert_eq!(decoder.divides(jpeg), Some(true));
+        assert_eq!(decoder.divides(CASES[1].1), Some(false));
+        assert_eq!(decoder.divides(&jpeg[..20]), None);
         let decode = |threads: usize| {
             let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
             let mut out = Vec::new();

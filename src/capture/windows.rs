@@ -16,6 +16,13 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use windows::core::{GUID, HSTRING, PCWSTR, PWSTR};
+use windows::Win32::Devices::DeviceAndDriverInstallation::{
+    CM_Get_DevNode_PropertyW, CM_Get_Device_Interface_PropertyW, CM_Locate_DevNodeW, CM_LOCATE_DEVNODE_PHANTOM,
+    CR_SUCCESS,
+};
+use windows::Win32::Devices::Properties::{
+    DEVPKEY_Device_ContainerId, DEVPKEY_Device_InstanceId, DEVPROPTYPE, DEVPROP_TYPE_GUID, DEVPROP_TYPE_STRING,
+};
 use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, E_ACCESSDENIED, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
     IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
@@ -433,7 +440,54 @@ pub fn video_devices() -> Vec<VideoDevice> {
     };
     // A device back from being unplugged can offer other modes, on a slower port for one.
     MODES.lock().retain(|id, _| found.iter().any(|d| d.id == *id));
-    found.iter().map(|d| VideoDevice { id: d.id.clone(), name: d.name.clone(), modes: modes_of(d) }).collect()
+    let device = |d: &Found| VideoDevice {
+        id: d.id.clone(),
+        name: d.name.clone(),
+        unit: instance_of(&d.id).and_then(|i| unit_of(&i)),
+        modes: modes_of(d),
+    };
+    found.iter().map(device).collect()
+}
+
+/// The device instance behind a camera's symbolic link.
+fn instance_of(link: &str) -> Option<String> {
+    let mut text = [0u16; 400];
+    let (mut kind, mut bytes) = (DEVPROPTYPE::default(), size_of_val(&text) as u32);
+    // SAFETY: the buffer is as long as `bytes` says, and the link outlives the call.
+    let result = unsafe {
+        let link = HSTRING::from(link);
+        let out = Some(text.as_mut_ptr().cast());
+        CM_Get_Device_Interface_PropertyW(&link, &DEVPKEY_Device_InstanceId, &mut kind, out, &mut bytes, 0)
+    };
+    let text = String::from_utf16_lossy(text.get(..bytes as usize / 2)?);
+    (result == CR_SUCCESS && kind == DEVPROP_TYPE_STRING).then(|| text.trim_end_matches('\0').to_string())
+}
+
+/// The physical device that an instance is a part of: what Windows calls its
+/// container, which every function of one USB device shares.
+fn unit_of(instance: &str) -> Option<String> {
+    /// Stands for the computer itself, with all that is built into it.
+    const COMPUTER: GUID = GUID::from_u128(0x00000000_0000_0000_ffff_ffffffffffff);
+    let mut container = GUID::zeroed();
+    let (mut kind, mut bytes) = (DEVPROPTYPE::default(), size_of::<GUID>() as u32);
+    // SAFETY: the value goes into a GUID, whose size the call is told, and the strings outlive
+    // the calls. A device just unplugged is still found, and still has its container.
+    let result = unsafe {
+        let mut node = 0;
+        let found = CM_Locate_DevNodeW(&mut node, &HSTRING::from(instance), CM_LOCATE_DEVNODE_PHANTOM);
+        if found != CR_SUCCESS {
+            return None;
+        }
+        let out = Some((&raw mut container).cast());
+        CM_Get_DevNode_PropertyW(node, &DEVPKEY_Device_ContainerId, &mut kind, out, &mut bytes, 0)
+    };
+    let known = result == CR_SUCCESS && kind == DEVPROP_TYPE_GUID;
+    (known && container != COMPUTER && container != GUID::zeroed()).then(|| format!("{container:?}"))
+}
+
+/// The physical device an audio device is part of, by its endpoint id.
+pub fn unit_of_sound(id: &str) -> Option<String> {
+    unit_of(&format!("SWD\\MMDEVAPI\\{id}"))
 }
 
 /// Raw media types, for diagnosing what a device really offers.
@@ -668,7 +722,7 @@ pub(super) fn open(
         let _ = unsafe { source.Shutdown() };
         return Err("Device modes changed; pick the resolution again".into());
     }
-    let format = Format::of(&kind, &req.mode, is_capture_card(&device.name));
+    let format = Format::of(&kind, &req.mode, is_capture_card(&device.name, &device.id));
 
     let stopping = Arc::new(AtomicBool::new(false));
     let (arrivals, waiting) = sync_channel::<Arrival>(WAITING);
@@ -765,42 +819,36 @@ fn with_bytes<R>(sample: &IMFSample, f: impl FnOnce(&[u8]) -> R) -> windows::cor
     }
 }
 
-/// Turn arrivals into frames and hand them out, until there are no more.
-fn deliver(format: Format, waiting: Receiver<Arrival>, slot: &FrameSlot, tap: Option<&dyn SampleTap>) {
-    raise_priority();
-    let decoder = Decoder::new();
-    let pool = Pool::default();
-    let layout = format.layout.unwrap_or(PixelLayout::Yuyv);
-    let planes = planes_of(layout, format.width, format.height);
-    let mut begun = false;
-    for Arrival { sample, time, at } in waiting {
-        let mut pixels = Pixels::take(&pool);
-        let filled = with_bytes(&sample, |bytes| {
-            if format.layout.is_none() {
-                decoder.decode(bytes, format.width, format.height, &mut pixels)
-            } else if copy_picture(bytes, format.stride, &planes, &mut pixels) {
-                Ok(())
-            } else {
-                Err("frame cut short")
-            }
-        });
-        // Give the device its buffer back before anything else.
-        drop(sample);
-        match filled {
-            Ok(Ok(())) => begun = true,
+/// Where finished frames go.
+struct Output<'a> {
+    format: Format,
+    slot: &'a FrameSlot,
+    tap: Option<&'a dyn SampleTap>,
+    begun: AtomicBool,
+}
+
+/// A frame's pixels, or why there are none.
+type Filled = Result<Pixels, String>;
+
+impl Output<'_> {
+    fn hand_out(&self, filled: Filled, time: Ticks, at: Instant) {
+        let pixels = match filled {
+            Ok(pixels) => pixels,
             // Devices send a few empty or partial frames as they start.
-            bad => {
-                if begun {
-                    slot.dropped();
+            Err(e) => {
+                if self.begun.load(Ordering::Relaxed) {
+                    self.slot.dropped();
                 }
-                log::debug!("frame skipped: {bad:?}");
-                continue;
+                log::debug!("frame skipped: {e}");
+                return;
             }
-        }
+        };
+        self.begun.store(true, Ordering::Relaxed);
+        let format = &self.format;
         let info = FrameInfo {
             width: format.width as u32,
             height: format.height as u32,
-            layout,
+            layout: format.layout.unwrap_or(PixelLayout::Yuyv),
             full_range: format.full_range,
             matrix: format.matrix,
             decoded: false,
@@ -810,11 +858,113 @@ fn deliver(format: Format, waiting: Receiver<Arrival>, slot: &FrameSlot, tap: Op
         };
         let frame = Frame { info, time, pixels: Arc::new(pixels) };
         // The screen first. Nothing the recorder does can change the frame or hold it up.
-        slot.push(frame.clone());
-        if let Some(tap) = tap {
+        self.slot.push(frame.clone());
+        if let Some(tap) = self.tap {
             tap.video(&frame);
         }
     }
+}
+
+/// A frame being decoded on another thread.
+struct Coming {
+    filled: Receiver<Filled>,
+    time: Ticks,
+    at: Instant,
+}
+
+/// Threads for decoding whole frames side by side. Not the ones that share
+/// the work on a single frame: a thread of those that waits for its share of
+/// a recorder's conversion would take up a whole decode meanwhile, and hold
+/// the conversion up for as long as that takes.
+fn decoding_threads() -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads((rayon::current_num_threads() * 3 / 4).clamp(1, 4))
+        .thread_name(|_| "jpeg".into())
+        .start_handler(|_| raise_priority())
+        // The frame is reported as failed by its channel closing.
+        .panic_handler(|_| log::error!("the JPEG decoder panicked"))
+        .build()
+}
+
+/// Turn arrivals into frames and hand them out, until there are no more.
+///
+/// A frame is finished before the next is begun, and a JPEG with restart
+/// markers is shared between the cores meanwhile. One without them can only
+/// be decoded by one core, which at 4K60 takes most of a frame's time or
+/// more. From a device that sends those, a few are decoded side by side, and
+/// a second thread hands them out in the order they came. That raises the
+/// rate, and while the computer keeps up no frame waits for another.
+fn deliver(format: Format, waiting: Receiver<Arrival>, slot: &FrameSlot, tap: Option<&dyn SampleTap>) {
+    raise_priority();
+    let decoder = Arc::new(Decoder::new());
+    let (pool, coded) = (Pool::default(), Pool::default());
+    let planes = planes_of(format.layout.unwrap_or(PixelLayout::Yuyv), format.width, format.height);
+    let output = Output { format, slot, tap, begun: AtomicBool::new(false) };
+    let compressed = format.layout.is_none();
+    // Whether this device's frames divide, once one has been read.
+    let mut divides = if compressed { None } else { Some(true) };
+    std::thread::scope(|scope| {
+        let mut ahead: Option<(rayon::ThreadPool, SyncSender<Coming>)> = None;
+        for Arrival { sample, time, at } in waiting {
+            if divides.is_none() {
+                divides = with_bytes(&sample, |bytes| decoder.divides(bytes)).ok().flatten();
+                if divides == Some(false) {
+                    match decoding_threads() {
+                        Ok(threads) => {
+                            // With the one being waited for, as many as there are threads.
+                            let (tx, coming) = sync_channel::<Coming>(threads.current_num_threads() - 1);
+                            let output = &output;
+                            scope.spawn(move || {
+                                raise_priority();
+                                for Coming { filled, time, at } in coming {
+                                    let filled = filled.recv().unwrap_or_else(|_| Err("decoding stopped".into()));
+                                    output.hand_out(filled, time, at);
+                                }
+                            });
+                            ahead = Some((threads, tx));
+                        }
+                        Err(e) => log::warn!("decoding one frame at a time: {e}"),
+                    }
+                }
+            }
+            let mut pixels = Pixels::take(&pool);
+            if let Some((threads, ahead)) = &ahead {
+                let mut jpeg = Pixels::take(&coded);
+                let copied = with_bytes(&sample, |bytes| {
+                    jpeg.clear();
+                    jpeg.extend_from_slice(bytes);
+                });
+                // The device gets its buffer back before anything else.
+                drop(sample);
+                let (tx, filled) = sync_channel(1);
+                // Waits while enough are under way, and the arrivals behind it wait or are dropped.
+                if ahead.send(Coming { filled, time, at }).is_err() {
+                    return;
+                }
+                let decoder = decoder.clone();
+                threads.spawn(move || {
+                    let decoded = match copied {
+                        Ok(()) => decoder.decode(&jpeg, format.width, format.height, &mut pixels),
+                        Err(_) => Err("no data"),
+                    };
+                    let _ = tx.send(decoded.map(|()| pixels).map_err(String::from));
+                });
+                continue;
+            }
+            let filled = with_bytes(&sample, |bytes| {
+                if compressed {
+                    decoder.decode(bytes, format.width, format.height, &mut pixels)
+                } else if copy_picture(bytes, format.stride, &planes, &mut pixels) {
+                    Ok(())
+                } else {
+                    Err("frame cut short")
+                }
+            });
+            drop(sample);
+            let filled = filled.map_err(|e| e.to_string()).and_then(|r| r.map_err(String::from));
+            output.hand_out(filled.map(|()| pixels), time, at);
+        }
+    });
 }
 
 /// Read the capture device's sound and hand it to the tap, until told to stop.
@@ -982,5 +1132,170 @@ mod tests {
         for format in webcam_and_card(&mode) {
             assert_eq!((format.full_range, format.matrix, format.stride), (false, ColorMatrix::Bt709, 1920));
         }
+    }
+
+    /// Keeps what a recorder would be given.
+    #[derive(Default)]
+    struct Kept(Mutex<Vec<(i64, Vec<u8>)>>);
+
+    impl SampleTap for Kept {
+        fn video(&self, frame: &Frame) {
+            let pixels = frame.pixels.iter().copied().step_by(97).collect();
+            self.0.lock().push((frame.time.0, pixels));
+        }
+        fn audio(&self, _: AudioBlock) {}
+    }
+
+    fn sample(bytes: &[u8]) -> Shared<IMFSample> {
+        // SAFETY: a new buffer is filled up to the length it was made with, while it is locked.
+        unsafe {
+            let buffer = MFCreateMemoryBuffer(bytes.len() as u32).unwrap();
+            let mut start = std::ptr::null_mut();
+            buffer.Lock(&mut start, None, None).unwrap();
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), start, bytes.len());
+            buffer.Unlock().unwrap();
+            buffer.SetCurrentLength(bytes.len() as u32).unwrap();
+            let sample = MFCreateSample().unwrap();
+            sample.AddBuffer(&buffer).unwrap();
+            Shared(sample)
+        }
+    }
+
+    fn jpeg_format(width: usize, height: usize) -> Format {
+        let matrix = ColorMatrix::Bt709;
+        Format { width, height, layout: None, stride: 0, full_range: false, matrix }
+    }
+
+    /// Run frames through `deliver` as fast as it takes them. Gives what
+    /// reached the recorder, how many were dropped, and how long it took.
+    fn delivered(size: (usize, usize), frames: &[&[u8]]) -> (Vec<(i64, Vec<u8>)>, u64, Duration) {
+        init();
+        let (slot, kept) = (FrameSlot::new(|| {}), Kept::default());
+        let samples: Vec<_> = frames.iter().map(|f| sample(f)).collect();
+        let (tx, waiting) = sync_channel(WAITING);
+        let began = Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| deliver(jpeg_format(size.0, size.1), waiting, &slot, Some(&kept)));
+            for (i, sample) in samples.into_iter().enumerate() {
+                tx.send(Arrival { sample, time: Ticks(i as i64), at: Instant::now() }).unwrap();
+            }
+            drop(tx);
+        });
+        (kept.0.into_inner(), slot.stats.dropped.load(Ordering::Relaxed), began.elapsed())
+    }
+
+    #[test]
+    fn frames_decoded_side_by_side_come_out_whole_and_in_order() {
+        let whole: [&[u8]; 3] = [
+            include_bytes!("testdata/422.jpg"),
+            include_bytes!("testdata/420.jpg"),
+            include_bytes!("testdata/444.jpg"),
+        ];
+        let divided: &[u8] = include_bytes!("testdata/422r.jpg");
+        let decoder = Decoder::new();
+        let sampled = |jpeg: &[u8]| {
+            let mut out = Vec::new();
+            decoder.decode(jpeg, 96, 72, &mut out).unwrap();
+            out.into_iter().step_by(97).collect::<Vec<u8>>()
+        };
+        // Damaged frames fail at once, and so finish ahead of those before them.
+        let of = |i: usize| match i % 7 {
+            0 | 4 => &whole[0][..60],
+            5 => divided,
+            _ => whole[i % 3],
+        };
+        for first in [whole[0], divided] {
+            let mut frames: Vec<&[u8]> = vec![first];
+            frames.extend((1..400).map(of));
+            let (kept, dropped, _) = delivered((96, 72), &frames);
+            let good: Vec<usize> = (0..frames.len()).filter(|i| frames[*i].len() > 60).collect();
+            assert_eq!(kept.iter().map(|k| k.0 as usize).collect::<Vec<_>>(), good);
+            assert_eq!(dropped as usize, frames.len() - good.len());
+            for (at, pixels) in &kept {
+                assert!(*pixels == sampled(frames[*at as usize]), "frame {at}");
+            }
+        }
+    }
+
+    /// Prints the rate that frames can be taken at. `ARCADE_JPEG` and
+    /// `ARCADE_JPEG_SIZE` are as for `time_per_jpeg`.
+    #[test]
+    #[ignore]
+    fn rate_of_jpegs() {
+        let jpeg = std::fs::read(std::env::var("ARCADE_JPEG").expect("ARCADE_JPEG")).unwrap();
+        let size = std::env::var("ARCADE_JPEG_SIZE").expect("ARCADE_JPEG_SIZE");
+        let (w, h) = size.split_once('x').unwrap();
+        let (kept, dropped, took) = delivered((w.parse().unwrap(), h.parse().unwrap()), &vec![&jpeg[..]; 300]);
+        println!("{} KB: {:.0} fps, {dropped} dropped", jpeg.len() / 1000, kept.len() as f64 / took.as_secs_f64());
+    }
+
+    /// Does what a recorder does to every frame, a conversion shared between
+    /// the cores, and keeps how long each took.
+    #[derive(Default)]
+    struct Converting(Mutex<Vec<f64>>);
+
+    impl SampleTap for Converting {
+        fn video(&self, frame: &Frame) {
+            use rayon::prelude::*;
+            let began = Instant::now();
+            let mut out = vec![0u8; frame.pixels.len()];
+            let rows = frame.info.width as usize * 2 * 16;
+            out.par_chunks_mut(rows).zip(frame.pixels.par_chunks(rows)).for_each(|(to, from)| {
+                to.iter_mut().zip(from).for_each(|(to, from)| *to = (u16::from(*from) * 219 / 255) as u8 + 16);
+            });
+            std::hint::black_box(&out);
+            self.0.lock().push(began.elapsed().as_secs_f64() * 1e3);
+        }
+        fn audio(&self, _: AudioBlock) {}
+    }
+
+    /// Sends JPEGs at 60 a second for ten seconds, and prints what was lost
+    /// and how long a recorder's conversion took beside them.
+    #[test]
+    #[ignore]
+    fn recording_beside_jpegs() {
+        init();
+        let jpeg = std::fs::read(std::env::var("ARCADE_JPEG").expect("ARCADE_JPEG")).unwrap();
+        let size = std::env::var("ARCADE_JPEG_SIZE").expect("ARCADE_JPEG_SIZE");
+        let (w, h) = size.split_once('x').unwrap();
+        let format = jpeg_format(w.parse().unwrap(), h.parse().unwrap());
+        let (slot, tap) = (FrameSlot::new(|| {}), Converting::default());
+        let (tx, waiting) = sync_channel(WAITING);
+        let mut lost = 0;
+        std::thread::scope(|scope| {
+            scope.spawn(|| deliver(format, waiting, &slot, Some(&tap)));
+            let began = Instant::now();
+            for i in 0..600u32 {
+                std::thread::sleep((began + Duration::from_secs(1) / 60 * i).saturating_duration_since(Instant::now()));
+                let arrival = Arrival { sample: sample(&jpeg), time: Ticks(i64::from(i)), at: Instant::now() };
+                lost += u32::from(tx.try_send(arrival).is_err());
+            }
+            drop(tx);
+        });
+        let mut times = tap.0.into_inner();
+        times.sort_by(f64::total_cmp);
+        let at = |part: f64| times[((times.len() - 1) as f64 * part) as usize];
+        println!("lost {lost} of 600; conversion median {:.1} ms, 95% {:.1}, worst {:.1}", at(0.5), at(0.95), at(1.0));
+    }
+
+    /// Needs `ARCADE_UNITS` to hold a camera's instance id and an audio
+    /// device's endpoint id with `|` between, of one device that has been
+    /// connected to this computer at some time.
+    #[test]
+    #[ignore]
+    fn a_cards_picture_and_sound_are_one_unit() {
+        let ids = std::env::var("ARCADE_UNITS").expect("ARCADE_UNITS");
+        let (camera, sound) = ids.split_once('|').unwrap();
+        let unit = unit_of(camera);
+        println!("{unit:?}");
+        assert!(unit.is_some());
+        assert_eq!(unit, unit_of_sound(sound));
+    }
+
+    #[test]
+    fn an_unknown_device_has_no_unit() {
+        assert_eq!(unit_of("USB\\VID_0000&PID_0000\\none"), None);
+        assert_eq!(unit_of_sound("none"), None);
+        assert_eq!(instance_of("none"), None);
     }
 }
