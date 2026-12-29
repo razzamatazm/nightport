@@ -32,7 +32,10 @@ impl App {
         if self.rec_has_mic && (self.recorder.elapsed().is_some() || self.recorder.busy()) {
             return;
         }
-        self.rec_has_mic = false;
+        if std::mem::take(&mut self.rec_has_mic) {
+            // The file has its last sound: stop mixing.
+            self.recorder.set_mic(None);
+        }
         let metered = self.settings_open && self.mic_permission() == Permission::Granted;
         let wanted = self.settings.mic_device.clone().filter(|_| metered);
         if wanted == self.mic_for {

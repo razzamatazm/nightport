@@ -60,7 +60,6 @@ struct Writer {
     /// the frames that need the inset drawn on a copy.
     adaptor: Retained<AVAssetWriterInputPixelBufferAdaptor>,
     audio: Option<Retained<AVAssetWriterInput>>,
-    mic: Option<MicSource>,
     start: CMTime,
     /// Time of the newest picture written, in seconds on the capture clock.
     last_video: f64,
@@ -298,9 +297,14 @@ fn span_of(sample: &CMSampleBuffer) -> (f64, f64) {
 }
 
 impl Writer {
-    /// Take in a block of capture sound: mix the microphone into it and
-    /// queue it. Returns the time the block ends at, or `None` when the
-    /// file has no sound.
+    /// True if this block of sound is one the file could keep any of: the
+    /// file has sound, and the block does not end before the first picture.
+    fn wants(&self, sample: &CMSampleBuffer) -> bool {
+        self.audio.is_some() && span_of(sample).1 > self.timeline.spans[0].from
+    }
+
+    /// Take in a block of capture sound and queue it. Returns the time the
+    /// block ends at, or `None` when the file has no sound.
     ///
     /// Nothing is written yet. Sound and picture for the same moment arrive
     /// in either order, and a pause is only placed once its frame arrives,
@@ -312,11 +316,6 @@ impl Writer {
         // Sound from before the first picture never reaches the file.
         if ends <= self.timeline.spans[0].from {
             return Some(ends);
-        }
-        // Mixed on arrival, paused or not, so the microphone keeps its
-        // place against the capture's sound.
-        if let Some(mic) = &mut self.mic {
-            mix_microphone(sample, mic);
         }
         if self.held.len() >= HELD_BLOCKS {
             // The picture has stalled. Place the oldest block as things stand.
@@ -410,6 +409,9 @@ pub struct Recorder {
     levels: Mutex<LevelsMode>,
     inset: Mutex<Option<InsetSpec>>,
     feed: Arc<InsetFeed>,
+    /// Microphone mixed over the capture's sound, for as long as anything
+    /// is being written. See `mix`.
+    mic: Mutex<Option<MicSource>>,
     /// Why the last recording ended on its own, until the UI collects it.
     failure: Mutex<Option<String>>,
     /// Files still being finished after `stop`.
@@ -598,7 +600,6 @@ impl Writer {
                 writer,
                 video,
                 adaptor,
-                mic: if audio.is_some() { options.mic } else { None },
                 audio,
                 start,
                 // SAFETY: reading a plain time value.
@@ -660,6 +661,7 @@ impl Recorder {
             levels: Mutex::new(LevelsMode::Auto),
             inset: Mutex::new(None),
             feed: Arc::new(InsetFeed::default()),
+            mic: Mutex::new(None),
             failure: Mutex::new(None),
             finishing: Default::default(),
             audio_format: Mutex::new(None),
@@ -676,6 +678,12 @@ impl Recorder {
     /// inset. Takes effect on the next frame, mid-recording included.
     pub fn set_inset(&self, spec: Option<InsetSpec>) {
         *self.inset.lock() = spec;
+    }
+
+    /// The microphone to mix over the capture's sound, or `None` to stop
+    /// mixing one. A recording started with a microphone sets its own.
+    pub fn set_mic(&self, mic: Option<MicSource>) {
+        *self.mic.lock() = mic;
     }
 
     /// The tap to put on the webcam's capture, which supplies the inset.
@@ -701,9 +709,12 @@ impl Recorder {
     }
 
     /// Begin recording to `path`. The file opens when the next frame lands.
-    pub fn start(&self, path: PathBuf, options: Options) {
+    pub fn start(&self, path: PathBuf, mut options: Options) {
         let mut state = self.state.lock();
         if matches!(*state, State::Idle) {
+            if let Some(mic) = options.mic.take() {
+                self.set_mic(Some(mic));
+            }
             self.written.store(0, Ordering::Relaxed);
             self.skipped.store(0, Ordering::Relaxed);
             *state = State::Armed { path, options, since: Instant::now() };
@@ -893,7 +904,30 @@ fn expand_levels(buf: &CVPixelBuffer) -> bool {
 }
 
 impl Recorder {
+    /// Undo the capture card's doubled range compression in `buf`, in place,
+    /// when the Levels setting asks for it. Returns true if the frame was
+    /// edited, which the screen has to be told. Done once per frame however
+    /// many files the frame goes to.
+    fn fix_levels(&self, buf: &CVPixelBuffer, decoded: bool) -> bool {
+        let fix = match *self.levels.lock() {
+            LevelsMode::Standard => false,
+            LevelsMode::Expanded => true,
+            LevelsMode::Auto => decoded,
+        };
+        fix && expand_levels(buf)
+    }
+
+    /// Add the microphone to a block of capture sound, in place. Mixed on
+    /// arrival, paused or not, so the microphone keeps its place against
+    /// the capture's sound.
+    fn mix(&self, sample: &CMSampleBuffer) {
+        if let Some(mic) = &mut *self.mic.lock() {
+            mix_microphone(sample, mic);
+        }
+    }
+
     /// A copy of `buf` with the webcam inset drawn in, when there is one.
+    /// The copy comes from `w`'s pool.
     fn with_inset(&self, w: &Writer, buf: &CVPixelBuffer) -> Option<CFRetained<CVPixelBuffer>> {
         let format = CVPixelBufferGetPixelFormatType(buf);
         let (fw, fh) = (CVPixelBufferGetWidth(buf), CVPixelBufferGetHeight(buf));
@@ -1031,13 +1065,8 @@ impl SampleTap for Recorder {
             return false;
         }
 
-        let fix = match *self.levels.lock() {
-            LevelsMode::Standard => false,
-            LevelsMode::Expanded => true,
-            LevelsMode::Auto => decoded,
-        };
         // The screen is told only about an edit that really happened.
-        let fixed = fix && expand_levels(&buf);
+        let fixed = self.fix_levels(&buf, decoded);
         // SAFETY: a readiness read on a live writer input.
         if !unsafe { w.video.isReadyForMoreMediaData() } {
             // The encoder is behind. Skip before paying for the inset copy.
@@ -1076,11 +1105,17 @@ impl SampleTap for Recorder {
                 }
             },
             State::Writing(w) => {
+                if w.wants(sample) {
+                    self.mix(sample);
+                }
                 w.hold(sample);
                 w.release(w.seen_video, HELD_BLOCKS);
             }
             State::Draining { writer, .. } => {
                 // No more frames are coming, so nothing has to wait.
+                if writer.wants(sample) {
+                    self.mix(sample);
+                }
                 let ends = writer.hold(sample);
                 writer.release(f64::INFINITY, HELD_BLOCKS);
                 // The sound has reached the last picture: the file is whole.
