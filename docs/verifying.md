@@ -28,9 +28,9 @@ printed as `saved PATH`.
 
 | Flag | Effect |
 | --- | --- |
-| `--rec` | Record about 1.8 s and take a screenshot, through the same code as the buttons. Prints frames recorded and skipped. |
+| `--rec` | Record about 1.8 s and take a screenshot, through the same code as the buttons. Prints frames recorded and skipped, and frames the capture dropped. |
 | `--rec-seconds N` | Lengthen that recording. |
-| `--1080`, `--4k` | Capture resolution (4K picks 60 fps). |
+| `--1080`, `--1440`, `--4k` | Capture resolution (1440p picks 120 fps, 4K picks 60). |
 | `--pip` | Webcam inset on. Needed to test the inset in recordings. |
 | `--circle`, `--square` | Inset outline. `--circle` also zooms 2.2x off-centre. |
 | `--ultrawide` | Shape set to 21:9. |
@@ -40,6 +40,23 @@ printed as `saved PATH`.
 
 Mouse and keyboard input cannot be driven this way. Say so when a change
 depends on it.
+
+Measured on a ShadowCast 3 with a PS5 source, ten-second recordings:
+
+| Mode | Plain | Wide inset | Circle inset |
+| --- | --- | --- | --- |
+| 1440p120 | 1156 written, 19 skipped | 1166, 19 | 1163, 18 |
+| 4K60 | 595, 0 | 589, 0 | 592, 0 |
+
+The 1440p120 skips are the first fraction of a second while the encoder
+starts, the same with and without the inset.
+
+The uncompressed 1080p "120" mode follows the source's rate, which wanders
+between about 90 and 115 on a PS5 menu. Do not use it to compare frame
+counts between runs.
+
+In zsh, pass flags as separate words. A variable holding several
+(`$args`) is passed as one word and silently ignored.
 
 ## Permissions
 

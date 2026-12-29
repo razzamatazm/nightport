@@ -56,6 +56,9 @@ impl App {
             self.settings.mic_device =
                 self.devices.audio.inputs.iter().find(|d| d.name.to_lowercase().contains(&name)).map(|d| d.id.clone());
         }
+        if has("--1440") {
+            (self.settings.width, self.settings.height, self.settings.fps) = (2560, 1440, 120.0);
+        }
         if has("--4k") {
             (self.settings.width, self.settings.height, self.settings.fps) = (3840, 2160, 60.0);
         }
@@ -93,10 +96,13 @@ impl App {
             } else if self.test_step == 2 && left < Duration::from_millis(700) && recording {
                 self.test_step = 3;
                 let count = |c: &std::sync::atomic::AtomicU32| c.load(std::sync::atomic::Ordering::Relaxed);
+                let stats = &self.main.slot.stats;
                 println!(
-                    "recorded {} frames, skipped {}",
+                    "recorded {} frames, skipped {}; capture dropped {} of {} since start",
                     count(&self.recorder.written),
-                    count(&self.recorder.skipped)
+                    count(&self.recorder.skipped),
+                    stats.dropped.load(std::sync::atomic::Ordering::Relaxed),
+                    stats.frames.load(std::sync::atomic::Ordering::Relaxed),
                 );
                 self.toggle_recording(ctx);
             }

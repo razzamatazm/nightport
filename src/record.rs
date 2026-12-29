@@ -55,6 +55,8 @@ struct Writer {
     audio: Option<Retained<AVAssetWriterInput>>,
     mic: Option<MicSource>,
     start: CMTime,
+    /// Time of the newest picture written, in seconds.
+    last_video: f64,
     path: PathBuf,
 }
 
@@ -85,6 +87,68 @@ enum State {
         audio_format: Option<(f64, u32)>,
     },
     Writing(Writer),
+    /// Stopped: no more picture, sound still arriving for the last frames.
+    Draining {
+        writer: Writer,
+        deadline: Instant,
+        done: Done,
+    },
+}
+
+type Done = Box<dyn FnOnce(Result<PathBuf, String>) + Send>;
+
+/// How long a stopped recording waits for its sound to reach the last frame.
+const AUDIO_CATCH_UP: Duration = Duration::from_millis(1200);
+
+/// Close the file and report how it went.
+fn finish(w: Writer, done: Done, finishing: Arc<std::sync::atomic::AtomicU32>) {
+    // SAFETY: the caller took the writer out of the recorder's state, so nothing else can reach it.
+    unsafe {
+        if let Some(a) = &w.audio {
+            a.markAsFinished();
+        }
+        let writer = w.writer.clone();
+        let done = Mutex::new(Some(done));
+        let holder = Mutex::new(Some(w));
+        let block = RcBlock::new(move || {
+            let (Some(w), Some(done)) = (holder.lock().take(), done.lock().take()) else {
+                return;
+            };
+            finishing.fetch_sub(1, Ordering::SeqCst);
+            if w.writer.status() == AVAssetWriterStatus::Completed {
+                done(Ok(w.path.clone()));
+            } else {
+                done(Err(w
+                    .writer
+                    .error()
+                    .map(|e| e.localizedDescription().to_string())
+                    .unwrap_or_else(|| "Encoder stopped".into())));
+            }
+        });
+        writer.finishWritingWithCompletionHandler(&block);
+    }
+}
+
+/// Append a block of capture sound, with the microphone mixed in. Returns
+/// the time the block ends at, or `None` if it was not wanted.
+fn append_audio(w: &mut Writer, sample: &CMSampleBuffer) -> Option<f64> {
+    let input = w.audio.as_ref()?;
+    // SAFETY: plain accessors on a sample buffer that stays alive for this call, and an append to a
+    // live writer input on the only queue that writes audio.
+    unsafe {
+        let starts = sample.presentation_time_stamp().seconds();
+        // Sound from before the first picture would open the file with a gap.
+        if starts < w.start.seconds() {
+            return None;
+        }
+        if let Some(mic) = &mut w.mic {
+            mix_microphone(sample, mic);
+        }
+        if input.isReadyForMoreMediaData() {
+            input.appendSampleBuffer(sample);
+        }
+        Some(starts + sample.duration().seconds())
+    }
 }
 
 pub struct Recorder {
@@ -264,6 +328,8 @@ impl Writer {
                 mic: if audio.is_some() { options.mic } else { None },
                 audio,
                 start,
+                // SAFETY: reading a plain time value.
+                last_video: start.seconds(),
                 path,
             })
         }
@@ -319,45 +385,58 @@ impl Recorder {
 
     /// Finish the file. `done` runs once it is playable, or with the reason
     /// it is not.
-    pub fn stop(&self, done: impl FnOnce(Result<PathBuf, String>) + Send + 'static) {
+    ///
+    /// Capture audio reaches us a little after the picture it belongs to, so
+    /// the picture stops here and the sound is given a moment to catch up to
+    /// the last frame before the file is closed.
+    pub fn stop(self: &Arc<Self>, done: impl FnOnce(Result<PathBuf, String>) + Send + 'static) {
         *self.started.lock() = None;
-        let state = std::mem::replace(&mut *self.state.lock(), State::Idle);
         self.feed.request(None);
-        let State::Writing(w) = state else {
-            if matches!(state, State::Armed { .. }) {
-                done(Err("No frames arrived".into()));
-            }
-            return;
-        };
-        // SAFETY: the writer and its inputs are alive, and the capture queue can no longer reach them:
-        // the state was swapped to Idle above.
-        unsafe {
-            w.video.markAsFinished();
-            if let Some(a) = &w.audio {
-                a.markAsFinished();
-            }
-            let writer = w.writer.clone();
-            let done = Mutex::new(Some(done));
-            let holder = Mutex::new(Some(w));
-            let finishing = self.finishing.clone();
-            finishing.fetch_add(1, Ordering::SeqCst);
-            let block = RcBlock::new(move || {
-                let (Some(w), Some(done)) = (holder.lock().take(), done.lock().take()) else {
+        let mut state = self.state.lock();
+        match std::mem::replace(&mut *state, State::Idle) {
+            State::Idle => {}
+            State::Armed { .. } => done(Err("No frames arrived".into())),
+            draining @ State::Draining { .. } => *state = draining,
+            State::Writing(writer) => {
+                self.finishing.fetch_add(1, Ordering::SeqCst);
+                // SAFETY: a live writer input, still owned under the state lock.
+                unsafe { writer.video.markAsFinished() };
+                if writer.audio.is_none() {
+                    drop(state);
+                    finish(writer, Box::new(done), self.finishing.clone());
                     return;
-                };
-                finishing.fetch_sub(1, Ordering::SeqCst);
-                if w.writer.status() == AVAssetWriterStatus::Completed {
-                    done(Ok(w.path.clone()));
-                } else {
-                    done(Err(w
-                        .writer
-                        .error()
-                        .map(|e| e.localizedDescription().to_string())
-                        .unwrap_or_else(|| "Encoder stopped".into())));
                 }
-            });
-            writer.finishWritingWithCompletionHandler(&block);
+                *state = State::Draining { writer, deadline: Instant::now() + AUDIO_CATCH_UP, done: Box::new(done) };
+                drop(state);
+                // The capture may stop before the sound catches up, so a
+                // timer closes the file if the audio callback has not.
+                let this = self.clone();
+                std::thread::spawn(move || loop {
+                    std::thread::sleep(Duration::from_millis(20));
+                    let mut state = this.state.lock();
+                    match &*state {
+                        State::Draining { deadline, .. } if Instant::now() < *deadline => {}
+                        State::Draining { .. } => {
+                            this.finish_draining(&mut state);
+                            return;
+                        }
+                        _ => return,
+                    }
+                });
+            }
         }
+    }
+
+    /// Close a file that was waiting for its sound.
+    fn finish_draining(&self, state: &mut State) {
+        if let State::Draining { writer, done, .. } = std::mem::replace(state, State::Idle) {
+            finish(writer, done, self.finishing.clone());
+        }
+    }
+
+    /// True while a stopped recording is still being written out.
+    pub fn busy(&self) -> bool {
+        self.finishing.load(Ordering::SeqCst) > 0
     }
 
     /// Block until every stopped recording is playable on disk, or `limit`
@@ -573,7 +652,7 @@ impl SampleTap for Recorder {
                 }
             }
         }
-        let State::Writing(w) = &*state else {
+        let State::Writing(w) = &mut *state else {
             return false;
         };
 
@@ -596,6 +675,8 @@ impl SampleTap for Recorder {
         let frame: &CVPixelBuffer = composed.as_deref().unwrap_or(&buf);
         // SAFETY: a live pixel buffer appended to a live adaptor, on the only queue that writes video.
         if unsafe { w.adaptor.appendPixelBuffer_withPresentationTime(frame, pts) } {
+            // SAFETY: reading a plain time value.
+            w.last_video = unsafe { pts.seconds() };
             self.written.fetch_add(1, Ordering::Relaxed);
         } else {
             self.skipped.fetch_add(1, Ordering::Relaxed);
@@ -615,23 +696,16 @@ impl SampleTap for Recorder {
                     }
                 }
             },
-            // SAFETY: live writer inputs; this queue is the only one that writes audio.
-            State::Writing(w) => unsafe {
-                let Some(input) = &w.audio else {
-                    return;
-                };
-                // Sound from before the first picture would open the file
-                // with a gap.
-                if sample.presentation_time_stamp().seconds() < w.start.seconds() {
-                    return;
+            State::Writing(w) => {
+                append_audio(w, sample);
+            }
+            State::Draining { writer, .. } => {
+                // The sound has reached the last picture: the file is whole.
+                let caught_up = append_audio(writer, sample).is_some_and(|ends| ends >= writer.last_video);
+                if caught_up {
+                    self.finish_draining(&mut state);
                 }
-                if let Some(mic) = &mut w.mic {
-                    mix_microphone(sample, mic);
-                }
-                if input.isReadyForMoreMediaData() {
-                    input.appendSampleBuffer(sample);
-                }
-            },
+            }
             _ => {}
         }
     }

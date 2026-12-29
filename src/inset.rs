@@ -317,6 +317,17 @@ fn blend(under: u8, over: u8, alpha: u16) -> u8 {
     ((under as u16 * (255 - alpha) + over as u16 * alpha + 127) / 255) as u8
 }
 
+/// Lay one sample over another. Fully covered samples are written without
+/// reading what was there: the encoder's buffers are slow to read back.
+#[inline(always)]
+fn put(under: &mut u8, over: u8, alpha: u16) {
+    if alpha >= 255 {
+        *under = over;
+    } else if alpha > 0 {
+        *under = blend(*under, over, alpha);
+    }
+}
+
 /// Copy one pixel buffer into another of the same format and size.
 pub fn copy(src: &CVPixelBuffer, dst: &CVPixelBuffer) -> bool {
     let ro = CVPixelBufferLockFlags::ReadOnly;
@@ -413,10 +424,10 @@ pub fn stamp(buf: &CVPixelBuffer, image: &InsetImage, x0: usize, y0: usize) {
                         let cr = avg(image.cr[i + px], image.cr[i + px + 1]);
                         // Byte positions of Y0, Cb, Y1, Cr in each layout.
                         let [y0i, cbi, y1i, cri] = if kind == Kind::Uyvy { [1, 0, 3, 2] } else { [0, 1, 2, 3] };
-                        pair[y0i] = blend(pair[y0i], image.y[i + px], a0);
-                        pair[y1i] = blend(pair[y1i], image.y[i + px + 1], a1);
-                        pair[cbi] = blend(pair[cbi], cb, ac);
-                        pair[cri] = blend(pair[cri], cr, ac);
+                        put(&mut pair[y0i], image.y[i + px], a0);
+                        put(&mut pair[y1i], image.y[i + px + 1], a1);
+                        put(&mut pair[cbi], cb, ac);
+                        put(&mut pair[cri], cr, ac);
                     }
                 }
             }
@@ -427,7 +438,7 @@ pub fn stamp(buf: &CVPixelBuffer, image: &InsetImage, x0: usize, y0: usize) {
                     let out = std::slice::from_raw_parts_mut(base.add((y0 + row) * stride + x0), w);
                     let i = row * image.w;
                     for (px, v) in out.iter_mut().enumerate() {
-                        *v = blend(*v, image.y[i + px], alpha(i + px));
+                        put(v, image.y[i + px], alpha(i + px));
                     }
                 }
                 let stride = CVPixelBufferGetBytesPerRowOfPlane(buf, 1);
@@ -446,8 +457,8 @@ pub fn stamp(buf: &CVPixelBuffer, image: &InsetImage, x0: usize, y0: usize) {
                     for (pair, px) in out.chunks_exact_mut(2).zip((0..w).step_by(2)) {
                         let j = i + px;
                         let ac = (alpha(j) + alpha(j + 1) + alpha(j + image.w) + alpha(j + image.w + 1) + 2) / 4;
-                        pair[0] = blend(pair[0], quad(&image.cb, j), ac);
-                        pair[1] = blend(pair[1], quad(&image.cr, j), ac);
+                        put(&mut pair[0], quad(&image.cb, j), ac);
+                        put(&mut pair[1], quad(&image.cr, j), ac);
                     }
                 }
             }

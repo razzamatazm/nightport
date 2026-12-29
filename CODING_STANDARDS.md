@@ -23,6 +23,11 @@ from a ten-second 4K60 and 1440p120 recording (see `docs/verifying.md`), with
 zero skipped frames. Per-frame allocation and anything that can block on the
 UI thread do not belong there.
 
+Write to the encoder's pixel buffers; do not read them back. Reading a
+plane the pool handed out cost 100 ns a pixel on the 4:2:0 path, 10 ms a
+frame for a small inset. Blend against the source frame or skip the read
+when the new pixel is opaque, as `inset::put` does.
+
 ## The displayed frame is not the recorder's to change
 
 The buffer handed to `SampleTap::video` goes on to the screen. The one

@@ -408,6 +408,10 @@ impl App {
             }
             self.monitor_key = key;
         }
+        // The microphone stays open until the file has its last sound.
+        if self.mic.is_some() && self.recorder.elapsed().is_none() && !self.recorder.busy() {
+            self.mic = None;
+        }
         self.recorder.set_levels(self.settings.levels);
         self.recorder.set_inset(self.inset_spec());
         self.mic_gain.store(self.settings.mic_gain.to_bits(), std::sync::atomic::Ordering::Relaxed);
@@ -544,6 +548,8 @@ impl App {
     fn toggle_recording(&mut self, ctx: &egui::Context) {
         if self.recorder.elapsed().is_some() {
             self.stop_recording_with(Some(ctx.clone()));
+        } else if self.recorder.busy() {
+            self.notify("Still saving the last recording", None, false);
         } else if self.main_src.size().is_some() {
             let dir = settings::movies_dir();
             let _ = std::fs::create_dir_all(&dir);
@@ -580,7 +586,6 @@ impl App {
     }
 
     fn stop_recording_with(&mut self, ctx: Option<egui::Context>) {
-        self.mic = None;
         if self.recorder.elapsed().is_none() {
             return;
         }
