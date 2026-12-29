@@ -120,6 +120,14 @@ enum Event {
         /// The folder chosen in Settings, when the save could not go there.
         instead_of: Option<PathBuf>,
     },
+    /// A replay reached its file.
+    ReplaySaved {
+        path: PathBuf,
+        instead_of: Option<PathBuf>,
+        /// How long the clip is, and how long a clip was asked for.
+        seconds: f64,
+        asked: u32,
+    },
     Failed(String),
     PermissionChanged,
     FolderChosen(Folder, PathBuf),
@@ -170,6 +178,13 @@ pub struct App {
     mic_error: Option<String>,
     /// True while the current recording is the one holding `mic` open.
     rec_has_mic: bool,
+    /// True while the replay buffer is the one holding `mic` open.
+    replay_has_mic: bool,
+    /// What the recorder was last told about the replay buffer.
+    replay_set: Option<record::ReplayOptions>,
+    /// Options the buffer is about to be given, and since when they have
+    /// been wanted. See `sync_replay`.
+    replay_next: Option<(record::ReplayOptions, Instant)>,
     mic_level: f32,
     mic_gain: Arc<std::sync::atomic::AtomicU32>,
     /// Microphone access, cached like `permission`.
@@ -202,6 +217,10 @@ pub struct App {
     test_extra: Duration,
     /// When the test recording began, for `--pause`.
     test_rec_began: Option<Instant>,
+    /// How long a test run lasts.
+    test_length: Duration,
+    /// Test hook (`--replay-save`): how many of its saves have been asked for.
+    test_replays: usize,
     /// Test hook (`--settings-scroll N`): how far down the settings panel is scrolled.
     test_scroll: Option<f32>,
     /// Test hook (`--mic-meter`): the highest level the microphone meter reached.
@@ -278,6 +297,9 @@ impl App {
             mic_for: None,
             mic_error: None,
             rec_has_mic: false,
+            replay_has_mic: false,
+            replay_set: None,
+            replay_next: None,
             mic_level: 0.0,
             mic_access: std::cell::Cell::new((capture::microphone_permission(), Instant::now())),
             mic_asked: false,
@@ -301,6 +323,8 @@ impl App {
             test_clicks: 0,
             test_extra: Duration::ZERO,
             test_rec_began: None,
+            test_length: Duration::ZERO,
+            test_replays: 0,
             test_scroll: None,
             test_mic_peak: 0.0,
         };
@@ -426,6 +450,7 @@ impl App {
                 Command::Record if self.main_active.is_some() => self.toggle_recording(ctx),
                 Command::Screenshot | Command::Record => {}
                 Command::Pause => self.toggle_pause(),
+                Command::SaveReplay => self.save_replay(None, ctx),
                 Command::ShowRecordings => saving::show_recordings(self.settings.recordings_dir.as_deref()),
                 Command::Fullscreen => self.toggle_fullscreen(ctx),
                 Command::FullscreenOn(display) => self.settings.fullscreen_display = display,
@@ -445,6 +470,7 @@ impl App {
             // for the last file to finish saving.
             can_record: session && (recording || (self.main_src.size().is_some() && !self.recorder.busy())),
             paused: self.recorder.paused(),
+            can_replay: self.settings.replay_on && session,
             fullscreen: self.fullscreen,
             fullscreen_display: self.settings.fullscreen_display.clone(),
             stats: self.settings.show_stats,
@@ -477,6 +503,18 @@ impl App {
                         }
                         None => self.notify(format!("Saved {name}"), Some(path), false),
                     }
+                }
+                Event::ReplaySaved { path, instead_of, seconds, asked } => {
+                    if self.ephemeral {
+                        println!("saved {}", path.display());
+                    }
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let mut text = format!("Saved {name}\n{}", saving::replay_length_note(seconds, asked));
+                    if let Some(lost) = &instead_of {
+                        let lost = settings::display_path(lost);
+                        text += &format!("\nIn the default folder: {lost} is not available.");
+                    }
+                    self.notify(text, Some(path), instead_of.is_some());
                 }
                 Event::FolderChosen(Folder::Recordings, path) => self.settings.recordings_dir = Some(path),
                 Event::FolderChosen(Folder::Screenshots, path) => self.settings.screenshots_dir = Some(path),
@@ -546,7 +584,7 @@ impl App {
             self.saved = self.settings.clone();
             self.saved_at = Instant::now();
         }
-        if self.recorder.elapsed().is_some() || self.toast.is_some() {
+        if self.recorder.elapsed().is_some() || self.toast.is_some() || self.recorder.replay_saving() {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
     }
@@ -591,6 +629,15 @@ impl App {
         }
         if pressed(Key::K) {
             self.toggle_pause();
+        }
+        if pressed(Key::B) {
+            self.save_replay(None, ctx);
+        }
+        // 1 to 4 save the last 15, 30, 60 and 120 seconds.
+        for (key, seconds) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4].into_iter().zip(crate::replay::LENGTHS) {
+            if pressed(key) {
+                self.save_replay(Some(seconds), ctx);
+            }
         }
         if pressed(Key::M) {
             self.settings.mirror = !self.settings.mirror;
@@ -692,7 +739,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self) {
         // Wait for the file to finish writing: quitting mid-finish leaves
-        // one that will not play.
+        // one that will not play. A replay being saved is waited for too.
         self.stop_recording();
         self.recorder.wait_until_finished(Duration::from_secs(10));
         if !self.ephemeral {

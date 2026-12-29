@@ -469,6 +469,19 @@ fn replay_share(w: usize, h: usize, fps: f64) -> u32 {
     }
 }
 
+/// About how many bytes a full replay buffer of `seconds` holds at most:
+/// the video bitrate over its length and the few fragments kept beyond
+/// it, with the sound. A still picture takes far less.
+pub fn replay_bytes(w: usize, h: usize, fps: f64, codec: Codec, quality: Quality, seconds: u32) -> f64 {
+    let hevc = match codec {
+        Codec::Auto => needs_hevc(w, h, fps),
+        Codec::H264 => false,
+        Codec::Hevc => true,
+    };
+    let bits = f64::from(bitrate(w, h, fps, hevc, quality)) + 192_000.0;
+    bits / 8.0 * (f64::from(seconds) + 3.0)
+}
+
 /// A buffer whose encoder is being opened on a thread of its own, and the
 /// frame size it is for. Opening takes a few hundred milliseconds the
 /// first time, which the capture queue cannot spare.
@@ -1864,5 +1877,14 @@ mod tests {
         assert_eq!((share(1280, 720, 60.0), share(1920, 1080, 60.0)), (1, 1));
         assert_eq!((share(2560, 1440, 60.0), share(1920, 1080, 120.0)), (2, 2));
         assert_eq!((share(2560, 1440, 120.0), share(3840, 2160, 60.0)), (3, 3));
+    }
+
+    #[test]
+    fn a_full_replay_buffer_is_about_the_bitrate_times_its_length() {
+        // Measured at 4K60 over 60 seconds of noise: 317 to 319 MB.
+        let bytes = replay_bytes(3840, 2160, 60.0, Codec::Auto, Quality::Standard, 60);
+        assert!((310e6..320e6).contains(&bytes), "{bytes}");
+        let small = replay_bytes(1920, 1080, 60.0, Codec::Auto, Quality::Standard, 15);
+        assert!((30e6..40e6).contains(&small), "{small}");
     }
 }

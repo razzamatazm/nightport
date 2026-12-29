@@ -25,6 +25,8 @@ pub enum Command {
     Record,
     /// Pause the recording, or carry on with it.
     Pause,
+    /// Save everything the replay buffer holds.
+    SaveReplay,
     ShowRecordings,
     Fullscreen,
     /// Use this display for fullscreen. `None` is the one the window is on.
@@ -35,7 +37,7 @@ pub enum Command {
 
 /// Commands that need nothing but their name. An item carries its place in
 /// this list, plus one, as its tag.
-const SIMPLE: [Command; 9] = [
+const SIMPLE: [Command; 10] = [
     Command::Settings,
     Command::Quit,
     Command::Screenshot,
@@ -45,6 +47,7 @@ const SIMPLE: [Command; 9] = [
     Command::Stats,
     Command::AlwaysOnTop,
     Command::Pause,
+    Command::SaveReplay,
 ];
 
 /// What the items show. Compared each frame; the menu is touched only when
@@ -58,6 +61,8 @@ pub struct State {
     pub can_record: bool,
     /// The recording is paused.
     pub paused: bool,
+    /// The replay buffer is on and a session is live, so there is a replay to save.
+    pub can_replay: bool,
     pub fullscreen: bool,
     /// The display chosen for fullscreen, by its id.
     pub fullscreen_display: Option<String>,
@@ -159,6 +164,7 @@ pub struct MenuBar {
     screenshot: Retained<NSMenuItem>,
     record: Retained<NSMenuItem>,
     pause: Retained<NSMenuItem>,
+    replay: Retained<NSMenuItem>,
     fullscreen: Retained<NSMenuItem>,
     displays: Retained<NSMenu>,
     stats: Retained<NSMenuItem>,
@@ -253,6 +259,8 @@ impl MenuBar {
         let screenshot = own(&file, Command::Screenshot, "Take Screenshot", "s", CMD);
         let record = own(&file, Command::Record, "Start Recording", "r", CMD);
         let pause = own(&file, Command::Pause, "Pause Recording", "k", CMD);
+        // No shortcut: Cmd-B has no settled meaning for this, and the bare B key does it.
+        let replay = own(&file, Command::SaveReplay, "Save Replay", "", CMD);
         own(&file, Command::ShowRecordings, "Show Recordings in Finder", "", CMD);
         separator(mtm, &file);
         standard(&file, "Close Window", sel!(performClose:), "w", CMD);
@@ -288,7 +296,8 @@ impl MenuBar {
         app.setMainMenu(Some(&bar));
         app.setWindowsMenu(Some(&window));
 
-        let mut this = Self { target, rx, screenshot, record, pause, fullscreen, displays, stats, on_top, shown: None };
+        let mut this =
+            Self { target, rx, screenshot, record, pause, replay, fullscreen, displays, stats, on_top, shown: None };
         this.sync(&State::default());
         this
     }
@@ -312,6 +321,7 @@ impl MenuBar {
         });
         self.pause.setEnabled(state.recording);
         self.pause.setTitle(if state.paused { ns_string!("Resume Recording") } else { ns_string!("Pause Recording") });
+        self.replay.setEnabled(state.can_replay);
         self.fullscreen.setTitle(if state.fullscreen {
             ns_string!("Exit Full Screen")
         } else {

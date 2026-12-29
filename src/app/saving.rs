@@ -9,6 +9,19 @@ pub(super) fn show_recordings(chosen: Option<&std::path::Path>) {
     let _ = std::process::Command::new("open").arg(dir).spawn();
 }
 
+/// What a saved replay's notification says about its length. A clip
+/// starts on a keyframe, so it can be up to a second short of what was
+/// asked for; shorter than that means the buffer had no more to give.
+pub(super) fn replay_length_note(seconds: f64, asked: u32) -> String {
+    let whole = seconds.round() as u32;
+    let unit = if whole == 1 { "second" } else { "seconds" };
+    if seconds + 1.5 < f64::from(asked) {
+        format!("The last {whole} {unit}: all the replay buffer held.")
+    } else {
+        format!("The last {whole} {unit}.")
+    }
+}
+
 impl App {
     /// Open the system chooser for one of the save folders. The answer
     /// comes back as an event, so nothing waits on the panel.
@@ -93,6 +106,10 @@ impl App {
             if let Some(id) = self.settings.mic_device.clone() {
                 if !with_audio {
                     problem = Some("the capture device has no sound to mix it into".to_string());
+                } else if self.replay_has_mic && self.mic_for.as_ref() == Some(&id) && self.mic.is_some() {
+                    // The replay buffer already mixes this microphone in,
+                    // and the recording gets the sound it is mixed into.
+                    self.rec_has_mic = true;
                 } else {
                     match audio::open_mic(&id, self.mic_gain.clone()) {
                         Ok((mic, s)) => {
@@ -124,6 +141,41 @@ impl App {
                 quality: self.settings.quality,
             };
             self.recorder.start(dir.join(format!("Genki Arcade {}.mp4", settings::stamp())), options);
+        }
+    }
+
+    /// Save the last `last` seconds of the replay buffer, or all it may
+    /// hold with `None`, to the recordings folder. The B key, the keys 1
+    /// to 4, the toolbar button and the File menu all come here.
+    pub(super) fn save_replay(&mut self, last: Option<u32>, ctx: &egui::Context) {
+        if !self.settings.replay_on {
+            self.notify("Instant replay is off. Turn it on in Settings, Recording.", None, false);
+            return;
+        }
+        // A tail longer than the buffer gives the whole buffer, and the notification says so.
+        let asked = last.unwrap_or(self.settings.replay_length());
+        let settings::SaveDir { path: dir, unavailable: instead_of } =
+            settings::movies_dir(self.settings.recordings_dir.as_deref());
+        let _ = std::fs::create_dir_all(&dir);
+        // Two saves can land in the same second of the clock.
+        let stamp = settings::stamp();
+        let path = (1..)
+            .map(|n| match n {
+                1 => dir.join(format!("Genki Arcade Replay {stamp}.mp4")),
+                n => dir.join(format!("Genki Arcade Replay {stamp} ({n}).mp4")),
+            })
+            .find(|path| !path.exists())
+            .unwrap_or_else(|| dir.join("Genki Arcade Replay.mp4"));
+        let (tx, ctx) = (self.events_tx.clone(), ctx.clone());
+        let started = self.recorder.save_replay(last, path, move |result| {
+            let _ = tx.send(match result {
+                Ok((path, seconds)) => Event::ReplaySaved { path, instead_of, seconds, asked },
+                Err(e) => Event::Failed(format!("Replay failed: {e}")),
+            });
+            ctx.request_repaint();
+        });
+        if let Err(notice) = started {
+            self.notify(notice, None, false);
         }
     }
 
@@ -159,5 +211,21 @@ impl App {
                 ctx.request_repaint();
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::replay_length_note;
+
+    #[test]
+    fn a_replay_notification_states_the_real_length() {
+        // A clip starts on a keyframe, so up to a second short is still what was asked for.
+        assert_eq!(replay_length_note(14.6, 15), "The last 15 seconds.");
+        assert_eq!(replay_length_note(59.58, 60), "The last 60 seconds.");
+        // The 4 key against a 60 second buffer, and any key early in a session.
+        assert_eq!(replay_length_note(59.58, 120), "The last 60 seconds: all the replay buffer held.");
+        assert_eq!(replay_length_note(8.2, 15), "The last 8 seconds: all the replay buffer held.");
+        assert_eq!(replay_length_note(1.2, 30), "The last 1 second: all the replay buffer held.");
     }
 }

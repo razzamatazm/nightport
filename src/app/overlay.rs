@@ -253,6 +253,13 @@ impl App {
                             if tool(ui, glyph, "Record  R / Space", recording, CORAL).clicked() {
                                 self.toggle_recording(ctx);
                             }
+                            if self.settings.replay_on {
+                                let tip = "Save replay  B   (1 2 3 4 save the last 15, 30, 60, 120 s)";
+                                let saving = self.recorder.replay_saving();
+                                if tool(ui, icon::CLOCK_COUNTER_CLOCKWISE, tip, saving, TEAL).clicked() {
+                                    self.save_replay(None, ctx);
+                                }
+                            }
                             if recording {
                                 let paused = self.recorder.paused();
                                 let (glyph, tip) = if paused {
@@ -313,6 +320,15 @@ impl App {
             self.render_delay_ms,
             self.upload_ms
         ));
+        if let Some(held) = self.recorder.replay_held() {
+            let count = |c: &std::sync::atomic::AtomicU32| c.load(std::sync::atomic::Ordering::Relaxed);
+            lines.push(format!(
+                "replay {:.0} s held  {:.0} MB  skipped {}",
+                held.seconds,
+                held.bytes as f64 / 1e6,
+                count(&self.recorder.replay_skipped)
+            ));
+        }
         match (&self.monitor, &self.monitor_error) {
             (Some(m), _) => lines.push(format!(
                 "audio buffer {:.1} ms  path ≈ {:.0} ms  underruns {}",

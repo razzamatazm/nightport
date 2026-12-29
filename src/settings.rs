@@ -166,6 +166,11 @@ pub struct Settings {
     pub mic_gain: f32,
     pub codec: Codec,
     pub quality: Quality,
+    /// Instant replay: keep the last `replay_seconds` of the session
+    /// encoded in memory, ready to save.
+    pub replay_on: bool,
+    /// One of `replay::LENGTHS`. See `replay_length`.
+    pub replay_seconds: u32,
     /// Folders chosen for recordings and screenshots. `None` is "Genki
     /// Arcade" in the Movies or Pictures folder.
     pub recordings_dir: Option<PathBuf>,
@@ -217,6 +222,8 @@ impl Default for Settings {
             mic_gain: 1.0,
             codec: Codec::Auto,
             quality: Quality::Standard,
+            replay_on: false,
+            replay_seconds: 60,
             recordings_dir: None,
             screenshots_dir: None,
             mirror: false,
@@ -264,6 +271,13 @@ fn path() -> Option<PathBuf> {
 }
 
 impl Settings {
+    /// The replay buffer's length: `replay_seconds`, or the nearest length
+    /// on offer when a settings file holds something else.
+    pub fn replay_length(&self) -> u32 {
+        let lengths = crate::replay::LENGTHS;
+        lengths.into_iter().min_by_key(|l| l.abs_diff(self.replay_seconds)).unwrap_or(lengths[2])
+    }
+
     pub fn load() -> Self {
         path()
             .and_then(|p| std::fs::read(p).ok())
@@ -369,6 +383,16 @@ mod tests {
         assert_eq!(s.volume, 0.5);
         assert_eq!(s.fullscreen_display, None);
         assert!(!s.always_on_top);
+        // Instant replay is off until asked for, and a minute long.
+        assert!(!s.replay_on);
+        assert_eq!(s.replay_length(), 60);
+    }
+
+    #[test]
+    fn the_replay_length_is_one_of_those_on_offer() {
+        let length = |replay_seconds| Settings { replay_seconds, ..Settings::default() }.replay_length();
+        assert_eq!([15, 30, 60, 120].map(length), [15, 30, 60, 120]);
+        assert_eq!([0, 20, 45, 100, 9000].map(length), [15, 15, 30, 120, 120]);
     }
 
     #[test]

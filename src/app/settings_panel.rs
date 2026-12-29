@@ -32,6 +32,21 @@ impl App {
             Permission::Granted => self.mic_error.clone(),
         };
         let mic_level = meter_position(self.mic_level);
+        // What the replay buffer costs in memory at the mode in use.
+        let replay_size = {
+            let mode = self.main_active.as_ref().map(|req| (req.mode.width, req.mode.height, req.fps));
+            let (w, h, fps) =
+                mode.or_else(|| device.as_ref().map(|d| self.resolved_mode(d))).unwrap_or((1920, 1080, 60.0));
+            let bytes = crate::record::replay_bytes(
+                w as usize,
+                h as usize,
+                fps,
+                self.settings.codec,
+                self.settings.quality,
+                self.settings.replay_length(),
+            );
+            format!("up to about {:.0} MB", (bytes / 1e6 / 10.0).ceil() * 10.0)
+        };
         egui::Area::new(egui::Id::unique("settings"))
             .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -84.0))
             .order(egui::Order::Foreground)
@@ -292,6 +307,27 @@ impl App {
                     };
                     ui.label(RichText::new(note).size(11.5).color(MUTED));
                 });
+                row(ui, "Instant replay", |ui| {
+                    ui.checkbox(&mut s.replay_on, "Keep the last moments ready to save");
+                });
+                if s.replay_on {
+                    row(ui, "Length", |ui| {
+                        let mut length = s.replay_length();
+                        for seconds in crate::replay::LENGTHS {
+                            let label = if seconds < 120 { format!("{seconds} s") } else { "2 min".to_string() };
+                            ui.selectable_value(&mut length, seconds, label);
+                        }
+                        s.replay_seconds = length;
+                    });
+                    row(ui, "", |ui| {
+                        let note = format!(
+                            "B saves it all; 1 2 3 4 save the last 15, 30, 60, 120 s.\n\
+                             Held in memory while a session is live: {replay_size}.\n\
+                             A selected microphone stays open for the whole session."
+                        );
+                        ui.label(RichText::new(note).size(11.5).color(MUTED));
+                    });
+                }
 
                 section(ui, "Folders");
                 let folders = [

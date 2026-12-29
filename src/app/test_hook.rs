@@ -9,6 +9,17 @@ use super::App;
 use crate::settings::{Aspect, InsetShape};
 use crate::video::Effect;
 
+/// `--replay-save AT[:LAST][,AT[:LAST]...]`: when to save a replay, in
+/// seconds from the start of the run, and how much of the buffer: a number
+/// of seconds, or all of it when left out.
+fn replay_saves() -> Vec<(f32, Option<u32>)> {
+    let parse = |part: &str| {
+        let (at, last) = part.split_once(':').map_or((part, None), |(at, last)| (at, last.parse().ok()));
+        Some((at.parse().ok()?, last))
+    };
+    crate::selftest::arg("--replay-save").map(|list| list.split(',').filter_map(parse).collect()).unwrap_or_default()
+}
+
 /// Extra running time that the `--menu-click` flags need.
 fn click_time(args: &[String]) -> Duration {
     let clicks = args.iter().filter(|a| *a == "--menu-click").count() as u64;
@@ -31,10 +42,13 @@ impl App {
                 .and_then(|i| args.get(i + 1)?.parse::<f32>().ok())
                 .map_or(0.0, |n| (n - 1.8).max(0.0));
             self.test_extra = Duration::from_secs_f32(extra);
+            // A replay save gets three seconds after it to reach its file.
+            let saves = replay_saves().iter().map(|(at, _)| (at - 1.0).max(0.0)).fold(0.0, f32::max);
             // Menu clicks run 1.5 s apart, and the run lasts long enough for
             // the last of them to settle.
-            let length = Duration::from_secs(4) + self.test_extra + click_time(&args);
-            self.ui_shot = Some((path.into(), Instant::now() + length, false));
+            self.test_length =
+                Duration::from_secs(4) + self.test_extra.max(Duration::from_secs_f32(saves)) + click_time(&args);
+            self.ui_shot = Some((path.into(), Instant::now() + self.test_length, false));
         }
         let has = |flag: &str| args.iter().any(|a| a == flag);
         // Every test run starts from the same settings, unless it is a test
@@ -69,6 +83,10 @@ impl App {
             self.settings.codec = crate::settings::Codec::Hevc;
         }
         self.settings.quality = crate::selftest::quality_arg();
+        self.settings.replay_on = has("--replay-on");
+        if let Some(length) = crate::selftest::arg("--replay-length").and_then(|n| n.parse().ok()) {
+            self.settings.replay_seconds = length;
+        }
         // The folder settings. They only take effect with `--use-folders`:
         // without it a test run's own directory wins, as `ARCADE_DATA_DIR` does.
         self.settings.recordings_dir = crate::selftest::arg("--rec-dir").map(Into::into);
@@ -156,6 +174,18 @@ impl App {
             }
         }
 
+        // `--replay-save AT:LAST,...` saves replays through the same call as
+        // the keys, the toolbar button and the menu.
+        let elapsed = self.test_length.saturating_sub(left).as_secs_f32();
+        if let Some((_, last)) = replay_saves().get(self.test_replays).filter(|(at, _)| elapsed >= *at) {
+            self.test_replays += 1;
+            println!(
+                "replay save asked for at {elapsed:.2} s: {}",
+                last.map_or("all".into(), |n| format!("last {n} s"))
+            );
+            self.save_replay(*last, ctx);
+        }
+
         // `--menu-click "View>Stats Overlay"` chooses menu items as a click
         // would, one every 1.5 s from the first second on. `--window-info`
         // prints where the window is before each, and before the picture.
@@ -170,9 +200,7 @@ impl App {
             .filter_map(|(flag, path)| (flag == "--menu-click").then_some(path))
             .collect();
         if let Some(path) = clicks.get(self.test_clicks) {
-            let args: Vec<String> = std::env::args().collect();
-            let length = Duration::from_secs(4) + self.test_extra + click_time(&args);
-            let elapsed = length.saturating_sub(left);
+            let elapsed = self.test_length.saturating_sub(left);
             if elapsed >= Duration::from_millis(1000 + 1500 * self.test_clicks as u64) {
                 report(self);
                 self.test_clicks += 1;
@@ -189,6 +217,19 @@ impl App {
                 print!("{}", self.menu.dump());
             }
             self.ui_shot = Some((path.clone(), at, true));
+            if self.settings.replay_on {
+                let count = |c: &std::sync::atomic::AtomicU32| c.load(std::sync::atomic::Ordering::Relaxed);
+                let held = self.recorder.replay_held().unwrap_or_default();
+                println!(
+                    "replay buffered {} frames, skipped {}, left to a recording {}; holds {:.1} s, {:.1} MB; microphone {}",
+                    count(&self.recorder.replay_frames),
+                    count(&self.recorder.replay_skipped),
+                    count(&self.recorder.replay_yielded),
+                    held.seconds,
+                    held.bytes as f64 / 1e6,
+                    if self.replay_has_mic { "mixed in" } else { "not mixed in" }
+                );
+            }
             if has("--mic-meter") {
                 println!(
                     "microphone {} at the end; loudest peak {:.4} ({:.0}% of the meter)",
