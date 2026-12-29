@@ -102,11 +102,12 @@ picture shows with bars at the sides; nothing is cropped.
 
 ## Instant replay
 
-While it is on and a session is live, the feed is encoded a second time,
-into memory. That costs:
+While it is on and a session is live, the feed is encoded into memory.
+That costs:
 
 - Encoder time and some CPU for the whole session, not only while
-  recording.
+  recording. A recording made while the buffer is on costs no second
+  encode: see below.
 - Memory: the video bitrate times the length, at most. A minute of 4K60 at
   Standard quality is about 320 MB, a minute of 1080p60 about 120 MB, and
   two minutes of 4K60 at High about 920 MB. A still picture takes far
@@ -120,12 +121,19 @@ quality or the shape starts it again; changing the length does not.
 
 A recording and the buffer are independent: either can start and stop
 without the other noticing, and pausing a recording does not pause the
-buffer. They do share the Mac's one hardware encoder, which cannot carry
-two full streams of the larger pictures. So while a recording is being
-written the buffer keeps every frame up to 1080p60, every second frame at
-1440p60 and 1080p120, and every third at 1440p120 and 4K60. A replay
-saved across a recording plays at that lower rate for the stretch they
-share. The recording never loses a frame to the buffer.
+buffer. Both keep every frame at every mode. The Mac's one hardware
+encoder cannot carry two full streams of the larger pictures, so the feed
+is encoded once and the compressed frames go to both the file and the
+buffer. A recording therefore begins and resumes on a keyframe asked for
+at that frame, which the buffer gets as well, and while the buffer is on a
+recording has a keyframe every second, as the buffer does, instead of
+every two.
+
+If a recording asks for a different stream from the one the buffer holds
+(the codec, the quality or the shape changed in the last moment before
+the press, before the buffer had started again), each gets an encoder of
+its own until the buffer catches up, and at the larger modes either may
+then skip frames.
 
 ## Keys
 
@@ -206,8 +214,9 @@ folders chosen in Settings.
 `cargo test` covers mode selection, the colour maths, the resampler, the
 recording level fix, the bitrate at each quality, where a pause cuts the
 picture and the sound, the order save folders resolve in, the inset's
-colour conversion and placement, and the replay buffer: what it keeps,
-which part a save takes, and where a clip's sound goes against its picture.
+colour conversion and placement, how an encoded frame finds the files it
+is for, and the replay buffer: what it keeps, which part a save takes, and
+where a clip's sound goes against its picture.
 
 ## Layout
 
@@ -215,7 +224,8 @@ which part a save takes, and where a clip's sound goes against its picture.
     src/video.rs     GPU upload, colour conversion, presentation, stills
     src/shaders/     convert.wgsl (YUV to RGB), present.wgsl (scale and effects)
     src/audio.rs     low-latency passthrough
-    src/record.rs    AVAssetWriter recording, microphone mix, the replay buffer's encoder
+    src/encoder.rs   the hardware encoder, and the copying of its output to the files
+    src/record.rs    recording, microphone mix, pause and resume, the replay buffer's writers
     src/replay.rs    instant replay: the buffer in memory and saving from it
     src/inset.rs     the webcam inset as drawn into recordings
     src/app/         the UI: mod.rs (window, frame loop, hotkeys), session.rs (devices and

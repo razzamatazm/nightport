@@ -29,12 +29,21 @@ done once per frame or block for both (`Recorder::fix_levels`,
 `with_inset`, `mix`). Work that should reach files belongs there, not in
 one consumer, or the two drift.
 
-Both encode on the Mac's one hardware encoder. The replay buffer must
-never cost a recording a frame: it skips for itself when its encoder is
-behind, and takes a share of the frames while a recording is written
-(`replay_share` in `src/record.rs`). A change to either encoder's load
-needs the frame counts above with the buffer on and a recording running,
-and the recording must still skip none.
+The picture is encoded once for both. The Mac's one hardware encoder
+cannot carry two full streams of the larger pictures, so a recording and
+the replay buffer share a `Feed` (`src/encoder.rs`) and each only packages
+its compressed frames. Do not give either an encoder of its own: the
+exception is a recording that asks for a different stream from the
+buffer's, which `Recorder::open_recording` handles. A change to the
+encoder's load, or to what runs on its output thread (`Feed::open`'s
+callback, `Track::take`), needs the frame counts above with the buffer on
+and a recording running, and neither may skip a frame.
+
+A compressed frame leans on the one before it. A writer that misses one
+takes nothing until the next keyframe (`Gate`), and a frame handed to the
+encoder comes back later, on another thread, so what it is for goes in
+with it (`Route`) and is never read from the recorder's state when it
+comes out.
 
 Write to the encoder's pixel buffers; do not read them back. Reading a
 plane the pool handed out cost 100 ns a pixel on the 4:2:0 path, 10 ms a

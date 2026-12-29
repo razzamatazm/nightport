@@ -109,12 +109,14 @@ In zsh, pass flags as separate words. A variable holding several
 the clip's length, the frames the buffer took and the frames its encoder
 skipped. `--buffer` is the Length setting. `--last 15,30,all` saves several
 tails one after another, each to its own file. `--with-recording PATH` makes
-a ten second normal recording around the save, starting five seconds before
-it, and prints that recording's frames taken and skipped: zero skipped is
-the bar, with the buffer on. The buffer then reports how many frames it
-"left to the recording" (see `replay_share` in `src/record.rs`).
+a normal recording around the save, starting five seconds before it and
+ten seconds long (`--recording-seconds N` changes that, and `--pause
+AT:FOR` pauses it, timed from its start), and prints that recording's
+frames taken and skipped. Zero skipped is the bar for the recording and
+for the buffer alike: the two share one encoder (`src/encoder.rs`).
 `RUST_LOG=arcade=info` prints where each clip and each recording starts on
-the capture clock.
+the capture clock, and whether a recording went on the buffer's encoder or
+one of its own. It should say the buffer's.
 
 In the window, `--replay-on` with `--replay-save` exercises the same call
 the keys make, and `--menu-click "File>Save Replay"` the menu item:
@@ -143,25 +145,43 @@ The last frame of each clip against the last frame of a recording of the
 same picture: mean difference 0.000 code values at all three sizes, black
 at 0 and white at 255.
 
-A normal ten second recording with the buffer on, and a replay saved
-during it:
+A normal ten second recording with the buffer on (Length 30), and a
+replay of the whole buffer saved five seconds into it. The clip's rate is
+that of its frames across all 30 seconds, the recorded stretch included:
 
-| Mode | Recording: written, skipped | Buffer during it |
-| --- | --- | --- |
-| 1080p60 | 601, 0 | every frame, 0 skipped |
-| 1080p120 | 1199, 0 | every second frame, 0 skipped |
-| 1440p60 | 600, 0 | every second frame, 0 skipped |
-| 1440p120 | 1195 and 1192, 0 | every third frame, 0 skipped |
-| 4K60 (56 to 60 delivered) | 563 and 540, 0; in the window 588, 0 | every third frame, 0 skipped |
+| Mode | Recording: written, skipped | Buffer over 45 s: taken, skipped | Clip |
+| --- | --- | --- | --- |
+| 1080p60 | 599, 0 | 2669, 0 | 29.77 s, 60.00 fps |
+| 1080p120 (the source's rate, about 104) | 1035, 0 | 4536, 0 | 29.82 s, 104.74 fps |
+| 1440p60 (about 54 over USB) | 525, 0 | 2472, 0 | 29.67 s, 55.31 fps |
+| 1440p120 | 1200, 0 | 5321, 0 | 29.73 s, 120.00 fps |
+| 4K60 | 600, 0 | 2629, 0 | 29.72 s, 59.93 fps |
 
-That share is what the one hardware encoder on this Mac carries. One step
-more and the recording skips: with the buffer taking every frame, a 4K60
-recording skipped 100 of 530 frames, 1440p120 320 of 1197, 1080p120 221 of
-1198 and 1440p60 29 of 600; with every second frame, 4K60 skipped 61 of 587
-and 1440p120 100 of 1195. Asking either encoder to favour speed, or giving
-the two different codecs, changed nothing. The 4K60 rows were taken at up
-to 60 delivered frames a second but mostly below it. Repeat them with a
-console at 60 Hz when one is connected.
+The capture dropped no frames in any of these. In each clip the frame the
+recording began on is a keyframe, between the buffer's own once a second,
+and the recording's file opens on that same frame.
+
+The recording and the buffer keep every frame because the feed is encoded
+once for both. Before that each had an encoder session of its own, and the
+one hardware encoder on this Mac could not carry two: with the buffer
+taking every frame, a 4K60 recording skipped 100 of 530 frames, 1440p120
+320 of 1197, 1080p120 221 of 1198 and 1440p60 29 of 600. Asking either
+session to favour speed, or giving the two different codecs, changed
+nothing. Two sessions still happen when a recording asks for a different
+stream from the buffer's (see the README), and the log then says the
+recording has an encoder of its own.
+
+The encoder holds one to four frames when it keeps pace and up to ten in
+its first second, at 4K60 and at 1440p120. A frame is skipped when it holds
+sixteen (`BEHIND` in `src/encoder.rs`); at six, a buffer lost four to
+seven frames in its first second.
+
+`cargo test --release -- --ignored --nocapture
+one_encoder_feeds_a_recording_and_the_replay_buffer` runs the same
+arrangement with no card: twelve seconds of 4K60 noise, a recording from
+3 s to 10 s paused for a second, and a clip cut across its end. It counts
+the frames in both files and checks the recording plays straight through
+its pause.
 
 With the setting off no second encoder is opened (the log shows only the
 recorder's warm-up), and a 14 second 4K window run with a recording used
@@ -178,11 +198,11 @@ the Length at 60:
 
 | Seconds in | Held |
 | --- | --- |
-| 30 | 148.7 MB |
-| 60 | 300.2 MB |
-| 70 | 318.5 MB |
-| 100 | 317.2 MB |
-| 140 | 316.5 MB |
+| 30 | 147.8 MB |
+| 60 | 298.9 MB |
+| 70 | 317.9 MB |
+| 100 | 316.5 MB |
+| 140 | 316.3 MB |
 
 So about 320 MB for a minute of 4K60 at Standard quality, which is the
 bitrate (5 MB a second) times 63 seconds. The card's still picture took
@@ -205,15 +225,20 @@ track that starts late is padded rather than moved.
 | Run | Recording | Clips |
 | --- | --- | --- |
 | 1080p60, last 5 s and all | 71.07 ms | 71.05, 71.10 ms |
-| 1440p120, last 15 s and all, the buffer on every third frame for the last 5 s | 80.97 ms | 81.02, 80.99 ms |
+| 1440p120, last 15 s and all | 80.97 ms | 81.02, 80.99 ms |
 | 4K60, the same | 78.21 ms | 78.20, 78.18 ms |
+| 4K60, last 5 s and all, with the picture and the sound in writers of their own | 71.75 ms | 71.66, 71.72 ms |
 | Window, 1080p120, five clips of 15 to 60 s | 23.55 ms | 23.72 to 23.73 ms |
 
-The clip's sound is placed from the start times written in the first
-fragment (`sound_ahead` in `src/replay.rs`). Read back through
-AVFoundation alone, each track of the scratch file counts from zero and
-the sound lands up to 20 ms from the picture; with the final file's time
-scale left at 600 it lands up to 1.7 ms early.
+The buffer keeps its picture and its sound in two writers, because one
+writer will not make fragments from a picture it is handed compressed and
+a sound it compresses itself ("AVAssetWriter does not support encoding of
+audio track and passthrough of video track at same time for file type
+profile MPEG4AppleHLS"). The clip's sound is placed from the start times
+written in the first fragment of each (`sound_ahead` in `src/replay.rs`).
+Read back through AVFoundation alone, each track of a scratch file counts
+from zero and the sound lands up to 20 ms from the picture; with the final
+file's time scale left at 600 it lands up to 1.7 ms early.
 
 A clip that begins where the buffer began is missing its first click:
 that is the microphone's resampler filling, as at the start of a
