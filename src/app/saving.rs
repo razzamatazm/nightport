@@ -120,6 +120,19 @@ impl App {
         }
     }
 
+    /// Pause the recording, or carry on with it. Only the file waits: the
+    /// picture and the sound stay live.
+    pub(super) fn toggle_pause(&mut self) {
+        if self.recorder.elapsed().is_none() {
+            return;
+        }
+        if self.recorder.paused() {
+            self.recorder.resume();
+        } else {
+            self.recorder.pause();
+        }
+    }
+
     pub(super) fn stop_recording(&mut self) {
         self.stop_recording_with(None);
     }

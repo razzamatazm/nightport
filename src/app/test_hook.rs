@@ -107,19 +107,31 @@ impl App {
 
         if std::env::args().any(|a| a == "--rec") {
             let recording = self.recorder.elapsed().is_some();
+            // `--pause AT:FOR,...` pauses and resumes through the same call as the key and the button.
+            if let (true, Some(began)) = (recording, self.test_rec_began) {
+                let pauses = crate::selftest::pauses_arg();
+                if crate::selftest::paused_at(&pauses, began.elapsed().as_secs_f32()) != self.recorder.paused() {
+                    self.toggle_pause();
+                }
+            }
             if self.test_step == 0
                 && left < Duration::from_millis(2500) + self.test_extra
                 && self.main_src.size().is_some()
             {
                 self.test_step = 1;
+                self.test_rec_began = Some(Instant::now());
                 self.toggle_recording(ctx);
             } else if self.test_step == 1 && left < Duration::from_millis(1200) {
                 self.test_step = 2;
                 self.take_screenshot(ctx);
-            } else if self.test_step == 2 && left < Duration::from_millis(700) && recording {
+            } else if self.test_step == 2 && left < Duration::from_millis(700) && recording && !has("--rec-leave") {
                 self.test_step = 3;
                 let count = |c: &std::sync::atomic::AtomicU32| c.load(std::sync::atomic::Ordering::Relaxed);
                 let stats = &self.main.slot.stats;
+                if let Some(t) = self.recorder.elapsed() {
+                    let state = if self.recorder.paused() { ", paused" } else { "" };
+                    println!("timer reads {:.2} s{state}", t.as_secs_f32());
+                }
                 println!(
                     "recorded {} frames, skipped {}; capture dropped {} of {} since start",
                     count(&self.recorder.written),

@@ -194,6 +194,8 @@ pub struct App {
     ephemeral: bool,
     test_step: u8,
     test_extra: Duration,
+    /// When the test recording began, for `--pause`.
+    test_rec_began: Option<Instant>,
     /// Test hook (`--settings-scroll N`): how far down the settings panel is scrolled.
     test_scroll: Option<f32>,
     /// Test hook (`--mic-meter`): the highest level the microphone meter reached.
@@ -289,6 +291,7 @@ impl App {
             ephemeral: false,
             test_step: 0,
             test_extra: Duration::ZERO,
+            test_rec_began: None,
             test_scroll: None,
             test_mic_peak: 0.0,
         };
@@ -510,6 +513,9 @@ impl App {
         }
         if pressed(Key::R) || pressed(Key::Space) {
             self.toggle_recording(ctx);
+        }
+        if pressed(Key::K) {
+            self.toggle_pause();
         }
         if pressed(Key::M) {
             self.settings.mirror = !self.settings.mirror;
