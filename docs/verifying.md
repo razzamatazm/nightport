@@ -39,12 +39,26 @@ printed as `saved PATH`.
 | `--settings`, `--stats`, `--idle` | Settings panel open, stats overlay on, do not start capture. |
 | `--crt`, `--sharpen` | Effect. |
 | `--menu-dump` | Print the menu bar as built: every title, shortcut, check mark and disabled item. |
-| `--menu-click PATH` | Choose a menu item as a click would, for example `"View>Stats Overlay"`. The application menu is `App`. Repeatable; they run 300 ms apart from the first second. |
+| `--menu-click PATH` | Choose a menu item as a click would, for example `"View>Stats Overlay"`. The application menu is `App`. Repeatable; they run 1.5 s apart from the first second, and the run lengthens to fit them. |
+| `--window-info` | Print the window's size, position, display and level before each menu click and before the picture is saved. |
+| `--keep-settings` | Load and save settings as a normal launch does, to test what a relaunch remembers. Use with `ARCADE_DATA_DIR`. The flags above that set a setting still apply. |
 
 Mouse and keyboard input cannot be driven this way, and the saved picture is
 the window, not the menu bar. `--menu-click` runs an item's action without
 opening the menu, so it does not prove a shortcut reaches the item. Say so
 when a change depends on any of these.
+
+Fullscreen on a chosen display, from another display and back:
+
+    target/release/arcade --ui-shot /tmp/x.png --idle --window-info \
+        --menu-click "View>Full Screen On>NAME" \
+        --menu-click "View>Enter Full Screen" --menu-click "View>Exit Full Screen"
+
+The third line printed should show the window at the display's full size,
+and the last the frame it started with. macOS refuses fullscreen to an app
+it will not bring to the front, which includes every app while the screen
+is locked: the window then moves to the display, stays its own size, and is
+put back three seconds later.
 
 Measured on a ShadowCast 3 with a PS5 source, ten-second recordings:
 

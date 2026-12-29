@@ -17,6 +17,7 @@ use crate::record::{self, Recorder};
 use crate::settings::{self, Aspect, InsetShape, LevelsMode, Settings};
 use crate::video::{self, Effect, Gpu, Inset, Levels, Look, Source};
 
+mod displays;
 mod menu;
 mod overlay;
 mod saving;
@@ -155,6 +156,8 @@ pub struct App {
     toast: Option<Toast>,
 
     menu: menu::MenuBar,
+    /// The window as AppKit sees it, for moving it between displays.
+    place: Option<displays::WindowPlace>,
     settings_open: bool,
     fullscreen: bool,
     last_activity: Instant,
@@ -245,6 +248,7 @@ impl App {
             events_rx,
             toast: None,
             menu: menu::MenuBar::install(wake),
+            place: displays::WindowPlace::new(cc),
             settings_open: false,
             fullscreen: false,
             last_activity: Instant::now(),
@@ -341,8 +345,16 @@ impl App {
         self.settings.effect = if self.settings.effect == effect { Effect::None } else { effect };
     }
 
+    /// Enter or leave fullscreen. Entering goes to the display chosen in
+    /// View, Full Screen On when it is connected, and otherwise stays on the
+    /// display the window is on.
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
         self.fullscreen = !self.fullscreen;
+        if self.fullscreen {
+            if let (Some(place), Some(display)) = (&self.place, &self.settings.fullscreen_display) {
+                place.move_to(display);
+            }
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
     }
 
@@ -369,6 +381,7 @@ impl App {
                 Command::Screenshot | Command::Record => {}
                 Command::ShowRecordings => saving::show_recordings(),
                 Command::Fullscreen => self.toggle_fullscreen(ctx),
+                Command::FullscreenOn(display) => self.settings.fullscreen_display = display,
                 Command::Stats => self.toggle_stats(),
             }
         }
@@ -384,6 +397,7 @@ impl App {
             // for the last file to finish saving.
             can_record: session && (recording || (self.main_src.size().is_some() && !self.recorder.busy())),
             fullscreen: self.fullscreen,
+            fullscreen_display: self.settings.fullscreen_display.clone(),
             stats: self.settings.show_stats,
         }
     }
@@ -451,6 +465,9 @@ impl App {
         // going through `toggle_fullscreen`.
         if let Some(fullscreen) = ctx.input(|i| i.viewport().fullscreen) {
             self.fullscreen = fullscreen;
+        }
+        if let Some(place) = &self.place {
+            place.settle();
         }
 
         let peak = self.audio_shared.take_peak();

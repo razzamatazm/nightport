@@ -154,6 +154,9 @@ pub struct Settings {
     pub pip_pan_x: f32,
     pub pip_pan_y: f32,
     pub auto_start: bool,
+    /// Display that fullscreen uses, by the system's UUID for it. `None`,
+    /// or a display that is not connected, is the one the window is on.
+    pub fullscreen_display: Option<String>,
     pub show_stats: bool,
 }
 
@@ -191,6 +194,7 @@ impl Default for Settings {
             pip_pan_x: 0.0,
             pip_pan_y: 0.0,
             auto_start: true,
+            fullscreen_display: None,
             show_stats: false,
         }
     }
@@ -254,4 +258,24 @@ pub fn movies_dir() -> PathBuf {
 
 pub fn stamp() -> String {
     chrono::Local::now().format("%Y-%m-%d at %H.%M.%S").to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_from_before_a_field_existed_still_loads() {
+        let s: Settings = serde_json::from_str(r#"{"volume": 0.5}"#).unwrap();
+        assert_eq!(s.volume, 0.5);
+        assert_eq!(s.fullscreen_display, None);
+    }
+
+    #[test]
+    fn the_fullscreen_display_survives_a_save() {
+        let s =
+            Settings { fullscreen_display: Some("37D8832A-2D66-02CA-B9F7-8F30A301B230".into()), ..Settings::default() };
+        let back: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+    }
 }

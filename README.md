@@ -108,7 +108,10 @@ pressed with Cmd held does nothing unless it is listed here.
 | Cmd-I | Stats overlay |
 | Cmd-W, Cmd-Q | Close the window and quit, finishing any recording first |
 
-Double-clicking the picture also toggles fullscreen. When a capture card is
+Double-clicking the picture also toggles fullscreen. View, Full Screen On
+picks the display fullscreen uses, whichever way it is entered; the window
+goes back where it was afterwards. The choice is remembered, and while that
+display is unplugged fullscreen uses the display the window is on. When a capture card is
 connected and access was granted before, capture starts as the app opens
 (Settings, General turns that off).
 
@@ -149,7 +152,8 @@ recording level fix and the inset's colour conversion and placement.
     src/inset.rs     the webcam inset as drawn into recordings
     src/app/         the UI: mod.rs (window, frame loop, hotkeys), session.rs (devices and
                      engines), saving.rs (screenshots, recordings), overlay.rs (bars, inset,
-                     stats), settings_panel.rs, menu.rs (the menu bar), test_hook.rs
+                     stats), settings_panel.rs, menu.rs (the menu bar), displays.rs (the
+                     fullscreen display), test_hook.rs
     src/power.rs     keeps the display awake while live
     src/settings.rs  persisted settings
     src/selftest.rs  the diagnostics above

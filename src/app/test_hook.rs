@@ -9,6 +9,12 @@ use super::App;
 use crate::settings::{Aspect, InsetShape};
 use crate::video::Effect;
 
+/// Extra running time that the `--menu-click` flags need.
+fn click_time(args: &[String]) -> Duration {
+    let clicks = args.iter().filter(|a| *a == "--menu-click").count() as u64;
+    Duration::from_millis((1500 * clicks).saturating_sub(2500))
+}
+
 impl App {
     /// Apply `--ui-shot` and its companion flags. Returns true for a test
     /// run, which never writes settings back.
@@ -25,11 +31,18 @@ impl App {
                 .and_then(|i| args.get(i + 1)?.parse::<f32>().ok())
                 .map_or(0.0, |n| (n - 1.8).max(0.0));
             self.test_extra = Duration::from_secs_f32(extra);
-            self.ui_shot = Some((path.into(), Instant::now() + Duration::from_secs(4) + self.test_extra, false));
+            // Menu clicks run 1.5 s apart, and the run lasts long enough for
+            // the last of them to settle.
+            let length = Duration::from_secs(4) + self.test_extra + click_time(&args);
+            self.ui_shot = Some((path.into(), Instant::now() + length, false));
         }
-        // Every test run starts from the same settings.
-        self.settings = crate::settings::Settings::default();
         let has = |flag: &str| args.iter().any(|a| a == flag);
+        // Every test run starts from the same settings, unless it is a test
+        // of what a relaunch remembers.
+        let keep = has("--keep-settings");
+        if !keep {
+            self.settings = crate::settings::Settings::default();
+        }
         self.settings_open = has("--settings");
         self.want_running = !has("--idle");
         self.settings.pip_on = has("--pip");
@@ -73,7 +86,7 @@ impl App {
         }
         // A test run must not overwrite the user's settings.
         self.saved = self.settings.clone();
-        self.ephemeral = true;
+        self.ephemeral = !keep;
         true
     }
 }
@@ -115,14 +128,24 @@ impl App {
         }
 
         // `--menu-click "View>Stats Overlay"` chooses menu items as a click
-        // would, one every 300 ms from the first second on.
+        // would, one every 1.5 s from the first second on. `--window-info`
+        // prints where the window is before each, and before the picture.
+        let info = std::env::args().any(|a| a == "--window-info");
+        let report = |app: &App| {
+            if let Some(place) = app.place.as_ref().filter(|_| info) {
+                println!("{}", place.describe());
+            }
+        };
         let clicks: Vec<String> = std::env::args()
             .zip(std::env::args().skip(1))
             .filter_map(|(flag, path)| (flag == "--menu-click").then_some(path))
             .collect();
         if let Some(path) = clicks.get(self.test_clicks) {
-            let elapsed = (Duration::from_secs(4) + self.test_extra).saturating_sub(left);
-            if elapsed >= Duration::from_millis(1000 + 300 * self.test_clicks as u64) {
+            let args: Vec<String> = std::env::args().collect();
+            let length = Duration::from_secs(4) + self.test_extra + click_time(&args);
+            let elapsed = length.saturating_sub(left);
+            if elapsed >= Duration::from_millis(1000 + 1500 * self.test_clicks as u64) {
+                report(self);
                 self.test_clicks += 1;
                 match self.menu.click(path) {
                     Ok(()) => println!("chose {path}"),
@@ -132,6 +155,7 @@ impl App {
         }
 
         if !asked && left.is_zero() {
+            report(self);
             if std::env::args().any(|a| a == "--menu-dump") {
                 print!("{}", self.menu.dump());
             }

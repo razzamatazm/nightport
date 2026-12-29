@@ -3,12 +3,15 @@
 //! cannot drift. The app hands the menu its state once a frame and the items
 //! follow it: titles, checks, and whether they can be chosen.
 
+use std::cell::RefCell;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 use objc2::rc::Retained;
-use objc2::runtime::{NSObject, NSObjectProtocol, Sel};
+use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
-use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem};
+use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuDelegate, NSMenuItem};
+
+use super::displays;
 use objc2_foundation::{ns_string, NSDictionary, NSNumber, NSString, NSUserDefaults};
 
 const APP_NAME: &str = "Genki Arcade";
@@ -22,6 +25,8 @@ pub enum Command {
     Record,
     ShowRecordings,
     Fullscreen,
+    /// Use this display for fullscreen. `None` is the one the window is on.
+    FullscreenOn(Option<String>),
     Stats,
 }
 
@@ -47,6 +52,8 @@ pub struct State {
     /// A recording can start or stop now.
     pub can_record: bool,
     pub fullscreen: bool,
+    /// The display chosen for fullscreen, by its id.
+    pub fullscreen_display: Option<String>,
     pub stats: bool,
 }
 
@@ -54,6 +61,8 @@ struct TargetIvars {
     tx: Sender<Command>,
     /// Asks the app for a frame, so a command runs without waiting for input.
     wake: Box<dyn Fn()>,
+    /// The display chosen for fullscreen, for the check mark in the submenu.
+    chosen_display: RefCell<Option<String>>,
 }
 
 define_class!(
@@ -71,14 +80,29 @@ define_class!(
             };
             self.send(command.clone());
         }
+
+        #[unsafe(method(chooseDisplay:))]
+        fn choose_display(&self, sender: &NSMenuItem) {
+            let id = sender.representedObject().and_then(|o| o.downcast::<NSString>().ok()).map(|s| s.to_string());
+            self.send(Command::FullscreenOn(id));
+        }
     }
 
     unsafe impl NSObjectProtocol for Target {}
+
+    unsafe impl NSMenuDelegate for Target {
+        // Sent before the "Full Screen On" submenu opens. The list is built
+        // here so it is never stale after a display comes or goes.
+        #[unsafe(method(menuNeedsUpdate:))]
+        fn menu_needs_update(&self, menu: &NSMenu) {
+            self.list_displays(menu);
+        }
+    }
 );
 
 impl Target {
     fn new(mtm: MainThreadMarker, tx: Sender<Command>, wake: Box<dyn Fn()>) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(TargetIvars { tx, wake });
+        let this = Self::alloc(mtm).set_ivars(TargetIvars { tx, wake, chosen_display: RefCell::new(None) });
         // SAFETY: `this` was just allocated with its ivars set, and NSObject's init has no other
         // preconditions.
         unsafe { msg_send![super(this), init] }
@@ -87,6 +111,36 @@ impl Target {
     fn send(&self, command: Command) {
         let _ = self.ivars().tx.send(command);
         (self.ivars().wake)();
+    }
+
+    /// Fill the "Full Screen On" submenu: the window's own display, then
+    /// each connected display, with a check on the chosen one.
+    fn list_displays(&self, menu: &NSMenu) {
+        let mtm = self.mtm();
+        let chosen = self.ivars().chosen_display.borrow().clone();
+        let add = |title: &str, id: Option<&str>, on: bool| {
+            let item = item(mtm, title, Some(sel!(chooseDisplay:)), "", CMD);
+            if let Some(id) = id {
+                // SAFETY: a string is a valid represented object, and the item retains it.
+                unsafe { item.setRepresentedObject(Some(&NSString::from_str(id))) };
+            }
+            // SAFETY: the target implements `chooseDisplay:` and outlives the menu it fills.
+            unsafe { item.setTarget(Some(self)) };
+            check(&item, on);
+            menu.addItem(&item);
+            item
+        };
+        menu.removeAllItems();
+        add("Display with the Window", None, chosen.is_none());
+        separator(mtm, menu);
+        let displays = displays::list(mtm);
+        for display in &displays {
+            add(&display.name, Some(&display.id), chosen.as_deref() == Some(&display.id));
+        }
+        // The choice is kept while its display is away. Show that it is.
+        if let Some(id) = chosen.filter(|id| !displays.iter().any(|d| d.id == *id)) {
+            add("Chosen Display (Not Connected)", Some(&id), true).setEnabled(false);
+        }
     }
 }
 
@@ -97,6 +151,7 @@ pub struct MenuBar {
     screenshot: Retained<NSMenuItem>,
     record: Retained<NSMenuItem>,
     fullscreen: Retained<NSMenuItem>,
+    displays: Retained<NSMenu>,
     stats: Retained<NSMenuItem>,
     shown: Option<State>,
 }
@@ -194,6 +249,12 @@ impl MenuBar {
         let view = menu(mtm, &bar, "View");
         view.setAutoenablesItems(false);
         let fullscreen = own(&view, Command::Fullscreen, "Enter Full Screen", "f", CMD | NSEventModifierFlags::Control);
+        let displays = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("Full Screen On"));
+        displays.setAutoenablesItems(false);
+        displays.setDelegate(Some(ProtocolObject::from_ref(&*target)));
+        let holder = item(mtm, "Full Screen On", None, "", CMD);
+        holder.setSubmenu(Some(&displays));
+        view.addItem(&holder);
         separator(mtm, &view);
         let stats = own(&view, Command::Stats, "Stats Overlay", "i", CMD);
 
@@ -215,7 +276,7 @@ impl MenuBar {
         app.setMainMenu(Some(&bar));
         app.setWindowsMenu(Some(&window));
 
-        let mut this = Self { target, rx, screenshot, record, fullscreen, stats, shown: None };
+        let mut this = Self { target, rx, screenshot, record, fullscreen, displays, stats, shown: None };
         this.sync(&State::default());
         this
     }
@@ -242,12 +303,14 @@ impl MenuBar {
         } else {
             ns_string!("Enter Full Screen")
         });
+        self.target.ivars().chosen_display.replace(state.fullscreen_display.clone());
         check(&self.stats, state.stats);
         self.shown = Some(state.clone());
     }
 
     /// The menu bar as built, one item a line, for `--menu-dump`.
     pub fn dump(&self) -> String {
+        self.target.list_displays(&self.displays);
         let mut out = String::new();
         if let Some(bar) = NSApplication::sharedApplication(self.mtm()).mainMenu() {
             for (i, top) in bar.itemArray().iter().enumerate() {
@@ -292,6 +355,9 @@ impl MenuBar {
 
     /// Bring a menu up to date the way opening it would.
     fn refresh(&self, menu: &NSMenu) {
+        if *menu == *self.displays {
+            self.target.list_displays(menu);
+        }
         menu.update();
     }
 
