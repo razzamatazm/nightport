@@ -61,6 +61,31 @@ pub fn quality_arg() -> crate::settings::Quality {
     }
 }
 
+/// `--codec h264|hevc` overrides the automatic choice.
+fn codec_arg() -> crate::settings::Codec {
+    match arg("--codec").as_deref() {
+        Some("h264") => crate::settings::Codec::H264,
+        Some("hevc") => crate::settings::Codec::Hevc,
+        _ => crate::settings::Codec::Auto,
+    }
+}
+
+/// `--mic NAME`: open a microphone to mix in, as the app does. The first
+/// half keeps the microphone open; the second goes to the recorder.
+fn mic_arg(has_sound: bool) -> Result<Option<(crate::audio::Mic, crate::audio::MicSource)>, String> {
+    let Some(name) = arg("--mic") else {
+        return Ok(None);
+    };
+    let inputs = crate::audio::devices().inputs;
+    let dev = inputs.iter().find(|d| d.name.to_lowercase().contains(&name.to_lowercase())).ok_or("mic not found")?;
+    if !has_sound {
+        return Err("the capture device has no sound to mix the microphone into".into());
+    }
+    println!("mixing in {}", dev.name);
+    let gain = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits()));
+    crate::audio::open_mic(&dev.id, gain).map(Some)
+}
+
 /// `--pause AT:FOR[,AT:FOR...]`: stretches to pause a test recording for,
 /// in seconds from its start. One that runs past the end stops the
 /// recording while paused.
@@ -245,29 +270,9 @@ pub fn record(out: &str) -> Result<(), String> {
         return Err(e);
     }
     let _ = std::fs::remove_file(out);
-    // `--mic NAME` mixes a microphone in, as the app does.
-    let gain = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits()));
-    let mic = match arg("--mic") {
-        Some(name) => {
-            let inputs = crate::audio::devices().inputs;
-            let dev =
-                inputs.iter().find(|d| d.name.to_lowercase().contains(&name.to_lowercase())).ok_or("mic not found")?;
-            if audio.is_none() {
-                return Err("the capture device has no sound to mix the microphone into".into());
-            }
-            println!("mixing in {}", dev.name);
-            Some(crate::audio::open_mic(&dev.id, gain.clone())?)
-        }
-        None => None,
-    };
-    let (_mic, source) = mic.map(|(m, s)| (Some(m), Some(s))).unwrap_or((None, None));
+    let (_mic, source) = mic_arg(audio.is_some())?.map(|(m, s)| (Some(m), Some(s))).unwrap_or((None, None));
     let display_aspect = aspect_arg();
-    // `--codec h264|hevc` overrides the automatic choice.
-    let codec = match arg("--codec").as_deref() {
-        Some("h264") => crate::settings::Codec::H264,
-        Some("hevc") => crate::settings::Codec::Hevc,
-        _ => crate::settings::Codec::Auto,
-    };
+    let codec = codec_arg();
     recorder.start(
         out.into(),
         crate::record::Options {
@@ -314,5 +319,142 @@ pub fn record(out: &str) -> Result<(), String> {
         capture.slot.stats.frames.load(Ordering::Relaxed),
         capture.slot.stats.dropped.load(Ordering::Relaxed)
     );
+    Ok(())
+}
+
+/// `arcade --replay out.mp4 [--mode WxH@FPS] [--seconds N] [--buffer N] [--last N[,N...]]`:
+/// run the replay buffer headless for a while, then save from it.
+///
+/// `--buffer` is the Length setting (60), `--seconds` how long the buffer
+/// runs before the save (12), and `--last` the tail to save: a number of
+/// seconds, or `all` for the whole buffer, which is the default. Several
+/// are saved one after another, each to `out` with the length added to its
+/// name. `--with-recording PATH` also makes a ten second normal recording
+/// around the save, starting five seconds before it. `--mic`, `--aspect`,
+/// `--codec` and `--quality` are as for `--record`.
+pub fn replay(out: &str) -> Result<(), String> {
+    use crate::record::{Options, Recorder, ReplayOptions};
+    let devices = capture::video_devices();
+    let dev = devices.iter().find(|d| d.name.to_lowercase().contains("shadowcast")).ok_or("device not found")?;
+    let (mode, _) = mode_arg(dev)?;
+    let audio = crate::audio::devices().inputs.into_iter().find(|d| d.name == dev.name);
+    let number = |name: &str, default: u64| arg(name).and_then(|s| s.parse().ok()).unwrap_or(default);
+    let (seconds, buffer) = (number("--seconds", 12), number("--buffer", u64::from(crate::replay::LENGTHS[2])) as u32);
+    println!(
+        "replay buffer of {buffer} s at {}x{} @{:.0} {}  audio: {}",
+        mode.width,
+        mode.height,
+        mode.max_fps,
+        mode.signal().label(),
+        audio.as_ref().map(|a| a.name.as_str()).unwrap_or("none")
+    );
+    let recorder = Recorder::new();
+    let capture = Capture::new(Some(recorder.clone()), || {});
+    let fps = mode.max_fps;
+    let (_mic, source) = mic_arg(audio.is_some())?.map(|(m, s)| (Some(m), Some(s))).unwrap_or((None, None));
+    recorder.set_mic(source);
+    let (display_aspect, codec, quality) = (aspect_arg(), codec_arg(), quality_arg());
+    recorder.set_replay(Some(ReplayOptions {
+        seconds: buffer,
+        with_audio: audio.is_some(),
+        fps,
+        display_aspect,
+        codec,
+        quality,
+    }));
+    capture.start(StartRequest {
+        device_id: dev.id.clone(),
+        fps,
+        mode,
+        audio_device_id: audio.as_ref().map(|a| a.id.clone()),
+    });
+
+    let count = |c: &std::sync::atomic::AtomicU32| c.load(Ordering::Relaxed);
+    let report = |recorder: &Recorder, t: f32| {
+        let held = recorder.replay_held().unwrap_or_default();
+        println!(
+            "t={t:.0}s  held {:.1} s, {:.1} MB; buffered {} frames, skipped {}, left to the recording {}",
+            held.seconds,
+            held.bytes as f64 / 1e6,
+            count(&recorder.replay_frames),
+            count(&recorder.replay_skipped),
+            count(&recorder.replay_yielded)
+        );
+    };
+    // A normal recording around the save, to show neither costs the other a frame.
+    let recording = arg("--with-recording");
+    let (began, mut reported, mut recording_began) = (Instant::now(), 0u64, None);
+    while began.elapsed() < Duration::from_secs(seconds) {
+        if let CaptureState::Failed(e) = capture.state() {
+            return Err(e);
+        }
+        let t = began.elapsed().as_secs();
+        if t >= reported + 10 {
+            reported = t;
+            report(&recorder, t as f32);
+        }
+        if let (Some(path), None, true) = (&recording, recording_began, t + 5 >= seconds) {
+            let _ = std::fs::remove_file(path);
+            let options = Options { with_audio: audio.is_some(), fps, mic: None, display_aspect, codec, quality };
+            recorder.start(path.into(), options);
+            recording_began = Some(Instant::now());
+            println!("recording started at t={:.2} s", began.elapsed().as_secs_f32());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    report(&recorder, began.elapsed().as_secs_f32());
+    println!("measured {:.2} fps", capture.slot.measured_fps());
+
+    let lasts: Vec<Option<u32>> = match arg("--last") {
+        Some(list) => list.split(',').map(|n| n.parse().ok()).collect(),
+        None => vec![None],
+    };
+    let several = lasts.len() > 1;
+    for last in lasts {
+        let path = match (several, last) {
+            (false, _) => std::path::PathBuf::from(out),
+            (true, last) => {
+                let name = last.map_or("all".to_string(), |n| n.to_string());
+                let out = std::path::Path::new(out);
+                let stem = out.file_stem().unwrap_or_default().to_string_lossy();
+                out.with_file_name(format!("{stem}-{name}.mp4"))
+            }
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pressed = Instant::now();
+        recorder.save_replay(last, path, move |r| {
+            let _ = tx.send(r);
+        })?;
+        // A press while that save is writing is turned away.
+        if let Err(notice) = recorder.save_replay(last, "/dev/null".into(), |_| {}) {
+            println!("second press: {notice}");
+        }
+        let (path, length) = rx.recv_timeout(Duration::from_secs(120)).map_err(|_| "save timed out".to_string())??;
+        println!("saved {}: {length:.2} s, {:.2} s after the press", path.display(), pressed.elapsed().as_secs_f32());
+    }
+    if let Some(since) = recording_began {
+        while since.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        println!("recording: encoder took {} frames, skipped {}", count(&recorder.written), count(&recorder.skipped));
+        let (tx, rx) = std::sync::mpsc::channel();
+        recorder.stop(move |r| {
+            let _ = tx.send(r);
+        });
+        let path = rx.recv_timeout(Duration::from_secs(20)).map_err(|_| "finish timed out".to_string())??;
+        println!("wrote {}", path.display());
+    }
+    report(&recorder, began.elapsed().as_secs_f32());
+    println!(
+        "{} frames captured, {} dropped",
+        capture.slot.stats.frames.load(Ordering::Relaxed),
+        capture.slot.stats.dropped.load(Ordering::Relaxed)
+    );
+    // Turning the buffer off lets go of what it held.
+    recorder.set_replay(None);
+    println!("buffer off: {}", if recorder.replay_held().is_none() { "nothing held" } else { "still holding" });
+    if let Some(reason) = recorder.take_replay_failure() {
+        return Err(reason);
+    }
     Ok(())
 }

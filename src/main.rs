@@ -6,6 +6,7 @@ mod inset;
 mod latency;
 mod power;
 mod record;
+mod replay;
 mod selftest;
 mod settings;
 mod video;
@@ -54,6 +55,17 @@ fn main() -> eframe::Result {
         };
         if let Err(e) = selftest::record(&out) {
             eprintln!("record failed: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if let Some(i) = args.iter().position(|a| a == "--replay") {
+        let Some(out) = args.get(i + 1).cloned() else {
+            eprintln!("--replay needs a path to write to");
+            std::process::exit(2);
+        };
+        if let Err(e) = selftest::replay(&out) {
+            eprintln!("replay failed: {e}");
             std::process::exit(1);
         }
         return Ok(());
