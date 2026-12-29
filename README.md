@@ -59,6 +59,18 @@ Certificates, add "Apple Development". Check with
   Only the file waits: the picture and the sound stay live. The paused
   stretch is left out of both tracks at the same instant, so the file plays
   straight through with sound and picture still together.
+- Instant replay (Settings, Recording, off by default) keeps the last 15,
+  30, 60 or 120 seconds of the session encoded in memory. B, the toolbar
+  button or File, Save Replay writes the whole buffer to
+  `Genki Arcade Replay <date>.mp4` beside the recordings; 1, 2, 3 and 4
+  write the last 15, 30, 60 and 120 seconds. A clip holds what a recording
+  would: the same size, frame rate, codec, quality, levels, inset and
+  microphone. Saving does not encode anything again and does not empty the
+  buffer, so a second press gives an overlapping clip. A clip ends on the
+  frame that was on screen at the press and starts on a keyframe, which
+  come once a second, so it can be up to a second shorter than asked for.
+  The notification states its real length. See "Instant replay" below for
+  what it costs.
 - Saves recordings to `~/Movies/Genki Arcade` and screenshots to
   `~/Pictures/Genki Arcade`, or to folders chosen in Settings, Folders. If a
   chosen folder is missing or cannot be written to when a save starts (a
@@ -88,6 +100,33 @@ aspect ratio, so players show them at the right shape. Screenshots are saved
 at the shape shown. If the PC is left at a 16:9 resolution instead, the
 picture shows with bars at the sides; nothing is cropped.
 
+## Instant replay
+
+While it is on and a session is live, the feed is encoded a second time,
+into memory. That costs:
+
+- Encoder time and some CPU for the whole session, not only while
+  recording.
+- Memory: the video bitrate times the length, at most. A minute of 4K60 at
+  Standard quality is about 320 MB, a minute of 1080p60 about 120 MB, and
+  two minutes of 4K60 at High about 920 MB. A still picture takes far
+  less. Settings shows the figure for the mode in use.
+- A selected microphone stays open for the whole session, so the buffer
+  can carry it.
+
+The buffer is emptied when the session ends, when the capture mode
+changes, and when the setting is turned off. Changing the codec, the
+quality or the shape starts it again; changing the length does not.
+
+A recording and the buffer are independent: either can start and stop
+without the other noticing, and pausing a recording does not pause the
+buffer. They do share the Mac's one hardware encoder, which cannot carry
+two full streams of the larger pictures. So while a recording is being
+written the buffer keeps every frame up to 1080p60, every second frame at
+1440p60 and 1080p120, and every third at 1440p120 and 4K60. A replay
+saved across a recording plays at that lower rate for the stretch they
+share. The recording never loses a frame to the buffer.
+
 ## Keys
 
 | Key | Action |
@@ -99,6 +138,8 @@ picture shows with bars at the sides; nothing is cropped.
 | S | Screenshot to `~/Pictures/Genki Arcade`, or the folder set in Settings |
 | R or Space | Start or stop recording to `~/Movies/Genki Arcade`, or the folder set in Settings |
 | K | Pause or resume the recording |
+| B | Save the whole replay buffer, when instant replay is on |
+| 1, 2, 3, 4 | Save the last 15, 30, 60 or 120 seconds of the replay buffer |
 | A | Audio on or off |
 | Up / Down | Volume |
 | M | Mirror |
@@ -147,6 +188,9 @@ These run headless and exit.
         [--describe]
     arcade --record out.mp4 [--mode ...] [--seconds N] [--mic NAME] [--aspect 43:18]
         [--codec h264|hevc] [--quality compact|high] [--pause 5:5,12:1]
+    arcade --replay out.mp4 [--mode ...] [--seconds N] [--buffer N] [--last N[,N...]]
+        [--with-recording rec.mp4]        # run the replay buffer, save from it, print
+                                          # frames buffered and skipped; flags as --record
     arcade --audio-test shadowcast        # run the monitor and print buffer stats
     arcade --latency [--mode ...] [--samples N]   # time a flash through the card; needs
                                           # this Mac's video output cabled into it
@@ -161,8 +205,9 @@ folders chosen in Settings.
 
 `cargo test` covers mode selection, the colour maths, the resampler, the
 recording level fix, the bitrate at each quality, where a pause cuts the
-picture and the sound, the order save folders resolve in, and the inset's
-colour conversion and placement.
+picture and the sound, the order save folders resolve in, the inset's
+colour conversion and placement, and the replay buffer: what it keeps,
+which part a save takes, and where a clip's sound goes against its picture.
 
 ## Layout
 
@@ -170,7 +215,8 @@ colour conversion and placement.
     src/video.rs     GPU upload, colour conversion, presentation, stills
     src/shaders/     convert.wgsl (YUV to RGB), present.wgsl (scale and effects)
     src/audio.rs     low-latency passthrough
-    src/record.rs    AVAssetWriter recording, microphone mix
+    src/record.rs    AVAssetWriter recording, microphone mix, the replay buffer's encoder
+    src/replay.rs    instant replay: the buffer in memory and saving from it
     src/inset.rs     the webcam inset as drawn into recordings
     src/app/         the UI: mod.rs (window, frame loop, hotkeys), session.rs (devices and
                      engines), saving.rs (screenshots, recordings), overlay.rs (bars, inset,

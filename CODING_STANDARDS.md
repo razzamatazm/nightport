@@ -23,6 +23,19 @@ from a ten-second 4K60 and 1440p120 recording (see `docs/verifying.md`), with
 zero skipped frames. Per-frame allocation and anything that can block on the
 UI thread do not belong there.
 
+The recorder feeds two consumers from that queue: the recording and the
+replay buffer. The levels fix, the inset copy and the microphone mix are
+done once per frame or block for both (`Recorder::fix_levels`,
+`with_inset`, `mix`). Work that should reach files belongs there, not in
+one consumer, or the two drift.
+
+Both encode on the Mac's one hardware encoder. The replay buffer must
+never cost a recording a frame: it skips for itself when its encoder is
+behind, and takes a share of the frames while a recording is written
+(`replay_share` in `src/record.rs`). A change to either encoder's load
+needs the frame counts above with the buffer on and a recording running,
+and the recording must still skip none.
+
 Write to the encoder's pixel buffers; do not read them back. Reading a
 plane the pool handed out cost 100 ns a pixel on the 4:2:0 path, 10 ms a
 frame for a small inset. Blend against the source frame or skip the read

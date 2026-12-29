@@ -7,8 +7,9 @@ to a scratch directory, never the user's Movies, Pictures or settings.
 ## Headless checks
 
 These are listed in `README.md` under Diagnostics: `--list`, `--formats`,
-`--snapshot`, `--record`, `--audio-test`. Use `--snapshot` to judge a picture
-and `--record` to judge the encoder.
+`--snapshot`, `--record`, `--replay`, `--audio-test`. Use `--snapshot` to
+judge a picture, `--record` to judge the encoder and `--replay` to judge the
+replay buffer (see "Instant replay" below).
 
     target/release/arcade --record /tmp/x.mp4 --mode 3840x2160@60 --seconds 10
     scripts/verify-recording.sh /tmp/x.mp4 /tmp/x-frame.png
@@ -42,6 +43,9 @@ printed as `saved PATH`, and each notice the window shows as `notice: TEXT`.
 | `--settings-close` | Close the settings panel a second before the end. The meter's microphone should close with it. |
 | `--h264`, `--hevc` | Force the recording codec (the Codec setting). |
 | `--quality compact`, `--quality high` | The Quality setting. |
+| `--replay-on` | The Instant replay setting. The run prints what the buffer took, skipped and holds at the end. |
+| `--replay-length N` | Its Length setting, in seconds. |
+| `--replay-save AT[:LAST][,...]` | Save a replay AT seconds into the run, through the same call as the keys, the toolbar button and the menu: the last LAST seconds (as the 1 to 4 keys), or the whole buffer when LAST is left out (as B). The run lengthens to fit, and with `--rec` the recording sits at the end of it. |
 | `--rec-dir PATH`, `--shot-dir PATH` | The two folder settings. Ignored, as in any test run, unless `--use-folders` is given. |
 | `--use-folders` | Let the folder settings take effect, to test them. The test directory then stands in for the default folders, so a fallback still lands in scratch space. Only pass scratch paths. |
 | `--settings`, `--stats`, `--idle` | Settings panel open, stats overlay on, do not start capture. |
@@ -95,6 +99,136 @@ counts between runs.
 
 In zsh, pass flags as separate words. A variable holding several
 (`$args`) is passed as one word and silently ignored.
+
+## Instant replay
+
+    target/release/arcade --replay /tmp/r.mp4 --mode 3840x2160@60 --seconds 70 --buffer 60
+    scripts/verify-recording.sh /tmp/r.mp4 /tmp/r-frame.png
+
+`--replay` runs the buffer for `--seconds`, then saves from it and prints
+the clip's length, the frames the buffer took and the frames its encoder
+skipped. `--buffer` is the Length setting. `--last 15,30,all` saves several
+tails one after another, each to its own file. `--with-recording PATH` makes
+a ten second normal recording around the save, starting five seconds before
+it, and prints that recording's frames taken and skipped: zero skipped is
+the bar, with the buffer on. The buffer then reports how many frames it
+"left to the recording" (see `replay_share` in `src/record.rs`).
+`RUST_LOG=arcade=info` prints where each clip and each recording starts on
+the capture clock.
+
+In the window, `--replay-on` with `--replay-save` exercises the same call
+the keys make, and `--menu-click "File>Save Replay"` the menu item:
+
+    target/release/arcade --ui-shot /tmp/x.png --4k --replay-on --replay-length 60 \
+        --rec --rec-seconds 10 --replay-save 125:all,128:15,131:30,134:120
+
+What a clip should be: within a second under the length asked for and never
+over it, ending on the frame current at the press; the size, frame rate,
+codec and pixel shape a recording would have; both tracks ending within
+0.05 s of each other.
+
+Measured on a ShadowCast 3 showing its own "No HDMI Signal" picture, which
+it delivers at 41 to 60 frames a second in the 4K60 mode and at the full
+rate in the others (M2 Pro):
+
+| Run | Result |
+| --- | --- |
+| Window, 1080p120, Length 60, 140 s session, inset and microphone on | B at 125 s: 59.60 s. 1: 14.60 s. 2: 29.60 s. 4: 59.60 s, "all the replay buffer held". 16110 frames buffered, 0 skipped |
+| Headless, Length 15, save all, 1080p60 | 14.78 s, 887 frames, 60.00 fps, 0 skipped |
+| The same at 1440p120 | 14.72 s, 1752 frames, 118.98 fps, 0 skipped |
+| The same at 4K60 | 14.67 s, 676 frames at the 46 delivered, 0 skipped |
+| 4K60 with `--aspect 43:18` | pixel shape 43:32, shown at 43:18, as a recording |
+
+The last frame of each clip against the last frame of a recording of the
+same picture: mean difference 0.000 code values at all three sizes, black
+at 0 and white at 255.
+
+A normal ten second recording with the buffer on, and a replay saved
+during it:
+
+| Mode | Recording: written, skipped | Buffer during it |
+| --- | --- | --- |
+| 1080p60 | 601, 0 | every frame, 0 skipped |
+| 1080p120 | 1199, 0 | every second frame, 0 skipped |
+| 1440p60 | 600, 0 | every second frame, 0 skipped |
+| 1440p120 | 1195 and 1192, 0 | every third frame, 0 skipped |
+| 4K60 (56 to 60 delivered) | 563 and 540, 0; in the window 588, 0 | every third frame, 0 skipped |
+
+That share is what the one hardware encoder on this Mac carries. One step
+more and the recording skips: with the buffer taking every frame, a 4K60
+recording skipped 100 of 530 frames, 1440p120 320 of 1197, 1080p120 221 of
+1198 and 1440p60 29 of 600; with every second frame, 4K60 skipped 61 of 587
+and 1440p120 100 of 1195. Asking either encoder to favour speed, or giving
+the two different codecs, changed nothing. The 4K60 rows were taken at up
+to 60 delivered frames a second but mostly below it. Repeat them with a
+console at 60 Hz when one is connected.
+
+With the setting off no second encoder is opened (the log shows only the
+recorder's warm-up), and a 14 second 4K window run with a recording used
+4.64 and 4.66 s of CPU against 4.63 and 4.61 s for the build before the
+buffer existed. With the buffer on the same run used 5.30 s.
+
+### Memory
+
+The buffer holds its Length and up to three seconds more, and stops
+growing there. `cargo test --release -- --ignored --nocapture
+the_replay_buffer_stops_growing` feeds 150 seconds of 4K60 noise, which
+makes the encoder spend all its bitrate, through the buffer's writer with
+the Length at 60:
+
+| Seconds in | Held |
+| --- | --- |
+| 30 | 148.7 MB |
+| 60 | 300.2 MB |
+| 70 | 318.5 MB |
+| 100 | 317.2 MB |
+| 140 | 316.5 MB |
+
+So about 320 MB for a minute of 4K60 at Standard quality, which is the
+bitrate (5 MB a second) times 63 seconds. The card's still picture took
+1.2 MB for 15 seconds of 4K60, and a 1080p120 session with the webcam
+inset 77 MB for 60 seconds.
+
+### Sound against picture
+
+Mix a ticking microphone in, as under "Pause and resume" below, and make a
+recording around the save:
+
+    RUST_LOG=arcade=info target/release/arcade --replay /tmp/r.mp4 --seconds 14 --buffer 15 \
+        --last 5,all --mic blackhole --with-recording /tmp/rec.mp4
+
+The log gives the capture clock time each file starts at. A click's time
+in a file plus that start, modulo 100 ms, must be the same in the clip and
+in the recording. Decode with `-af aresample=async=1:first_pts=0` so that a
+track that starts late is padded rather than moved.
+
+| Run | Recording | Clips |
+| --- | --- | --- |
+| 1080p60, last 5 s and all | 71.07 ms | 71.05, 71.10 ms |
+| 1440p120, last 15 s and all, the buffer on every third frame for the last 5 s | 80.97 ms | 81.02, 80.99 ms |
+| 4K60, the same | 78.21 ms | 78.20, 78.18 ms |
+| Window, 1080p120, five clips of 15 to 60 s | 23.55 ms | 23.72 to 23.73 ms |
+
+The clip's sound is placed from the start times written in the first
+fragment (`sound_ahead` in `src/replay.rs`). Read back through
+AVFoundation alone, each track of the scratch file counts from zero and
+the sound lands up to 20 ms from the picture; with the final file's time
+scale left at 600 it lands up to 1.7 ms early.
+
+A clip that begins where the buffer began is missing its first click:
+that is the microphone's resampler filling, as at the start of a
+recording, and it is in the fragments before any save. In the 140 second
+window run one click 1.9 s after the first save was lost from the
+microphone's track in every clip that covered it. The capture's own sound
+does not pass through that resampler. If it shows up again, look at the
+microphone's buffer while a save is writing.
+
+### What a test cannot reach
+
+The B and 1 to 4 keys and the toolbar button were not pressed by any of
+this: `--replay-save` enters at the function they call. Whether a clip
+plays in QuickTime Player with sound and picture together was checked by
+decoding with ffmpeg and by the click measurement, not by watching it.
 
 ## Pause and resume
 
