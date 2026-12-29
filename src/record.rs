@@ -84,7 +84,6 @@ enum State {
         path: PathBuf,
         options: Options,
         since: Instant,
-        audio_format: Option<(f64, u32)>,
     },
     Writing(Writer),
     /// Stopped: no more picture, sound still arriving for the last frames.
@@ -164,6 +163,11 @@ pub struct Recorder {
     failure: Mutex<Option<String>>,
     /// Files still being finished after `stop`.
     finishing: Arc<std::sync::atomic::AtomicU32>,
+    /// Sample rate and channel count of the capture's sound, learned while
+    /// idle so a recording never has to wait to find out.
+    audio_format: Mutex<Option<(f64, u32)>>,
+    /// Frame size the encoder was last warmed up for.
+    warmed: Mutex<Option<(usize, usize)>>,
 }
 
 fn gcd(a: i64, b: i64) -> i64 {
@@ -211,7 +215,7 @@ impl Writer {
         format: u32,
         options: Options,
         audio_format: Option<(f64, u32)>,
-        start: CMTime,
+        session: Option<CMTime>,
     ) -> Result<Self, String> {
         let fps = options.fps;
         // SAFETY: AVFoundation calls with live, retained arguments; the dictionary keys are framework
@@ -320,7 +324,10 @@ impl Writer {
                     .map(|e| e.localizedDescription().to_string())
                     .unwrap_or_else(|| "Could not start writing".into()));
             }
-            writer.startSessionAtSourceTime(start);
+            if let Some(start) = session {
+                writer.startSessionAtSourceTime(start);
+            }
+            let start = session.unwrap_or(objc2_core_media::kCMTimeZero);
             Ok(Self {
                 writer,
                 video,
@@ -333,6 +340,36 @@ impl Writer {
                 path,
             })
         }
+    }
+
+    /// Run the encoder once and throw the result away. The first writer a
+    /// process opens costs several hundred milliseconds of set-up, and the
+    /// first frames find the encoder not ready; both are paid here, before
+    /// anyone presses record.
+    fn warm_up(w: usize, h: usize, format: u32, fps: f64, audio_format: Option<(f64, u32)>) {
+        let path = std::env::temp_dir().join(format!("arcade-warm-{}.mp4", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let options = Options { fps, ..Default::default() };
+        let began = Instant::now();
+        // SAFETY: reading a constant the framework never changes.
+        let zero = unsafe { objc2_core_media::kCMTimeZero };
+        match Self::open(path.clone(), w, h, format, options, audio_format, Some(zero)) {
+            // SAFETY: this thread is the writer's only user; the pool hands out a fresh buffer that
+            // is appended once and released.
+            Ok(writer) => unsafe {
+                if let Some(pool) = writer.adaptor.pixelBufferPool() {
+                    let mut out = std::ptr::null_mut();
+                    CVPixelBufferPool::create_pixel_buffer(None, &pool, NonNull::from(&mut out));
+                    if let Some(frame) = NonNull::new(out).map(|p| CFRetained::from_raw(p)) {
+                        writer.adaptor.appendPixelBuffer_withPresentationTime(&frame, zero);
+                    }
+                }
+                writer.writer.cancelWriting();
+            },
+            Err(e) => log::warn!("encoder warm-up: {e}"),
+        }
+        let _ = std::fs::remove_file(&path);
+        log::info!("encoder warmed for {w}x{h} in {} ms", began.elapsed().as_millis());
     }
 
     fn failed(&self) -> bool {
@@ -353,6 +390,8 @@ impl Recorder {
             feed: Arc::new(InsetFeed::default()),
             failure: Mutex::new(None),
             finishing: Default::default(),
+            audio_format: Mutex::new(None),
+            warmed: Mutex::new(None),
         })
     }
 
@@ -372,13 +411,30 @@ impl Recorder {
         self.feed.clone()
     }
 
+    /// Warm the encoder up for frames like `buf`, once per frame size.
+    fn warm(&self, buf: &CVPixelBuffer) {
+        let size = (CVPixelBufferGetWidth(buf), CVPixelBufferGetHeight(buf));
+        let mut warmed = self.warmed.lock();
+        if *warmed == Some(size) {
+            return;
+        }
+        *warmed = Some(size);
+        let (format, audio_format) = (CVPixelBufferGetPixelFormatType(buf), *self.audio_format.lock());
+        let spawned = std::thread::Builder::new()
+            .name("encoder-warm-up".into())
+            .spawn(move || Writer::warm_up(size.0, size.1, format, 60.0, audio_format));
+        if let Err(e) = spawned {
+            log::warn!("encoder warm-up: {e}");
+        }
+    }
+
     /// Begin recording to `path`. The file opens when the next frame lands.
     pub fn start(&self, path: PathBuf, options: Options) {
         let mut state = self.state.lock();
         if matches!(*state, State::Idle) {
             self.written.store(0, Ordering::Relaxed);
             self.skipped.store(0, Ordering::Relaxed);
-            *state = State::Armed { path, options, since: Instant::now(), audio_format: None };
+            *state = State::Armed { path, options, since: Instant::now() };
             *self.started.lock() = Some(Instant::now());
         }
     }
@@ -621,28 +677,34 @@ fn mix_microphone(sample: &CMSampleBuffer, mic: &mut MicSource) {
 impl SampleTap for Recorder {
     fn video(&self, sample: &CMSampleBuffer, decoded: bool) -> bool {
         let mut state = self.state.lock();
-        if matches!(*state, State::Idle) {
-            return false;
-        }
         // SAFETY: plain accessors on a sample buffer that stays alive for this call.
         let Some(buf) = (unsafe { sample.image_buffer() }) else {
             return false;
         };
+        if matches!(*state, State::Idle) {
+            self.warm(&buf);
+            return false;
+        }
         // SAFETY: plain accessors on a sample buffer that stays alive for this call.
         let pts = unsafe { sample.presentation_time_stamp() };
 
-        if let State::Armed { options, since, audio_format, .. } = &*state {
-            // Give the audio a moment to show its format, so the file can
-            // carry a matching track from the first frame.
+        if let State::Armed { options, since, .. } = &*state {
+            let audio_format = if options.with_audio { *self.audio_format.lock() } else { None };
+            // The sound's format is normally known long before the press.
+            // If not, give it a moment, so the file can carry a matching track.
             if options.with_audio && audio_format.is_none() && since.elapsed() < Duration::from_millis(700) {
                 return false;
             }
-            let State::Armed { path, options, audio_format, .. } = std::mem::replace(&mut *state, State::Idle) else {
+            let State::Armed { path, options, .. } = std::mem::replace(&mut *state, State::Idle) else {
                 return false;
             };
             let (w, h) = (CVPixelBufferGetWidth(&buf), CVPixelBufferGetHeight(&buf));
-            match Writer::open(path, w, h, CVPixelBufferGetPixelFormatType(&buf), options, audio_format, pts) {
-                Ok(writer) => *state = State::Writing(writer),
+            let began = Instant::now();
+            match Writer::open(path, w, h, CVPixelBufferGetPixelFormatType(&buf), options, audio_format, Some(pts)) {
+                Ok(writer) => {
+                    log::info!("recording opened in {} ms", began.elapsed().as_millis());
+                    *state = State::Writing(writer);
+                }
                 Err(e) => {
                     log::error!("recording: {e}");
                     *self.started.lock() = None;
@@ -688,11 +750,11 @@ impl SampleTap for Recorder {
         let mut state = self.state.lock();
         match &mut *state {
             // SAFETY: the format pointer is null-checked and read only while `desc` is alive.
-            State::Armed { audio_format, .. } if audio_format.is_none() => unsafe {
+            State::Idle | State::Armed { .. } => unsafe {
                 if let Some(desc) = sample.format_description() {
                     let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(&desc);
                     if !asbd.is_null() {
-                        *audio_format = Some(((*asbd).mSampleRate, (*asbd).mChannelsPerFrame));
+                        *self.audio_format.lock() = Some(((*asbd).mSampleRate, (*asbd).mChannelsPerFrame));
                     }
                 }
             },
@@ -706,7 +768,6 @@ impl SampleTap for Recorder {
                     self.finish_draining(&mut state);
                 }
             }
-            _ => {}
         }
     }
 }

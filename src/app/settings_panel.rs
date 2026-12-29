@@ -11,6 +11,7 @@ impl App {
         let device = self.main_device().cloned();
         let videos = self.devices.video.clone();
         let audio = self.devices.audio.clone();
+        let recording = self.recorder.elapsed().is_some();
         let max_height = (ctx.content_rect().height() - 130.0).max(160.0);
         egui::Area::new(egui::Id::unique("settings"))
             .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -84.0))
@@ -105,11 +106,16 @@ impl App {
                     ui.selectable_value(&mut s.levels, LevelsMode::Expanded, "Expanded");
                 });
                 row(ui, "Shape", |ui| {
-                    combo(ui, "aspect", s.aspect.label(), |ui| {
-                        for a in Aspect::ALL {
-                            ui.selectable_value(&mut s.aspect, a, a.label());
-                        }
-                    });
+                    // The file's shape is fixed when it opens.
+                    ui.add_enabled_ui(!recording, |ui| {
+                        combo(ui, "aspect", s.aspect.label(), |ui| {
+                            for a in Aspect::ALL {
+                                ui.selectable_value(&mut s.aspect, a, a.label());
+                            }
+                        });
+                    })
+                    .response
+                    .on_disabled_hover_text("Locked while recording");
                 });
                 row(ui, "Scaling", |ui| {
                     ui.selectable_value(&mut s.scaling, Scaling::Smooth, "Smooth");

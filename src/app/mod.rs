@@ -122,6 +122,10 @@ pub struct App {
     audio_shared: Arc<audio::Shared>,
     monitor: Option<Monitor>,
     monitor_key: Option<(String, Option<String>)>,
+    /// Held while live video is on screen, so the display stays on.
+    awake: Option<crate::power::Awake>,
+    /// Shape the picture had when the current recording began.
+    rec_aspect: Option<f32>,
     monitor_error: Option<String>,
     level: f32,
 
@@ -211,6 +215,8 @@ impl App {
             want_running: false,
             monitor: None,
             monitor_key: None,
+            awake: None,
+            rec_aspect: None,
             monitor_error: None,
             level: 0.0,
             recorder,
@@ -385,6 +391,9 @@ impl App {
 
         // Audio follows the picture: on once frames are flowing.
         let running = matches!(self.main.state(), CaptureState::Running(_));
+        if running != self.awake.is_some() {
+            self.awake = running.then(crate::power::Awake::hold);
+        }
         let key = if running {
             self.audio_input().map(|input| {
                 let output = self
@@ -575,8 +584,9 @@ impl App {
             if let Some(e) = problem {
                 self.notify(format!("Recording without the microphone: {e}"), None, true);
             }
-            let options =
-                record::Options { with_audio, fps, mic: source, display_aspect: self.shown_aspect().map(f64::from) };
+            let shown = self.shown_aspect();
+            self.rec_aspect = shown.or_else(|| self.main_src.size().map(|(w, h)| w as f32 / h as f32));
+            let options = record::Options { with_audio, fps, mic: source, display_aspect: shown.map(f64::from) };
             self.recorder.start(dir.join(format!("Genki Arcade {}.mp4", settings::stamp())), options);
         }
     }
@@ -770,11 +780,14 @@ impl eframe::App for App {
 
         if live {
             let (w, h) = self.main_src.size().unwrap();
-            let aspect = match self.settings.aspect {
+            // A recording carries one shape from start to finish, so the
+            // picture holds that shape until it stops.
+            let held = self.rec_aspect.filter(|_| self.recorder.elapsed().is_some());
+            let aspect = held.unwrap_or_else(|| match self.settings.aspect {
                 Aspect::Source => w as f32 / h as f32,
                 Aspect::Window => full.width() / full.height().max(1.0),
                 other => other.ratio().unwrap_or(w as f32 / h as f32),
-            };
+            });
             let rect = snap(fit(full, aspect), ppp);
             self.video_rect = rect;
             if let Some(cb) = self.main_src.paint(rect, ppp, &self.look()) {

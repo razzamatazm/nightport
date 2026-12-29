@@ -2,6 +2,7 @@ mod app;
 mod audio;
 mod capture;
 mod inset;
+mod power;
 mod record;
 mod selftest;
 mod settings;
