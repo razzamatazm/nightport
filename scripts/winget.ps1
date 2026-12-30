@@ -22,7 +22,7 @@ try {
     # The layout of the winget-pkgs repository, ready to copy into it.
     $dir = Join-Path $PWD "target/winget/manifests/r/Razzamatazm/Nightport/$Version"
     New-Item -ItemType Directory -Force $dir | Out-Null
-    $schema = '1.10.0'
+    $schema = '1.28.0'
     $write = {
         param($name, $type, $body)
         $text = "# yaml-language-server: `$schema=https://aka.ms/winget-manifest.$type.$schema.schema.json`n`n" +
