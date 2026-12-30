@@ -59,7 +59,8 @@ without it, since the Microsoft Store does the updating.
   the app at the version pinned in `scripts/sparkle.sh`. It reads
   `appcast.xml` from the latest release. A daily check only puts a notice in
   Settings; Sparkle's window opens when the user asks. A relaunch waits for a
-  recording or replay to finish saving. `cargo run` has no bundle, so no updates.
+  recording or replay to finish saving, and the app says that it does.
+  `cargo run` has no bundle, so no updates.
 
 Neither sees pre-releases. Sparkle installs only what is signed with the key
 whose public half is `SUPublicEDKey` in `assets/Info.plist`. The private half

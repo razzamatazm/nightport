@@ -600,6 +600,10 @@ impl App {
         if let Some(updater) = &mut self.updater {
             let busy = self.recorder.elapsed().is_some() || self.recorder.busy() || self.recorder.replay_saving();
             updater.sync(&mut self.settings, busy);
+            #[cfg(target_os = "macos")]
+            if updater.take_held() {
+                self.notify("The update goes ahead once the recording is saved.", None, false);
+            }
         }
 
         if !self.ephemeral && self.settings != self.saved && self.saved_at.elapsed() > Duration::from_secs(1) {

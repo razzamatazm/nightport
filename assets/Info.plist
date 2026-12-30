@@ -27,7 +27,7 @@
     <key>SUFeedURL</key>
     <string>https://github.com/razzamatazm/nightport/releases/latest/download/appcast.xml</string>
     <key>SUPublicEDKey</key>
-    <string>SPARKLE_KEY_NOT_SET</string>
+    <string>CqzbzUX7KAM/GzEgNoqUyySgtTiIZAPGxVBMOnJH5Rc=</string>
     <key>SUEnableAutomaticChecks</key>
     <false/>
     <key>SUAllowsAutomaticUpdates</key>

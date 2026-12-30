@@ -15,6 +15,11 @@ impl Updater {
         match *self {}
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn take_held(&self) -> bool {
+        match *self {}
+    }
+
     pub fn check(&self) {
         match *self {}
     }

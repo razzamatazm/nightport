@@ -24,6 +24,8 @@ struct Ivars {
     busy: Cell<bool>,
     /// Sparkle's go-ahead to relaunch, held back while `busy`.
     relaunch: RefCell<Option<RcBlock<dyn Fn()>>>,
+    /// The relaunch was held back and the user has not been told.
+    held: Cell<bool>,
 }
 
 define_class!(
@@ -73,6 +75,8 @@ define_class!(
             let busy = self.ivars().busy.get();
             if busy {
                 self.ivars().relaunch.replace(Some(go.copy()));
+                self.ivars().held.set(true);
+                (self.ivars().wake)();
             }
             busy
         }
@@ -115,6 +119,7 @@ impl Updater {
             wake: Box::new(wake),
             busy: Cell::new(false),
             relaunch: RefCell::new(None),
+            held: Cell::new(false),
         });
         // SAFETY: `delegate` was just allocated with its ivars set, and NSObject's init has no
         // other preconditions.
@@ -154,6 +159,12 @@ impl Updater {
                 go.call(());
             }
         }
+    }
+
+    /// True once after a relaunch was held back. Sparkle's window does not
+    /// say so: its button would seem to do nothing.
+    pub fn take_held(&self) -> bool {
+        self.delegate.ivars().held.take()
     }
 
     /// Check now. Sparkle shows the outcome in a window of its own, and
