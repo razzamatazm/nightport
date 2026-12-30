@@ -1,5 +1,5 @@
 //! Loopback latency test:
-//! `arcade --latency [--mode WxH@FPS] [--signal KEY] [--samples N]`.
+//! `nightport --latency [--mode WxH@FPS] [--signal KEY] [--samples N]`.
 //!
 //! Needs this computer's own video output cabled into the capture card, so the
 //! card captures a display this process can draw on. A borderless window on
@@ -288,7 +288,7 @@ impl eframe::App for Test {
             let d = self.displays[i];
             let fill = if white == Some(i) { Color32::WHITE } else { Color32::BLACK };
             let builder = ViewportBuilder::default()
-                .with_title("Genki Arcade latency test")
+                .with_title("Nightport latency test")
                 .with_position([d.x as f32, d.y as f32])
                 .with_inner_size([d.width as f32, d.height as f32])
                 .with_decorations(false)
@@ -368,7 +368,7 @@ pub fn run() -> i32 {
         return 1;
     }
     let options = eframe::NativeOptions {
-        viewport: ViewportBuilder::default().with_title("Genki Arcade latency test").with_inner_size([320.0, 60.0]),
+        viewport: ViewportBuilder::default().with_title("Nightport latency test").with_inner_size([320.0, 60.0]),
         renderer: eframe::Renderer::Wgpu,
         wgpu_options: egui_wgpu::WgpuConfiguration {
             surface: egui_wgpu::SurfaceConfig {
@@ -380,7 +380,7 @@ pub fn run() -> i32 {
         ..Default::default()
     };
     let ran = eframe::run_native(
-        "Genki Arcade latency test",
+        "Nightport latency test",
         options,
         Box::new(move |_| Ok(Box::new(test) as Box<dyn eframe::App>)),
     );

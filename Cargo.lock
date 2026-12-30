@@ -153,45 +153,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "arcade"
-version = "0.1.0"
-dependencies = [
- "block2 0.6.2",
- "bytemuck",
- "chrono",
- "cpal",
- "dirs",
- "dispatch2",
- "eframe",
- "egui",
- "egui-phosphor",
- "egui-wgpu",
- "env_logger",
- "log",
- "memchr",
- "objc2 0.6.5",
- "objc2-app-kit 0.3.2",
- "objc2-av-foundation",
- "objc2-avf-audio",
- "objc2-core-audio-types",
- "objc2-core-foundation",
- "objc2-core-media",
- "objc2-core-video",
- "objc2-foundation 0.3.2",
- "objc2-video-toolbox",
- "parking_lot",
- "png",
- "pollster 0.4.0",
- "raw-window-handle",
- "rayon",
- "rtrb",
- "serde",
- "serde_json",
- "windows",
- "winresource",
-]
-
-[[package]]
 name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1422,6 +1383,45 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee6cda3051665f1fb8d9e08fc35c96d5a244fb1be711a03b71118828afc9a873"
 dependencies = [
  "jni-sys 0.3.1",
+]
+
+[[package]]
+name = "nightport"
+version = "0.1.0"
+dependencies = [
+ "block2 0.6.2",
+ "bytemuck",
+ "chrono",
+ "cpal",
+ "dirs",
+ "dispatch2",
+ "eframe",
+ "egui",
+ "egui-phosphor",
+ "egui-wgpu",
+ "env_logger",
+ "log",
+ "memchr",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-av-foundation",
+ "objc2-avf-audio",
+ "objc2-core-audio-types",
+ "objc2-core-foundation",
+ "objc2-core-media",
+ "objc2-core-video",
+ "objc2-foundation 0.3.2",
+ "objc2-video-toolbox",
+ "parking_lot",
+ "png",
+ "pollster 0.4.0",
+ "raw-window-handle",
+ "rayon",
+ "rtrb",
+ "serde",
+ "serde_json",
+ "windows",
+ "winresource",
 ]
 
 [[package]]

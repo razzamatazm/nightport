@@ -1,5 +1,5 @@
 //! Headless check of the capture and GPU path against real hardware:
-//! `arcade --snapshot out.png [--device NAME] [--mode 1920x1080@60] [--format yuvs] [--effect crt|sharpen]`.
+//! `nightport --snapshot out.png [--device NAME] [--mode 1920x1080@60] [--format yuvs] [--effect crt|sharpen]`.
 //! Opens the device, measures the delivered rate, and writes one converted
 //! frame as a PNG.
 
@@ -221,7 +221,7 @@ pub fn run(out: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// `arcade --audio-test [NAME]`: run the passthrough silently for a few
+/// `nightport --audio-test [NAME]`: run the passthrough silently for a few
 /// seconds and print how deep the buffer sits.
 pub fn audio(name: &str) -> Result<(), String> {
     let devices = crate::audio::devices();
@@ -245,7 +245,7 @@ pub fn audio(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// `arcade --record out.mp4 [--mode WxH@FPS] [--index N] [--seconds N]`:
+/// `nightport --record out.mp4 [--mode WxH@FPS] [--index N] [--seconds N]`:
 /// record a short clip with audio, headless.
 pub fn record(out: &str) -> Result<(), String> {
     let devices = capture::video_devices();
@@ -327,7 +327,7 @@ pub fn record(out: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// `arcade --replay out.mp4 [--mode WxH@FPS] [--seconds N] [--buffer N] [--last N[,N...]]`:
+/// `nightport --replay out.mp4 [--mode WxH@FPS] [--seconds N] [--buffer N] [--last N[,N...]]`:
 /// run the replay buffer headless for a while, then save from it.
 ///
 /// `--buffer` is the Length setting (60), `--seconds` how long the buffer

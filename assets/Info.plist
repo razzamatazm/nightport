@@ -3,13 +3,13 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>Genki Arcade</string>
+    <string>Nightport</string>
     <key>CFBundleDisplayName</key>
-    <string>Genki Arcade</string>
+    <string>Nightport</string>
     <key>CFBundleIdentifier</key>
-    <string>local.genki-arcade.native</string>
+    <string>io.github.razzamatazm.nightport</string>
     <key>CFBundleExecutable</key>
-    <string>arcade</string>
+    <string>nightport</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundlePackageType</key>
@@ -25,8 +25,8 @@
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSCameraUsageDescription</key>
-    <string>Genki Arcade shows the picture from your capture card.</string>
+    <string>Nightport shows the picture from your capture card.</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Genki Arcade plays the sound from your capture card.</string>
+    <string>Nightport plays the sound from your capture card.</string>
 </dict>
 </plist>

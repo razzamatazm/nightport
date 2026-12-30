@@ -57,14 +57,14 @@ fn record(path: &std::path::Path, codec: Codec, seconds: i64, marks: &[i64]) {
     assert_eq!(recorder.skipped.load(Ordering::Relaxed), 0);
 }
 
-/// Writes a file in each codec to the folder named by `ARCADE_TEST_OUT`, for
+/// Writes a file in each codec to the folder named by `NIGHTPORT_TEST_OUT`, for
 /// another program to look at. With the pause, the flashes and the clicks
 /// belong at 1, 1.5 and 2.5 s: frames 60, 90 and 150, samples 48000, 72000
 /// and 120000.
 #[test]
 #[ignore]
 fn flashes_and_clicks() {
-    let folder = PathBuf::from(std::env::var("ARCADE_TEST_OUT").expect("ARCADE_TEST_OUT"));
+    let folder = PathBuf::from(std::env::var("NIGHTPORT_TEST_OUT").expect("NIGHTPORT_TEST_OUT"));
     record(&folder.join("h264.mp4"), Codec::H264, 5, &[1, 2, 3]);
     record(&folder.join("hevc.mp4"), Codec::Hevc, 5, &[1, 2, 3]);
 }
@@ -76,7 +76,7 @@ fn flashes_and_clicks() {
 #[ignore]
 fn quality_reaches_the_file() {
     let encode = |quality: Quality| -> f64 {
-        let path = std::env::temp_dir().join(format!("arcade-quality-{}-{quality:?}.mp4", std::process::id()));
+        let path = std::env::temp_dir().join(format!("nightport-quality-{}-{quality:?}.mp4", std::process::id()));
         let recorder = Recorder::new();
         recorder.start(path.clone(), Options { fps: 60.0, quality, codec: Codec::H264, ..Default::default() });
         for i in 0..300i64 {
@@ -113,7 +113,7 @@ fn a_recording_with_no_frames_says_so() {
 #[test]
 fn a_file_that_cannot_be_made_is_reported() {
     let recorder = Recorder::new();
-    let nowhere = std::env::temp_dir().join("arcade-no-such-folder").join("a.mp4");
+    let nowhere = std::env::temp_dir().join("nightport-no-such-folder").join("a.mp4");
     recorder.start(nowhere, Options { fps: 60.0, ..Default::default() });
     recorder.video(&frame(0, 60, (64, 64), |_| 0));
     assert!(recorder.take_failure().is_some());
@@ -138,7 +138,7 @@ fn recordings_start_and_stop_at_random() {
                         seed ^= seed << 17;
                         seed % m
                     };
-                    let path = std::env::temp_dir().join(format!("arcade-stress-{}-{t}.mp4", std::process::id()));
+                    let path = std::env::temp_dir().join(format!("nightport-stress-{}-{t}.mp4", std::process::id()));
                     let r = Recorder::new();
                     if rnd(2) == 0 {
                         r.set_replay(Some(ReplayOptions {
@@ -186,7 +186,7 @@ fn recordings_start_and_stop_at_random() {
 #[test]
 fn a_pause_is_left_out_of_the_timeline() {
     let recorder = Recorder::new();
-    let path = std::env::temp_dir().join(format!("arcade-pause-{}.mp4", std::process::id()));
+    let path = std::env::temp_dir().join(format!("nightport-pause-{}.mp4", std::process::id()));
     recorder.start(path.clone(), Options { fps: 60.0, ..Default::default() });
     for i in 0..30 {
         match i {
@@ -209,7 +209,7 @@ fn a_pause_is_left_out_of_the_timeline() {
 #[test]
 fn a_change_of_resolution_ends_the_recording() {
     let recorder = Recorder::new();
-    let path = std::env::temp_dir().join(format!("arcade-shape-{}.mp4", std::process::id()));
+    let path = std::env::temp_dir().join(format!("nightport-shape-{}.mp4", std::process::id()));
     recorder.start(path.clone(), Options { fps: 60.0, ..Default::default() });
     recorder.video(&frame(0, 60, (640, 480), |_| 128));
     recorder.video(&frame(1, 60, (1280, 720), |_| 128));
@@ -224,7 +224,7 @@ fn a_change_of_resolution_ends_the_recording() {
 #[test]
 fn a_recording_that_never_began_leaves_no_file() {
     let recorder = Recorder::new();
-    let path = std::env::temp_dir().join(format!("arcade-none-{}.mp4", std::process::id()));
+    let path = std::env::temp_dir().join(format!("nightport-none-{}.mp4", std::process::id()));
     recorder.start(path.clone(), Options { fps: 60.0, ..Default::default() });
     recorder.video(&frame(0, 60, (2, 2), |_| 128));
     let (tx, rx) = channel();

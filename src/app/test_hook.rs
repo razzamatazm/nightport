@@ -88,7 +88,7 @@ impl App {
             self.settings.replay_seconds = length;
         }
         // The folder settings. They only take effect with `--use-folders`:
-        // without it a test run's own directory wins, as `ARCADE_DATA_DIR` does.
+        // without it a test run's own directory wins, as `NIGHTPORT_DATA_DIR` does.
         self.settings.recordings_dir = crate::selftest::arg("--rec-dir").map(Into::into);
         self.settings.screenshots_dir = crate::selftest::arg("--shot-dir").map(Into::into);
         if has("--ultrawide") {

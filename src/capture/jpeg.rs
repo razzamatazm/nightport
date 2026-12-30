@@ -665,14 +665,14 @@ mod tests {
         assert!(decoder.decode(&[], 96, 72, &mut out).is_err());
     }
 
-    /// Prints what a frame costs. Give it a JPEG as `ARCADE_JPEG` and its
-    /// size as `ARCADE_JPEG_SIZE=3840x2160`, and run with
+    /// Prints what a frame costs. Give it a JPEG as `NIGHTPORT_JPEG` and its
+    /// size as `NIGHTPORT_JPEG_SIZE=3840x2160`, and run with
     /// `cargo test --release -- --ignored --nocapture time_per_jpeg`.
     #[test]
     #[ignore]
     fn time_per_jpeg() {
-        let jpeg = std::fs::read(std::env::var("ARCADE_JPEG").expect("ARCADE_JPEG")).unwrap();
-        let size = std::env::var("ARCADE_JPEG_SIZE").expect("ARCADE_JPEG_SIZE");
+        let jpeg = std::fs::read(std::env::var("NIGHTPORT_JPEG").expect("NIGHTPORT_JPEG")).unwrap();
+        let size = std::env::var("NIGHTPORT_JPEG_SIZE").expect("NIGHTPORT_JPEG_SIZE");
         let (w, h) = size.split_once('x').unwrap();
         let (w, h) = (w.parse().unwrap(), h.parse().unwrap());
         let decoder = Decoder::new();

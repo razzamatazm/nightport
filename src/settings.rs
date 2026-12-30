@@ -171,8 +171,8 @@ pub struct Settings {
     pub replay_on: bool,
     /// One of `replay::LENGTHS`. See `replay_length`.
     pub replay_seconds: u32,
-    /// Folders chosen for recordings and screenshots. `None` is "Genki
-    /// Arcade" in the Movies or Pictures folder.
+    /// Folders chosen for recordings and screenshots. `None` is
+    /// "Nightport" in the Movies or Pictures folder.
     pub recordings_dir: Option<PathBuf>,
     pub screenshots_dir: Option<PathBuf>,
     pub mirror: bool,
@@ -250,16 +250,20 @@ impl Default for Settings {
     }
 }
 
-pub const APP_DIR: &str = "Genki Arcade";
+pub const APP_DIR: &str = "Nightport";
 
-/// `ARCADE_DATA_DIR` moves settings, screenshots and recordings under one
+/// The app's name before it was Nightport. Settings saved under it are taken
+/// over; recordings and screenshots stay in the folders they were saved to.
+const OLD_APP_DIR: &str = "Genki Arcade";
+
+/// `NIGHTPORT_DATA_DIR` moves settings, screenshots and recordings under one
 /// directory. A `--ui-shot` test run without it gets a scratch directory,
 /// so tests never touch the user's own files.
 pub fn data_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("ARCADE_DATA_DIR").filter(|v| !v.is_empty()) {
+    if let Some(dir) = std::env::var_os("NIGHTPORT_DATA_DIR").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(dir));
     }
-    std::env::args().any(|a| a == "--ui-shot").then(|| std::env::temp_dir().join("arcade-test"))
+    std::env::args().any(|a| a == "--ui-shot").then(|| std::env::temp_dir().join("nightport-test"))
 }
 
 fn path() -> Option<PathBuf> {
@@ -279,8 +283,18 @@ impl Settings {
     }
 
     pub fn load() -> Self {
-        path()
-            .and_then(|p| std::fs::read(p).ok())
+        // A test run never sees the user's own settings, old or new.
+        let old = match data_dir() {
+            Some(_) => None,
+            None => dirs::config_dir().map(|dir| dir.join(OLD_APP_DIR).join("settings.json")),
+        };
+        path().map(|path| Self::read(&path, old.as_deref())).unwrap_or_default()
+    }
+
+    /// The settings in `path`, or in `old` while `path` does not exist yet.
+    fn read(path: &Path, old: Option<&Path>) -> Self {
+        let from = if path.exists() { Some(path) } else { old };
+        from.and_then(|p| std::fs::read(p).ok())
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default()
     }
@@ -327,7 +341,7 @@ fn writable(dir: &Path) -> bool {
     if !dir.is_dir() {
         return false;
     }
-    let probe = dir.join(format!(".genki-arcade-{}", std::process::id()));
+    let probe = dir.join(format!(".nightport-{}", std::process::id()));
     let made = std::fs::File::create(&probe).is_ok();
     let _ = std::fs::remove_file(&probe);
     made
@@ -389,6 +403,20 @@ mod tests {
     }
 
     #[test]
+    fn settings_from_the_old_name_are_taken_over_once() {
+        let dir = std::env::temp_dir().join(format!("nightport-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (new, old) = (dir.join("new.json"), dir.join("old.json"));
+        assert_eq!(Settings::read(&new, Some(&old)), Settings::default());
+        std::fs::write(&old, r#"{"volume": 0.25}"#).unwrap();
+        assert_eq!(Settings::read(&new, Some(&old)).volume, 0.25);
+        // Once there are settings under the new name, the old ones are left alone.
+        std::fs::write(&new, r#"{"volume": 0.75}"#).unwrap();
+        assert_eq!(Settings::read(&new, Some(&old)).volume, 0.75);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn the_replay_length_is_one_of_those_on_offer() {
         let length = |replay_seconds| Settings { replay_seconds, ..Settings::default() }.replay_length();
         assert_eq!([15, 30, 60, 120].map(length), [15, 30, 60, 120]);
@@ -424,7 +452,7 @@ mod tests {
 
     #[test]
     fn a_missing_or_read_only_folder_is_not_writable() {
-        let dir = std::env::temp_dir().join(format!("arcade-writable-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("nightport-writable-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(!writable(&dir));
         std::fs::create_dir_all(&dir).unwrap();

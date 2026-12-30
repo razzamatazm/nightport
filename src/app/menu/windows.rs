@@ -12,7 +12,7 @@ use super::{Command, State};
 use crate::app::displays::{self, Display};
 use crate::app::{panel_frame, FG, MUTED};
 
-const APP_NAME: &str = "Genki Arcade";
+const APP_NAME: &str = "Nightport";
 
 /// What choosing an item does.
 #[derive(Clone, Debug, PartialEq)]

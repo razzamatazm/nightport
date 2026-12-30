@@ -46,7 +46,7 @@ use super::{
 };
 
 /// What the system's privacy settings call this app, and where they are.
-pub const ACCESS_NAME: &str = "Genki Arcade";
+pub const ACCESS_NAME: &str = "Nightport";
 pub const CAMERA_SETTINGS: &str = "System Settings › Privacy & Security › Camera";
 pub const MICROPHONE_SETTINGS: &str = "System Settings › Privacy & Security › Microphone";
 
@@ -512,7 +512,7 @@ pub(super) fn open(
         device.setActiveVideoMaxFrameDuration(duration);
 
         let delegate = SampleDelegate::new(slot.clone(), tap.clone());
-        let queue = DispatchQueue::new("arcade.capture", None);
+        let queue = DispatchQueue::new("nightport.capture", None);
 
         let video_out = AVCaptureVideoDataOutput::new();
         video_out.setAlwaysDiscardsLateVideoFrames(true);

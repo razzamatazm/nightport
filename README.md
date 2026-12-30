@@ -1,7 +1,8 @@
-# Genki Arcade, native
+# Nightport, native
 
-A Rust rewrite of the Genki Arcade desktop app. No browser engine: capture
-comes straight from the system (AVFoundation, or Media Foundation on
+Shows, records and replays what a USB capture card sends. It began as a Rust
+rewrite of the Genki Arcade app in the parent directory. No browser engine:
+capture comes straight from the system (AVFoundation, or Media Foundation on
 Windows), the picture is converted and scaled on the GPU with wgpu, audio is
 passed through with cpal, and recordings are made by the hardware encoder
 from the same frames the screen shows.
@@ -12,8 +13,8 @@ differs there. Linux is not supported.
 ## Build and run
 
     cargo run --release          # run from a terminal
-    scripts/bundle.sh --open     # macOS: build "target/Genki Arcade.app" and launch it
-    pwsh scripts/bundle.ps1 -Open  # Windows: build "target/Genki Arcade.exe" and launch it
+    scripts/bundle.sh --open     # macOS: build "target/Nightport.app" and launch it
+    pwsh scripts/bundle.ps1 -Open  # Windows: build "target/Nightport.exe" and launch it
 
 The toolchain is pinned to Rust 1.95 in `rust-toolchain.toml`; rustup fetches
 it on first build. On Windows it also needs the C++ workload of the Visual
@@ -21,7 +22,7 @@ Studio Build Tools, for the linker.
 
 macOS ties camera and microphone consent to the code signature.
 `scripts/bundle.sh` signs with the first code-signing identity in your
-keychain (or the one named in `ARCADE_SIGN_ID`), with the hardened runtime
+keychain (or the one named in `NIGHTPORT_SIGN_ID`), with the hardened runtime
 and the entitlements in `assets/entitlements.plist`, so consent is asked once
 and kept across rebuilds. With no identity it falls back to an ad-hoc
 signature, which asks again after every rebuild.
@@ -64,7 +65,7 @@ Certificates, add "Apple Development". Check with
 - Instant replay (Settings, Recording, off by default) keeps the last 15,
   30, 60 or 120 seconds of the session encoded in memory. B, the toolbar
   button or File, Save Replay writes the whole buffer to
-  `Genki Arcade Replay <date>.mp4` beside the recordings; 1, 2, 3 and 4
+  `Nightport Replay <date>.mp4` beside the recordings; 1, 2, 3 and 4
   write the last 15, 30, 60 and 120 seconds. A clip holds what a recording
   would: the same size, frame rate, codec, quality, levels, inset and
   microphone. Saving does not encode anything again and does not empty the
@@ -73,8 +74,8 @@ Certificates, add "Apple Development". Check with
   come once a second, so it can be up to a second shorter than asked for.
   The notification states its real length. See "Instant replay" below for
   what it costs.
-- Saves recordings to `~/Movies/Genki Arcade` and screenshots to
-  `~/Pictures/Genki Arcade`, or to folders chosen in Settings, Folders. If a
+- Saves recordings to `~/Movies/Nightport` and screenshots to
+  `~/Pictures/Nightport`, or to folders chosen in Settings, Folders. If a
   chosen folder is missing or cannot be written to when a save starts (a
   drive that was unplugged), the save goes to the default folder and a
   notice says so.
@@ -93,9 +94,9 @@ and a ShadowCast 3; the numbers are in `docs/verifying.md`.
 - The menu is behind the button at the left of the status bar. Its
   shortcuts use Ctrl where the Mac has Cmd, F11 is full screen, and Ctrl-Q
   or closing the window quits.
-- Recordings go to `Videos\Genki Arcade`, screenshots to
-  `Pictures\Genki Arcade`, and settings live in
-  `%APPDATA%\Genki Arcade\settings.json`.
+- Recordings go to `Videos\Nightport`, screenshots to
+  `Pictures\Nightport`, and settings live in
+  `%APPDATA%\Nightport\settings.json`.
 - The compressed modes are decoded by the app itself, so their levels are
   right as delivered and there is nothing for Auto to undo.
 - The replay buffer keeps every frame while a recording is written, unless
@@ -104,7 +105,7 @@ and a ShadowCast 3; the numbers are in `docs/verifying.md`.
   cost it frames.
 - HEVC needs an encoder in the graphics hardware. Without one, Automatic
   records H.264, and picking HEVC by hand reports that there is none.
-- `Genki Arcade.exe` is one file that needs nothing installed. It is not
+- `Nightport.exe` is one file that needs nothing installed. It is not
   signed, so SmartScreen warns the first time it runs. There is no installer
   and no automatic update.
 
@@ -182,8 +183,8 @@ settings.
 | F | Fullscreen (Esc leaves) |
 | , | Settings |
 | I | Stats overlay |
-| S | Screenshot to `~/Pictures/Genki Arcade`, or the folder set in Settings |
-| R or Space | Start or stop recording to `~/Movies/Genki Arcade`, or the folder set in Settings |
+| S | Screenshot to `~/Pictures/Nightport`, or the folder set in Settings |
+| R or Space | Start or stop recording to `~/Movies/Nightport`, or the folder set in Settings |
 | K | Pause or resume the recording |
 | B | Save the whole replay buffer, when instant replay is on |
 | 1, 2, 3, 4 | Save the last 15, 30, 60 or 120 seconds of the replay buffer |
@@ -221,33 +222,39 @@ Always on Top keeps the window above other apps' windows. When a capture card is
 connected and access was granted before, capture starts as the app opens
 (Settings, General turns that off).
 
-On the Mac settings live in `~/Library/Application Support/Genki Arcade/settings.json`.
+On the Mac settings live in `~/Library/Application Support/Nightport/settings.json`.
+
+The app was called Genki Arcade before. The first time it runs as Nightport it
+takes over the settings saved under that name. Recordings and screenshots made
+then stay where they are, in the `Genki Arcade` folders; new ones go to
+`Nightport`. macOS sees a new app, so it asks for the camera and the microphone
+once more.
 
 ## Diagnostics
 
 These run headless and exit.
 
-    arcade --list                         # video and audio devices, with modes
-    arcade --formats shadowcast           # every format the device advertises
-    arcade --snapshot out.png             # grab one frame through the full GPU path
+    nightport --list                         # video and audio devices, with modes
+    nightport --formats shadowcast           # every format the device advertises
+    nightport --snapshot out.png             # grab one frame through the full GPU path
         [--device NAME] [--mode 1920x1080@60] [--signal KEY] [--index N]
         [--levels full|limited|twice] [--matrix 601|709] [--effect crt|sharpen]
         [--describe]
-    arcade --record out.mp4 [--mode ...] [--seconds N] [--mic NAME] [--aspect 43:18]
+    nightport --record out.mp4 [--mode ...] [--seconds N] [--mic NAME] [--aspect 43:18]
         [--codec h264|hevc] [--quality compact|high] [--pause 5:5,12:1]
-    arcade --replay out.mp4 [--mode ...] [--seconds N] [--buffer N] [--last N[,N...]]
-        [--with-recording rec.mp4]        # run the replay buffer, save from it, print
-                                          # frames buffered and skipped; flags as --record
+    nightport --replay out.mp4 [--mode ...] [--seconds N] [--buffer N] [--last N[,N...]]
+        [--with-recording rec.mp4]           # run the replay buffer, save from it, print
+                                             # frames buffered and skipped; flags as --record
         [--recording-seconds N] [--recording-codec h264|hevc]
-    arcade --audio-test shadowcast        # run the monitor and print buffer stats
-    arcade --latency [--mode ...] [--samples N]   # time a flash through the card; needs
-                                          # this computer's video output cabled into it
+    nightport --audio-test shadowcast        # run the monitor and print buffer stats
+    nightport --latency [--mode ...] [--samples N]   # time a flash through the card; needs
+                                             # this computer's video output cabled into it
 
 `scripts/check.sh` runs formatting, clippy and the tests; the pre-commit
 hook (`git config core.hooksPath .githooks`) and CI run the same script. CI runs
 it for pull requests and pushes to main that touch `native/`.
 `docs/verifying.md` covers testing against a real card, including the
-`--ui-shot` flags that drive the actual window. `ARCADE_DATA_DIR` moves
+`--ui-shot` flags that drive the actual window. `NIGHTPORT_DATA_DIR` moves
 settings, screenshots and recordings under one directory, and overrides the
 folders chosen in Settings.
 

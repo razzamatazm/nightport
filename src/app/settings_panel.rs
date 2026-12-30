@@ -428,9 +428,9 @@ mod tests {
 
     #[test]
     fn long_paths_lose_their_middle() {
-        assert_eq!(shorten("~/Movies/Genki Arcade", 38), "~/Movies/Genki Arcade");
-        let cut = shorten("/Volumes/Capture Drive/Projects/2026/Clips/Genki Arcade", 38);
+        assert_eq!(shorten("~/Movies/Nightport", 38), "~/Movies/Nightport");
+        let cut = shorten("/Volumes/Capture Drive/Projects/2026/Clips/Nightport", 38);
         assert_eq!(cut.chars().count(), 38);
-        assert!(cut.starts_with("/Volumes/Cap") && cut.ends_with("/Clips/Genki Arcade") && cut.contains('…'), "{cut}");
+        assert!(cut.starts_with("/Volumes/Cap") && cut.ends_with("/Clips/Nightport") && cut.contains('…'), "{cut}");
     }
 }

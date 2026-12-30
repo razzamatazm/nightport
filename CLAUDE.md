@@ -1,4 +1,4 @@
-# Genki Arcade, native
+# Nightport, native
 
 Rust capture app for macOS and Windows. The web app in the parent directory
 is separate and shares no code.

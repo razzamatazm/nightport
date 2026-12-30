@@ -11,7 +11,7 @@ impl App {
         let mut area =
             ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_center_size(full.center(), vec2(520.0, 300.0))));
         area.vertical_centered(|ui| {
-            ui.label(RichText::new("GENKI ARCADE").size(13.0).color(MUTED).extra_letter_spacing(3.0));
+            ui.label(RichText::new("NIGHTPORT").size(13.0).color(MUTED).extra_letter_spacing(3.0));
             ui.add_space(10.0);
             let (headline, detail) = match (&device, state, permission) {
                 (_, _, Permission::Denied) => (

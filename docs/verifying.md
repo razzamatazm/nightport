@@ -11,7 +11,7 @@ These are listed in `README.md` under Diagnostics: `--list`, `--formats`,
 judge a picture, `--record` to judge the encoder and `--replay` to judge the
 replay buffer (see "Instant replay" below).
 
-    target/release/arcade --record /tmp/x.mp4 --mode 3840x2160@60 --seconds 10
+    target/release/nightport --record /tmp/x.mp4 --mode 3840x2160@60 --seconds 10
     scripts/verify-recording.sh /tmp/x.mp4 /tmp/x-frame.png
 
 `--record` prints frames taken and skipped. Zero skipped over ten seconds is
@@ -20,11 +20,11 @@ frames low.
 
 ## Driving the real window: `--ui-shot`
 
-    target/release/arcade --ui-shot OUT.png [flags]
+    target/release/nightport --ui-shot OUT.png [flags]
 
 Opens the app, waits four seconds, saves the window contents to OUT.png and
 quits. Settings start from defaults and are not saved; output goes to
-`$ARCADE_DATA_DIR`, or `$TMPDIR/arcade-test` when unset. Each saved file is
+`$NIGHTPORT_DATA_DIR`, or `$TMPDIR/nightport-test` when unset. Each saved file is
 printed as `saved PATH`, and each notice the window shows as `notice: TEXT`.
 
 | Flag | Effect |
@@ -54,7 +54,7 @@ printed as `saved PATH`, and each notice the window shows as `notice: TEXT`.
 | `--menu-dump` | Print the menu bar as built: every title, shortcut, check mark and disabled item. |
 | `--menu-click PATH` | Choose a menu item as a click would, for example `"View>Stats Overlay"`. The application menu is `App`. Repeatable; they run 1.5 s apart from the first second, and the run lengthens to fit them. |
 | `--window-info` | Print the window's size, position, display and level before each menu click and before the picture is saved. |
-| `--keep-settings` | Load and save settings as a normal launch does, to test what a relaunch remembers. Use with `ARCADE_DATA_DIR`. The flags above that set a setting still apply. |
+| `--keep-settings` | Load and save settings as a normal launch does, to test what a relaunch remembers. Use with `NIGHTPORT_DATA_DIR`. The flags above that set a setting still apply. |
 
 Mouse and keyboard input cannot be driven this way, and the saved picture is
 the window, not the menu bar. `--menu-click` runs an item's action without
@@ -63,7 +63,7 @@ when a change depends on any of these.
 
 Fullscreen on a chosen display, from another display and back:
 
-    target/release/arcade --ui-shot /tmp/x.png --idle --window-info \
+    target/release/nightport --ui-shot /tmp/x.png --idle --window-info \
         --menu-click "View>Full Screen On>NAME" \
         --menu-click "View>Enter Full Screen" --menu-click "View>Exit Full Screen"
 
@@ -83,7 +83,7 @@ Measured on a ShadowCast 3 with a PS5 source, ten-second recordings:
 The file opens 12 to 80 ms after the press: the recorder learns the sound's
 format while idle and warms the encoder once per frame size when capture
 starts. Without the warm-up the first open in a process takes 140 to 700 ms.
-`RUST_LOG=arcade=info` prints both times; `arcade=debug` prints the time of
+`RUST_LOG=nightport=info` prints both times; `nightport=debug` prints the time of
 every skipped frame.
 
 `--rec` also takes a screenshot about two seconds before the recording
@@ -102,7 +102,7 @@ In zsh, pass flags as separate words. A variable holding several
 
 ## Instant replay
 
-    target/release/arcade --replay /tmp/r.mp4 --mode 3840x2160@60 --seconds 70 --buffer 60
+    target/release/nightport --replay /tmp/r.mp4 --mode 3840x2160@60 --seconds 70 --buffer 60
     scripts/verify-recording.sh /tmp/r.mp4 /tmp/r-frame.png
 
 `--replay` runs the buffer for `--seconds`, then saves from it and prints
@@ -117,14 +117,14 @@ frames taken and skipped. Zero skipped is the bar for the recording and
 for the buffer alike: on the Mac the two share one encoder
 (`src/encoder.rs`). On Windows each has its own, and a second line gives the
 frames the buffer left to the recording because the hardware was behind.
-`RUST_LOG=arcade=info` prints where each clip and each recording starts on
+`RUST_LOG=nightport=info` prints where each clip and each recording starts on
 the capture clock, and whether a recording went on the buffer's encoder or
 one of its own. On the Mac it should say the buffer's.
 
 In the window, `--replay-on` with `--replay-save` exercises the same call
 the keys make, and `--menu-click "File>Save Replay"` the menu item:
 
-    target/release/arcade --ui-shot /tmp/x.png --4k --replay-on --replay-length 60 \
+    target/release/nightport --ui-shot /tmp/x.png --4k --replay-on --replay-length 60 \
         --rec --rec-seconds 10 --replay-save 125:all,128:15,131:30,134:120
 
 What a clip should be: within a second under the length asked for and never
@@ -257,7 +257,7 @@ inset 77 MB for 60 seconds.
 Mix a ticking microphone in, as under "Pause and resume" below, and make a
 recording around the save:
 
-    RUST_LOG=arcade=info target/release/arcade --replay /tmp/r.mp4 --seconds 14 --buffer 15 \
+    RUST_LOG=nightport=info target/release/nightport --replay /tmp/r.mp4 --seconds 14 --buffer 15 \
         --last 5,all --mic blackhole --with-recording /tmp/rec.mp4
 
 The log gives the capture clock time each file starts at. A click's time
@@ -326,11 +326,11 @@ decoding with ffmpeg and by the click measurement, not by watching it.
 `--ui-shot --rec`. Run it with `RUST_LOG` unset first, as the app runs:
 resuming once worked only with the log at info, because the call that
 ends a pause sat in the arguments of a log line, and every measurement
-here was made with the log on. Then `RUST_LOG=arcade=info` prints how
-much each pause left out of the picture, and `arcade=debug` where the
+here was made with the log on. Then `RUST_LOG=nightport=info` prints how
+much each pause left out of the picture, and `nightport=debug` where the
 sound was cut on either side.
 
-    env -u RUST_LOG target/release/arcade --record /tmp/p.mp4 --mode 1920x1080@60 \
+    env -u RUST_LOG target/release/nightport --record /tmp/p.mp4 --mode 1920x1080@60 \
         --seconds 8 --pause 2:2,5:1.5
     scripts/verify-recording.sh /tmp/p.mp4
 
@@ -360,7 +360,7 @@ loopback device and mix that device in.
 
     ffmpeg -f lavfi -i "aevalsrc='if(lt(mod(n\,4800)\,24)\,0.8*sin(2*PI*2000*t)\,0)':s=48000:d=40" \
         -ac 2 -f audiotoolbox -audio_device_index N - &
-    RUST_LOG=arcade=info target/release/arcade --record /tmp/p.mp4 --mode 1920x1080@60 \
+    RUST_LOG=nightport=info target/release/nightport --record /tmp/p.mp4 --mode 1920x1080@60 \
         --seconds 15 --pause 5:5 --mic blackhole
 
 In the file the clicks stay 100 ms apart except across a join, where the
@@ -405,7 +405,7 @@ loopback device (BlackHole here) and pick that device as the microphone:
 
     ffmpeg -re -f lavfi -i "sine=frequency=440:sample_rate=48000,volume=0.8" -ac 2 \
         -f audiotoolbox -audio_device_index N - &
-    target/release/arcade --ui-shot /tmp/m.png --settings --idle --mic blackhole --mic-gain 2 --mic-meter
+    target/release/nightport --ui-shot /tmp/m.png --settings --idle --mic blackhole --mic-gain 2 --mic-meter
 
 `ffmpeg -f lavfi -i sine -f audiotoolbox -list_devices true -` lists the
 device numbers. That tone read 0.0354, 0.0707 and 0.1414 at gains of 0.5, 1
@@ -416,7 +416,7 @@ and 2. The microphone indicator in the menu bar cannot be read from a test:
 
 No flag does this: start a long window recording and pull the cable.
 
-    RUST_LOG=arcade=info target/release/arcade --ui-shot /tmp/x.png --1080 --rec --rec-seconds 50
+    RUST_LOG=nightport=info target/release/nightport --ui-shot /tmp/x.png --1080 --rec --rec-seconds 50
 
 The run should print `notice: Capture stopped: The device was
 disconnected`, then the recording as saved, and the picture should be the
@@ -439,7 +439,7 @@ its signature.
 
 - **"Cannot Use ShadowCast 3"** on the idle screen means another process has
   the card open, usually a copy of this app left running
-  (`pgrep -fl arcade`). Ask before closing it: it may be the user's session.
+  (`pgrep -fl nightport`). Ask before closing it: it may be the user's session.
 - **Exact digital silence** (-91 dB, peak 0.0000) from an input means the
   device is sending nothing: a console sitting on a silent menu, the MacBook's
   built-in microphone with the lid closed, a muted headset. A live microphone
@@ -536,7 +536,7 @@ What to know before changing the encoder (`src/record/windows/`):
 
 The tests that need the encoder:
 
-    ARCADE_TEST_OUT=C:/scratch cargo test --release -- --ignored record::windows
+    NIGHTPORT_TEST_OUT=C:/scratch cargo test --release -- --ignored record::windows
 
 `flashes_and_clicks` leaves two files, one for each codec, with a pause cut
 out. Flashes belong on frames 60, 90 and 150 and clicks on samples 48000,
@@ -608,10 +608,10 @@ into the app. It opens a window, so it is not headless.
 2. Close any copy of the app that has the card open.
 3. Run one mode at a time:
 
-       target/release/arcade --latency --mode 1920x1080@60 --signal yuvs
-       target/release/arcade --latency --mode 1920x1080@60 --signal 420v
-       target/release/arcade --latency --mode 2560x1440@120
-       target/release/arcade --latency --mode 3840x2160@60
+       target/release/nightport --latency --mode 1920x1080@60 --signal yuvs
+       target/release/nightport --latency --mode 1920x1080@60 --signal 420v
+       target/release/nightport --latency --mode 2560x1440@120
+       target/release/nightport --latency --mode 3840x2160@60
 
 Every display goes black, each flashes white in turn until the capture sees
 one, and that display then flips between black and white 100 times

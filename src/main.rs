@@ -100,7 +100,7 @@ fn main() -> eframe::Result {
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Genki Arcade")
+            .with_title("Nightport")
             .with_inner_size([1280.0, 720.0])
             .with_min_inner_size([640.0, 360.0]),
         renderer: eframe::Renderer::Wgpu,
@@ -120,5 +120,5 @@ fn main() -> eframe::Result {
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
         options.viewport.icon = Some(std::sync::Arc::new(icon));
     }
-    eframe::run_native("Genki Arcade", options, Box::new(|cc| Ok(Box::new(app::App::new(cc)))))
+    eframe::run_native("Nightport", options, Box::new(|cc| Ok(Box::new(app::App::new(cc)))))
 }

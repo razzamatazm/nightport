@@ -1,11 +1,11 @@
 [package]
-name = "arcade"
+name = "nightport"
 version = "0.1.0"
 edition = "2021"
 description = "Native low-latency capture card viewer"
 
 [[bin]]
-name = "arcade"
+name = "nightport"
 path = "src/main.rs"
 
 [features]

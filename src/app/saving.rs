@@ -55,7 +55,7 @@ impl App {
     pub(super) fn take_screenshot(&mut self, ctx: &egui::Context) {
         let settings::SaveDir { path: dir, unavailable: instead_of } =
             settings::pictures_dir(self.settings.screenshots_dir.as_deref());
-        let path = dir.join(format!("Genki Arcade {}.png", settings::stamp()));
+        let path = dir.join(format!("Nightport {}.png", settings::stamp()));
         let tx = self.events_tx.clone();
         let ctx = ctx.clone();
         let inset = (self.settings.pip_on && self.pip_src.size().is_some()).then(|| Inset {
@@ -140,7 +140,7 @@ impl App {
                 codec: self.settings.codec,
                 quality: self.settings.quality,
             };
-            self.recorder.start(dir.join(format!("Genki Arcade {}.mp4", settings::stamp())), options);
+            self.recorder.start(dir.join(format!("Nightport {}.mp4", settings::stamp())), options);
         }
     }
 
@@ -161,11 +161,11 @@ impl App {
         let stamp = settings::stamp();
         let path = (1..)
             .map(|n| match n {
-                1 => dir.join(format!("Genki Arcade Replay {stamp}.mp4")),
-                n => dir.join(format!("Genki Arcade Replay {stamp} ({n}).mp4")),
+                1 => dir.join(format!("Nightport Replay {stamp}.mp4")),
+                n => dir.join(format!("Nightport Replay {stamp} ({n}).mp4")),
             })
             .find(|path| !path.exists())
-            .unwrap_or_else(|| dir.join("Genki Arcade Replay.mp4"));
+            .unwrap_or_else(|| dir.join("Nightport Replay.mp4"));
         let (tx, ctx) = (self.events_tx.clone(), ctx.clone());
         let started = self.recorder.save_replay(last, path, move |result| {
             let _ = tx.send(match result {

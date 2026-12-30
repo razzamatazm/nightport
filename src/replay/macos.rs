@@ -347,7 +347,7 @@ pub fn save(ring: &Ring, upto: f64, last: f64, frame: f64, path: &Path) -> Resul
     static COUNT: AtomicU32 = AtomicU32::new(0);
     let count = COUNT.fetch_add(1, Ordering::Relaxed);
     let scratch =
-        |what: &str| std::env::temp_dir().join(format!("arcade-replay-{}-{count}-{what}.mp4", std::process::id()));
+        |what: &str| std::env::temp_dir().join(format!("nightport-replay-{}-{count}-{what}.mp4", std::process::id()));
     let (picture, sound) = (scratch("picture"), clip.sound.as_ref().map(|_| scratch("sound")));
     let _ = std::fs::remove_file(path);
     let spilled = spill(&clip.header, &clip.fragments, &picture).and_then(|()| match (&clip.sound, &sound) {

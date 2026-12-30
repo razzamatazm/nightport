@@ -553,7 +553,7 @@ mod tests {
 
     #[test]
     fn a_file_says_where_everything_is() {
-        let path = std::env::temp_dir().join(format!("arcade-mp4-{}.mp4", std::process::id()));
+        let path = std::env::temp_dir().join(format!("nightport-mp4-{}.mp4", std::process::id()));
         let format = Format {
             hevc: false,
             width: 1920,
@@ -593,7 +593,7 @@ mod tests {
 
     #[test]
     fn a_file_with_no_pictures_is_an_error() {
-        let path = std::env::temp_dir().join(format!("arcade-mp4-none-{}.mp4", std::process::id()));
+        let path = std::env::temp_dir().join(format!("nightport-mp4-none-{}.mp4", std::process::id()));
         let format =
             Format { hevc: true, width: 64, height: 64, pixel_aspect: None, matrix: ColorMatrix::Bt709, frame: 0.1 };
         assert!(Mp4::create(&path, format).unwrap().finish().is_err());

@@ -597,7 +597,7 @@ impl Writer {
     /// and the first frame finds the encoder not ready; both are paid here,
     /// before anyone presses record.
     fn warm_up(size: (usize, usize, u32), fps: f64, audio_format: Option<(f64, u32)>) {
-        let path = std::env::temp_dir().join(format!("arcade-warm-{}.mp4", std::process::id()));
+        let path = std::env::temp_dir().join(format!("nightport-warm-{}.mp4", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let began = Instant::now();
         // SAFETY: reading a constant the framework never changes.
@@ -1647,7 +1647,7 @@ mod tests {
     }
 
     fn scratch(name: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!("arcade-{name}-{}.mp4", std::process::id()));
+        let path = std::env::temp_dir().join(format!("nightport-{name}-{}.mp4", std::process::id()));
         let _ = std::fs::remove_file(&path);
         path
     }

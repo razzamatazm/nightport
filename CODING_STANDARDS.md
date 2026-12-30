@@ -81,5 +81,5 @@ description of how it looks.
 
 ## Test runs stay out of the user's files
 
-Hooks and self-tests write under `ARCADE_DATA_DIR` or a path given on the
+Hooks and self-tests write under `NIGHTPORT_DATA_DIR` or a path given on the
 command line, never the user's Movies, Pictures or settings.

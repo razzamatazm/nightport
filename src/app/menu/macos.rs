@@ -12,7 +12,7 @@ use super::{Command, State};
 use crate::app::displays;
 use objc2_foundation::{ns_string, NSDictionary, NSNumber, NSString, NSUserDefaults};
 
-const APP_NAME: &str = "Genki Arcade";
+const APP_NAME: &str = "Nightport";
 
 /// Commands that need nothing but their name. An item carries its place in
 /// this list, plus one, as its tag.

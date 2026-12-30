@@ -1217,13 +1217,13 @@ mod tests {
         }
     }
 
-    /// Prints the rate that frames can be taken at. `ARCADE_JPEG` and
-    /// `ARCADE_JPEG_SIZE` are as for `time_per_jpeg`.
+    /// Prints the rate that frames can be taken at. `NIGHTPORT_JPEG` and
+    /// `NIGHTPORT_JPEG_SIZE` are as for `time_per_jpeg`.
     #[test]
     #[ignore]
     fn rate_of_jpegs() {
-        let jpeg = std::fs::read(std::env::var("ARCADE_JPEG").expect("ARCADE_JPEG")).unwrap();
-        let size = std::env::var("ARCADE_JPEG_SIZE").expect("ARCADE_JPEG_SIZE");
+        let jpeg = std::fs::read(std::env::var("NIGHTPORT_JPEG").expect("NIGHTPORT_JPEG")).unwrap();
+        let size = std::env::var("NIGHTPORT_JPEG_SIZE").expect("NIGHTPORT_JPEG_SIZE");
         let (w, h) = size.split_once('x').unwrap();
         let (kept, dropped, took) = delivered((w.parse().unwrap(), h.parse().unwrap()), &vec![&jpeg[..]; 300]);
         println!("{} KB: {:.0} fps, {dropped} dropped", jpeg.len() / 1000, kept.len() as f64 / took.as_secs_f64());
@@ -1255,8 +1255,8 @@ mod tests {
     #[ignore]
     fn recording_beside_jpegs() {
         init();
-        let jpeg = std::fs::read(std::env::var("ARCADE_JPEG").expect("ARCADE_JPEG")).unwrap();
-        let size = std::env::var("ARCADE_JPEG_SIZE").expect("ARCADE_JPEG_SIZE");
+        let jpeg = std::fs::read(std::env::var("NIGHTPORT_JPEG").expect("NIGHTPORT_JPEG")).unwrap();
+        let size = std::env::var("NIGHTPORT_JPEG_SIZE").expect("NIGHTPORT_JPEG_SIZE");
         let (w, h) = size.split_once('x').unwrap();
         let format = jpeg_format(w.parse().unwrap(), h.parse().unwrap());
         let (slot, tap) = (FrameSlot::new(|| {}), Converting::default());
@@ -1278,13 +1278,13 @@ mod tests {
         println!("lost {lost} of 600; conversion median {:.1} ms, 95% {:.1}, worst {:.1}", at(0.5), at(0.95), at(1.0));
     }
 
-    /// Needs `ARCADE_UNITS` to hold a camera's instance id and an audio
+    /// Needs `NIGHTPORT_UNITS` to hold a camera's instance id and an audio
     /// device's endpoint id with `|` between, of one device that has been
     /// connected to this computer at some time.
     #[test]
     #[ignore]
     fn a_cards_picture_and_sound_are_one_unit() {
-        let ids = std::env::var("ARCADE_UNITS").expect("ARCADE_UNITS");
+        let ids = std::env::var("NIGHTPORT_UNITS").expect("NIGHTPORT_UNITS");
         let (camera, sound) = ids.split_once('|').unwrap();
         let unit = unit_of(camera);
         println!("{unit:?}");

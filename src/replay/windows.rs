@@ -239,7 +239,7 @@ mod tests {
     #[test]
     fn a_save_ends_at_the_press_and_starts_on_a_keyframe() {
         let tape = tape(10, 60);
-        let path = std::env::temp_dir().join(format!("arcade-tape-{}.mp4", std::process::id()));
+        let path = std::env::temp_dir().join(format!("nightport-tape-{}.mp4", std::process::id()));
         let length = save(&tape, 3607.5, 3.0, 0.1, &path).unwrap();
         assert!(path.exists());
         let _ = std::fs::remove_file(&path);
