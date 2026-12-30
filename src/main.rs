@@ -115,10 +115,15 @@ fn main() -> eframe::Result {
         },
         ..Default::default()
     };
-    // On the Mac the icon comes from the app bundle.
     #[cfg(windows)]
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
         options.viewport.icon = Some(std::sync::Arc::new(icon));
+    }
+    // On the Mac the icon comes from the app bundle. Given no icon, eframe
+    // puts its own in the Dock over the bundle's; an empty one it leaves alone.
+    #[cfg(target_os = "macos")]
+    {
+        options.viewport.icon = Some(std::sync::Arc::new(eframe::egui::IconData::default()));
     }
     eframe::run_native("Nightport", options, Box::new(|cc| Ok(Box::new(app::App::new(cc)))))
 }
