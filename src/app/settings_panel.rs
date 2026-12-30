@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use super::{fps_label, level_bar, panel_frame, App, Folder, CORAL, FG, MAX_INSET_ZOOM, MUTED, PANEL_2, TEAL};
 use crate::audio::{meter_position, AudioDevice};
 use crate::settings::{self, Aspect, Codec, InsetShape, LevelsMode, Quality};
+use crate::shortcuts::Action;
 use crate::updates::{self, Status};
 use crate::video::Scaling;
 
@@ -18,10 +19,15 @@ impl App {
         let recording = self.recorder.elapsed().is_some();
         let max_height = (ctx.content_rect().height() - 130.0).max(160.0);
         let mut choose = None;
+        let mut shortcuts = false;
         let update = self.update_status();
         let (mut check_update, mut get_update) = (false, false);
         // What the meter row under the microphone picker has to say.
         let mic_note = self.mic_problem();
+        let muted = match self.keys(Action::Mixer).first() {
+            Some(key) => format!("Muted in the mixer ({key})."),
+            None => "Muted in the mixer.".to_string(),
+        };
         let webcam_mic = self.webcam_mic().map(|d| d.name.clone());
         let mic_level = meter_position(self.mic_level);
         // What the replay buffer costs in memory at the mode in use.
@@ -195,7 +201,7 @@ impl App {
                 if s.mic_device.is_some() {
                     row(ui, "", |ui| match &mic_note {
                         Some(note) => drop(ui.label(RichText::new(note).size(11.5).color(CORAL))),
-                        None if !s.mic_on => drop(ui.label(RichText::new("Muted in the mixer (V).").size(11.5).color(CORAL))),
+                        None if !s.mic_on => drop(ui.label(RichText::new(muted).size(11.5).color(CORAL))),
                         None => {
                             // The level after the gain below, as a recording would get it.
                             let (track, _) = ui.allocate_exact_size(vec2(260.0, 6.0), Sense::hover());
@@ -312,9 +318,12 @@ impl App {
                         s.replay_seconds = length;
                     });
                     row(ui, "", |ui| {
+                        let all = s.shortcuts.chords(Action::SaveReplay(None));
+                        let all = all.first().map(|c| format!("{} saves it all", c.label()));
+                        let keys: Vec<String> = all.into_iter().chain(s.shortcuts.replay_parts()).collect();
+                        let keys = if keys.is_empty() { String::new() } else { format!("{}.\n", keys.join("; ")) };
                         let note = format!(
-                            "B saves it all; 1 2 3 4 save the last 15, 30, 60, 120 s.\n\
-                             Held in memory while a session is live: {replay_size}.\n\
+                            "{keys}Held in memory while a session is live: {replay_size}.\n\
                              A selected microphone stays open for the whole session."
                         );
                         ui.label(RichText::new(note).size(11.5).color(MUTED));
@@ -335,6 +344,9 @@ impl App {
                 section(ui, "General");
                 row(ui, "", |ui| {
                     ui.checkbox(&mut s.auto_start, "Start capturing when the app opens");
+                });
+                row(ui, "", |ui| {
+                    shortcuts = ui.button("Keyboard shortcuts…").clicked();
                 });
                 row(ui, "", |ui| {
                     if ui.button("Open screenshots").clicked() {
@@ -371,6 +383,9 @@ impl App {
                 });
                 });
             });
+        if shortcuts {
+            self.toggle_shortcuts();
+        }
         if let Some(which) = choose {
             self.choose_folder(which, ctx);
         }
@@ -424,7 +439,7 @@ fn shorten(text: &str, max: usize) -> String {
     chars[..head].iter().chain(['…'].iter()).chain(&chars[chars.len() - tail..]).collect()
 }
 
-fn section(ui: &mut egui::Ui, title: &str) {
+pub(super) fn section(ui: &mut egui::Ui, title: &str) {
     ui.add_space(6.0);
     ui.label(RichText::new(title.to_uppercase()).size(10.5).color(MUTED).extra_letter_spacing(1.5));
 }

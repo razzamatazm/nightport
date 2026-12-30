@@ -8,27 +8,91 @@ use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuDelegate, NSMenuItem};
 
+use egui::Key;
+
 use super::{Command, State};
 use crate::app::displays;
+use crate::shortcuts::{Action, Chord, Shortcuts};
 use objc2_foundation::{ns_string, NSDictionary, NSNumber, NSString, NSUserDefaults};
 
 const APP_NAME: &str = "Nightport";
 
 /// Commands that need nothing but their name. An item carries its place in
 /// this list, plus one, as its tag.
-const SIMPLE: [Command; 11] = [
-    Command::Settings,
+const SIMPLE: [Command; 12] = [
     Command::Quit,
-    Command::Screenshot,
-    Command::Record,
-    Command::ShowRecordings,
-    Command::Fullscreen,
-    Command::Stats,
-    Command::AlwaysOnTop,
-    Command::Pause,
-    Command::SaveReplay,
     Command::CheckForUpdates,
+    Command::Do(Action::Settings),
+    Command::Do(Action::Shortcuts),
+    Command::Do(Action::Screenshot),
+    Command::Do(Action::Record),
+    Command::Do(Action::Pause),
+    Command::Do(Action::SaveReplay(None)),
+    Command::Do(Action::ShowRecordings),
+    Command::Do(Action::Fullscreen),
+    Command::Do(Action::Stats),
+    Command::Do(Action::AlwaysOnTop),
 ];
+
+/// The key of a menu shortcut as AppKit writes it, for keys it can show.
+fn key_equivalent(key: Key) -> Option<char> {
+    Some(match key {
+        Key::Enter => '\r',
+        Key::Space => ' ',
+        Key::Backspace => '\u{8}',
+        // The function key characters of NSEvent.h.
+        Key::ArrowUp => '\u{f700}',
+        Key::ArrowDown => '\u{f701}',
+        Key::ArrowLeft => '\u{f702}',
+        Key::ArrowRight => '\u{f703}',
+        Key::Delete => '\u{f728}',
+        Key::Home => '\u{f729}',
+        Key::End => '\u{f72b}',
+        Key::PageUp => '\u{f72c}',
+        Key::PageDown => '\u{f72d}',
+        Key::Minus => '-',
+        key => {
+            let mut chars = key.symbol_or_name().chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) if c.is_ascii() => c.to_ascii_lowercase(),
+                _ => return None,
+            }
+        }
+    })
+}
+
+/// The shortcut a menu item carries: the action's first with Cmd. The menu
+/// would take a bare key from every control that is being typed in, so those
+/// are left to the app.
+fn menu_chord(shortcuts: &Shortcuts, action: Action) -> Option<Chord> {
+    shortcuts.chords(action).into_iter().find(|c| c.cmd && key_equivalent(c.key).is_some())
+}
+
+/// Whether the menu runs `action` when `chord` is pressed, so that the app
+/// must not run it as well.
+pub fn handles(shortcuts: &Shortcuts, action: Action, chord: Chord) -> bool {
+    SIMPLE.contains(&Command::Do(action)) && menu_chord(shortcuts, action) == Some(chord)
+}
+
+/// Give an item its shortcut, or take it away.
+fn set_shortcut(item: &NSMenuItem, chord: Option<Chord>) {
+    let key = chord.and_then(|c| key_equivalent(c.key));
+    item.setKeyEquivalent(&NSString::from_str(&key.map(String::from).unwrap_or_default()));
+    let mut mods = NSEventModifierFlags::empty();
+    if let Some(chord) = chord {
+        for (held, flag) in [
+            (chord.ctrl, NSEventModifierFlags::Control),
+            (chord.alt, NSEventModifierFlags::Option),
+            (chord.shift, NSEventModifierFlags::Shift),
+            (chord.cmd, NSEventModifierFlags::Command),
+        ] {
+            if held {
+                mods |= flag;
+            }
+        }
+    }
+    item.setKeyEquivalentModifierMask(mods);
+}
 
 struct TargetIvars {
     tx: Sender<Command>,
@@ -130,6 +194,8 @@ pub struct MenuBar {
     displays: Retained<NSMenu>,
     stats: Retained<NSMenuItem>,
     on_top: Retained<NSMenuItem>,
+    /// Every item that can have a shortcut.
+    keyed: Vec<(Action, Retained<NSMenuItem>)>,
     shown: Option<State>,
 }
 
@@ -184,14 +250,21 @@ impl MenuBar {
         let target = Target::new(mtm, tx, Box::new(wake));
 
         // An item of the app's own: sends its command to `target`.
-        let own = |menu: &NSMenu, command: Command, title: &str, key: &str, mods: NSEventModifierFlags| {
-            let item = item(mtm, title, Some(sel!(menuCommand:)), key, mods);
+        let own = |menu: &NSMenu, command: Command, title: &str, key: &str| {
+            let item = item(mtm, title, Some(sel!(menuCommand:)), key, CMD);
             let tag = SIMPLE.iter().position(|c| *c == command).expect("a simple command") + 1;
             item.setTag(tag as isize);
             // SAFETY: the target implements `menuCommand:` and outlives the item: both live in
             // the `MenuBar`.
             unsafe { item.setTarget(Some(&target)) };
             menu.addItem(&item);
+            item
+        };
+        // One that can have a shortcut, which `sync` gives it.
+        let mut keyed = Vec::new();
+        let mut doing = |menu: &NSMenu, action: Action, title: &str| {
+            let item = own(menu, Command::Do(action), title, "");
+            keyed.push((action, item.clone()));
             item
         };
         // A standard item: sent up the responder chain to the window or the application.
@@ -204,9 +277,9 @@ impl MenuBar {
         // The first menu is the application menu. The system titles it.
         let app_menu = menu(mtm, &bar, "");
         standard(&app_menu, &format!("About {APP_NAME}"), sel!(orderFrontStandardAboutPanel:), "", CMD);
-        let updates = own(&app_menu, Command::CheckForUpdates, "Check for Updates…", "", CMD);
+        let updates = own(&app_menu, Command::CheckForUpdates, "Check for Updates…", "");
         separator(mtm, &app_menu);
-        own(&app_menu, Command::Settings, "Settings…", ",", CMD);
+        doing(&app_menu, Action::Settings, "Settings…");
         separator(mtm, &app_menu);
         standard(&app_menu, &format!("Hide {APP_NAME}"), sel!(hide:), "h", CMD);
         standard(&app_menu, "Hide Others", sel!(hideOtherApplications:), "h", CMD | NSEventModifierFlags::Option);
@@ -214,22 +287,21 @@ impl MenuBar {
         separator(mtm, &app_menu);
         // Quit closes the window rather than terminating, so a recording in
         // progress is finished the same way on both routes.
-        own(&app_menu, Command::Quit, &format!("Quit {APP_NAME}"), "q", CMD);
+        own(&app_menu, Command::Quit, &format!("Quit {APP_NAME}"), "q");
 
         let file = menu(mtm, &bar, "File");
         file.setAutoenablesItems(false);
-        let screenshot = own(&file, Command::Screenshot, "Take Screenshot", "s", CMD);
-        let record = own(&file, Command::Record, "Start Recording", "r", CMD);
-        let pause = own(&file, Command::Pause, "Pause Recording", "k", CMD);
-        // No shortcut: Cmd-B has no settled meaning for this, and the bare B key does it.
-        let replay = own(&file, Command::SaveReplay, "Save Replay", "", CMD);
-        own(&file, Command::ShowRecordings, "Show Recordings in Finder", "", CMD);
+        let screenshot = doing(&file, Action::Screenshot, "Take Screenshot");
+        let record = doing(&file, Action::Record, "Start Recording");
+        let pause = doing(&file, Action::Pause, "Pause Recording");
+        let replay = doing(&file, Action::SaveReplay(None), "Save Replay");
+        doing(&file, Action::ShowRecordings, "Show Recordings in Finder");
         separator(mtm, &file);
         standard(&file, "Close Window", sel!(performClose:), "w", CMD);
 
         let view = menu(mtm, &bar, "View");
         view.setAutoenablesItems(false);
-        let fullscreen = own(&view, Command::Fullscreen, "Enter Full Screen", "f", CMD | NSEventModifierFlags::Control);
+        let fullscreen = doing(&view, Action::Fullscreen, "Enter Full Screen");
         let displays = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("Full Screen On"));
         displays.setAutoenablesItems(false);
         displays.setDelegate(Some(ProtocolObject::from_ref(&*target)));
@@ -237,12 +309,15 @@ impl MenuBar {
         holder.setSubmenu(Some(&displays));
         view.addItem(&holder);
         separator(mtm, &view);
-        let stats = own(&view, Command::Stats, "Stats Overlay", "i", CMD);
-        let on_top = own(&view, Command::AlwaysOnTop, "Always on Top", "", CMD);
+        let stats = doing(&view, Action::Stats, "Stats Overlay");
+        let on_top = doing(&view, Action::AlwaysOnTop, "Always on Top");
 
         let window = menu(mtm, &bar, "Window");
         standard(&window, "Minimize", sel!(performMiniaturize:), "m", CMD);
         standard(&window, "Zoom", sel!(performZoom:), "", CMD);
+
+        let help = menu(mtm, &bar, "Help");
+        doing(&help, Action::Shortcuts, "Keyboard Shortcuts");
 
         // The system adds its own "Enter Full Screen" to a View menu unless
         // told not to. Ours goes to the chosen display; that one would not.
@@ -257,6 +332,7 @@ impl MenuBar {
         let app = NSApplication::sharedApplication(mtm);
         app.setMainMenu(Some(&bar));
         app.setWindowsMenu(Some(&window));
+        app.setHelpMenu(Some(&help));
 
         let mut this = Self {
             target,
@@ -270,6 +346,7 @@ impl MenuBar {
             displays,
             stats,
             on_top,
+            keyed,
             shown: None,
         };
         this.sync(&State::default());
@@ -305,6 +382,12 @@ impl MenuBar {
         self.target.ivars().chosen_display.replace(state.fullscreen_display.clone());
         check(&self.stats, state.stats);
         check(&self.on_top, state.always_on_top);
+        for (action, item) in &self.keyed {
+            // The menu gets a key before the window does, so while the
+            // panel waits for one no item has any.
+            let chord = if state.listening { None } else { menu_chord(&state.shortcuts, *action) };
+            set_shortcut(item, chord);
+        }
         self.shown = Some(state.clone());
     }
 
@@ -401,5 +484,34 @@ fn describe(menu: &NSMenu, depth: usize, out: &mut String) {
         if let Some(sub) = item.submenu() {
             describe(&sub, depth + 1, out);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_menu_and_the_app_never_both_run_a_shortcut() {
+        let chord = |text| Chord::parse(text).unwrap();
+        let mut s = Shortcuts::default();
+        assert!(handles(&s, Action::Record, chord("Cmd+R")));
+        assert!(!handles(&s, Action::Record, chord("R")));
+        // Only the first with Cmd is the menu's.
+        s.assign(Action::Record, None, chord("Cmd+J"));
+        assert!(!handles(&s, Action::Record, chord("Cmd+J")));
+        // No menu item, and a key the menu cannot show.
+        s.assign(Action::Mute, None, chord("Cmd+U"));
+        assert!(!handles(&s, Action::Mute, chord("Cmd+U")));
+        s.assign(Action::AlwaysOnTop, None, chord("Cmd+F5"));
+        assert!(!handles(&s, Action::AlwaysOnTop, chord("Cmd+F5")));
+    }
+
+    #[test]
+    fn keys_are_written_as_appkit_wants_them() {
+        for (key, c) in [(Key::S, 's'), (Key::Num3, '3'), (Key::Comma, ','), (Key::Slash, '/'), (Key::Enter, '\r')] {
+            assert_eq!(key_equivalent(key), Some(c));
+        }
+        assert_eq!(key_equivalent(Key::F5), None);
     }
 }

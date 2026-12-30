@@ -19,6 +19,9 @@ press `Enter` to start capture or `,` to pick your card in Settings.
 
 ## Keyboard shortcuts
 
+Press `?` in the app, or click the keyboard button in the toolbar, to see
+every shortcut. Click one there to change it. These are the defaults:
+
 | Key | Action |
 | --- | --- |
 | `Enter` | Start or stop live capture |
@@ -38,6 +41,7 @@ press `Enter` to start capture or `,` to pick your card in Settings.
 | `U` | Toggle sharpening |
 | `C` | Toggle the CRT effect |
 | `I` | Show or hide stats |
+| `?` | Show and change the keyboard shortcuts |
 
 ## Save a replay
 

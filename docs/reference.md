@@ -227,6 +227,15 @@ screenshots carry the inset exactly as framed.
 The menu bar carries the same actions, with these shortcuts. A bare key
 pressed with Cmd held does nothing unless it is listed here.
 
+Every shortcut can be changed in the shortcuts panel (`?`, the toolbar's
+keyboard button, Help in the menu, or Settings, General): click one and press
+the new keys, or + to add another, up to three for an action. Keys that
+already did something else move to the new action, and the panel says which one
+lost them. Cmd-Q, Cmd-W, Cmd-H, Cmd-M, Tab, Esc and the copy, cut and paste
+keys cannot be given out. On the Mac a menu item shows the first of its
+shortcuts that has Cmd in it. The settings file holds only what was changed,
+under `shortcuts`.
+
 | Shortcut | Action |
 | --- | --- |
 | Cmd-, | Settings |
@@ -235,6 +244,7 @@ pressed with Cmd held does nothing unless it is listed here.
 | Cmd-R | Start or stop recording |
 | Cmd-K | Pause or resume the recording |
 | Cmd-I | Stats overlay |
+| Cmd-/ | Keyboard shortcuts |
 | Cmd-W, Cmd-Q | Close the window and quit, finishing any recording first |
 
 Double-clicking the picture also toggles fullscreen. View, Full Screen On
@@ -306,12 +316,14 @@ where a clip's sound goes against its picture.
     src/inset/       the webcam inset as drawn into recordings
     src/app/         the UI: mod.rs (window, frame loop, hotkeys), session.rs (devices and
                      engines), saving.rs (screenshots, recordings), overlay.rs (bars, inset,
-                     stats), tip.rs (tooltips), mixer.rs, settings_panel.rs, menu/ (the menu bar), displays/ (the
+                     stats), tip.rs (tooltips), mixer.rs, settings_panel.rs, shortcuts_panel.rs,
+                     menu/ (the menu bar), displays/ (the
                      fullscreen display), test_hook.rs
     src/power/       keeps the display awake while live
     src/folder/      the system folder chooser
     src/updates/     the check for a newer version
     src/settings.rs  persisted settings
+    src/shortcuts.rs every action a shortcut can do, its default keys, and the user's changes
     src/selftest.rs  the diagnostics above
     src/latency.rs   the loopback latency test
 

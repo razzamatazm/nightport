@@ -15,6 +15,7 @@ use crate::capture::{self, Capture, CaptureState, ColorMatrix, Permission, Start
 use crate::inset::InsetSpec;
 use crate::record::{self, Recorder};
 use crate::settings::{self, Aspect, InsetShape, LevelsMode, Settings};
+use crate::shortcuts::{self, Action, Chord};
 use crate::updates::{self, Updater};
 use crate::video::{self, Effect, Gpu, Inset, Levels, Look, Source};
 use tip::Tip;
@@ -26,6 +27,7 @@ mod overlay;
 mod saving;
 mod session;
 mod settings_panel;
+mod shortcuts_panel;
 mod test_hook;
 mod tip;
 
@@ -210,6 +212,12 @@ pub struct App {
     mixer_open: bool,
     /// Middle of the toolbar's speaker, which the mixer opens over.
     mixer_x: f32,
+    /// Never open along with Settings or the mixer: they take the same place.
+    shortcuts_open: bool,
+    /// The shortcut its panel is waiting for. Keys do nothing else meanwhile.
+    listening: Option<shortcuts_panel::Listening>,
+    /// What the panel has to say about the last keys pressed.
+    shortcut_note: Option<String>,
     fullscreen: bool,
     last_activity: Instant,
     render_delay_ms: f32,
@@ -225,6 +233,8 @@ pub struct App {
     ephemeral: bool,
     test_step: u8,
     test_clicks: usize,
+    /// Test hook (`--press`): how many of its keys have been pressed.
+    test_presses: usize,
     test_extra: Duration,
     /// When the test recording began, for `--pause`.
     test_rec_began: Option<Instant>,
@@ -329,6 +339,9 @@ impl App {
             settings_open: false,
             mixer_open: false,
             mixer_x: 0.0,
+            shortcuts_open: false,
+            listening: None,
+            shortcut_note: None,
             fullscreen: false,
             last_activity: Instant::now(),
             render_delay_ms: 0.0,
@@ -340,6 +353,7 @@ impl App {
             ephemeral: false,
             test_step: 0,
             test_clicks: 0,
+            test_presses: 0,
             test_extra: Duration::ZERO,
             test_rec_began: None,
             test_length: Duration::ZERO,
@@ -445,6 +459,7 @@ impl App {
     }
 
     fn toggle_settings(&mut self) {
+        self.close_shortcuts();
         self.settings_open = !self.settings_open;
         self.mixer_open = false;
     }
@@ -453,33 +468,50 @@ impl App {
         self.settings.show_stats = !self.settings.show_stats;
     }
 
-    /// Run what the menu asked for, through the entry points the keys
-    /// and the toolbar use.
+    /// Run what the menu asked for.
     fn menu_commands(&mut self, ctx: &egui::Context) {
         use menu::Command;
         while let Some(command) = self.menu.poll() {
             match command {
-                Command::Settings => self.toggle_settings(),
+                Command::Do(action) => self.run(action, ctx),
                 #[cfg(target_os = "macos")]
                 Command::CheckForUpdates => {
                     if let Some(updater) = &self.updater {
                         updater.check();
                     }
                 }
-                // The same route as closing the window, so `on_exit` finishes
-                // a recording first.
-                Command::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-                Command::Screenshot if self.main_active.is_some() => self.take_screenshot(ctx),
-                Command::Record if self.main_active.is_some() => self.toggle_recording(ctx),
-                Command::Screenshot | Command::Record => {}
-                Command::Pause => self.toggle_pause(),
-                Command::SaveReplay => self.save_replay(None, ctx),
-                Command::ShowRecordings => saving::show_recordings(self.settings.recordings_dir.as_deref()),
-                Command::Fullscreen => self.toggle_fullscreen(ctx),
+                Command::Quit => quit(ctx),
                 Command::FullscreenOn(display) => self.settings.fullscreen_display = display,
-                Command::Stats => self.toggle_stats(),
-                Command::AlwaysOnTop => self.settings.always_on_top = !self.settings.always_on_top,
             }
+        }
+    }
+
+    /// Do what a shortcut or a menu item stands for.
+    fn run(&mut self, action: Action, ctx: &egui::Context) {
+        if action.spec().live && self.main_active.is_none() {
+            return;
+        }
+        match action {
+            Action::Capture if self.want_running => self.end_session(),
+            Action::Capture => self.start_session(),
+            Action::Settings => self.toggle_settings(),
+            Action::Shortcuts => self.toggle_shortcuts(),
+            Action::Mixer => self.toggle_mixer(),
+            Action::Record => self.toggle_recording(ctx),
+            Action::Pause => self.toggle_pause(),
+            Action::Screenshot => self.take_screenshot(ctx),
+            Action::SaveReplay(last) => self.save_replay(last, ctx),
+            Action::ShowRecordings => saving::show_recordings(self.settings.recordings_dir.as_deref()),
+            Action::Fullscreen => self.toggle_fullscreen(ctx),
+            Action::Inset => self.settings.pip_on = !self.settings.pip_on,
+            Action::Mirror => self.settings.mirror = !self.settings.mirror,
+            Action::Sharpen => self.set_effect(Effect::Sharpen),
+            Action::Crt => self.set_effect(Effect::Crt),
+            Action::Stats => self.toggle_stats(),
+            Action::AlwaysOnTop => self.settings.always_on_top = !self.settings.always_on_top,
+            Action::Mute => self.settings.audio_on = !self.settings.audio_on,
+            Action::VolumeUp => self.settings.volume = (self.settings.volume + 0.05).min(1.0),
+            Action::VolumeDown => self.settings.volume = (self.settings.volume - 0.05).max(0.0),
         }
     }
 
@@ -498,6 +530,8 @@ impl App {
             fullscreen_display: self.settings.fullscreen_display.clone(),
             stats: self.settings.show_stats,
             always_on_top: self.settings.always_on_top,
+            shortcuts: self.settings.shortcuts.clone(),
+            listening: self.listening.is_some(),
             #[cfg(target_os = "macos")]
             can_update: self.updater.is_some(),
         }
@@ -632,81 +666,64 @@ impl App {
     }
 
     fn hotkeys(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() {
+        if let Some(listening) = self.listening {
+            self.hear_shortcut(ctx, listening);
             return;
         }
-        let pressed =
-            |k: Key| ctx.input(|i| i.key_pressed(k) && !i.modifiers.command && !i.modifiers.ctrl && !i.modifiers.alt);
-        if pressed(Key::Comma) {
-            self.toggle_settings();
-        }
-        if pressed(Key::V) {
-            self.toggle_mixer();
-        }
+        let focused = ctx.egui_wants_keyboard_input();
         let covered = egui::Popup::is_any_open(ctx) || ctx.memory(|m| m.top_modal_layer().is_some());
-        if pressed(Key::Escape) && !covered {
-            if self.settings_open || self.mixer_open {
-                (self.settings_open, self.mixer_open) = (false, false);
-            } else if self.fullscreen {
-                self.toggle_fullscreen(ctx);
+        for (chord, repeat) in ctx.input(|i| shortcuts::pressed(&i.events)) {
+            if focused && !chord.is_command() {
+                continue;
             }
-        }
-        if pressed(Key::F) {
-            self.toggle_fullscreen(ctx);
-        }
-        if pressed(Key::I) {
-            self.toggle_stats();
-        }
-        if pressed(Key::Enter) {
-            if self.want_running {
-                self.end_session();
-            } else {
-                self.start_session();
+            if chord == Chord::new(Key::Escape, egui::Modifiers::NONE) && !covered && !repeat {
+                if self.shortcuts_open {
+                    self.close_shortcuts();
+                } else if self.settings_open || self.mixer_open {
+                    (self.settings_open, self.mixer_open) = (false, false);
+                } else if self.fullscreen {
+                    self.toggle_fullscreen(ctx);
+                }
+                continue;
             }
-        }
-        if self.main_active.is_none() {
-            return;
-        }
-        if pressed(Key::S) {
-            self.take_screenshot(ctx);
-        }
-        if pressed(Key::R) || pressed(Key::Space) {
-            self.toggle_recording(ctx);
-        }
-        if pressed(Key::K) {
-            self.toggle_pause();
-        }
-        if pressed(Key::B) {
-            self.save_replay(None, ctx);
-        }
-        // 1 to 4 save the last 15, 30, 60 and 120 seconds.
-        for (key, seconds) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4].into_iter().zip(crate::replay::LENGTHS) {
-            if pressed(key) {
-                self.save_replay(Some(seconds), ctx);
+            #[cfg(windows)]
+            if chord.ctrl && !chord.alt && !chord.shift && matches!(chord.key, Key::Q | Key::W) {
+                quit(ctx);
+                continue;
             }
-        }
-        if pressed(Key::M) {
-            self.settings.mirror = !self.settings.mirror;
-        }
-        if pressed(Key::A) {
-            self.settings.audio_on = !self.settings.audio_on;
-        }
-        if pressed(Key::U) {
-            self.set_effect(Effect::Sharpen);
-        }
-        if pressed(Key::C) {
-            self.set_effect(Effect::Crt);
-        }
-        if pressed(Key::P) {
-            self.settings.pip_on = !self.settings.pip_on;
-        }
-        if pressed(Key::ArrowUp) {
-            self.settings.volume = (self.settings.volume + 0.05).min(1.0);
-        }
-        if pressed(Key::ArrowDown) {
-            self.settings.volume = (self.settings.volume - 0.05).max(0.0);
+            let Some(action) = self.settings.shortcuts.action(chord) else {
+                continue;
+            };
+            // Holding a key down is one press, except for the volume.
+            if (!repeat || action.repeats()) && !menu::handles(&self.settings.shortcuts, action, chord) {
+                self.run(action, ctx);
+            }
         }
     }
+
+    /// The keys a tooltip shows for `action`, the first two at most.
+    fn keys(&self, action: Action) -> Vec<String> {
+        self.settings.shortcuts.chords(action).iter().take(2).map(|c| c.label()).collect()
+    }
+
+    /// A tooltip: what a button does, and its keys.
+    fn tip<'a>(&self, name: &'a str, action: Action) -> Tip<'a> {
+        Tip::new(name, self.keys(action))
+    }
+
+    /// Further keys for a tooltip's second line, of the actions that have any.
+    fn tip_keys<'a>(&self, actions: &[(Action, &'a str)]) -> Vec<(String, &'a str)> {
+        let key = |(action, what): &(Action, &'a str)| {
+            Some((self.settings.shortcuts.chords(*action).first()?.label(), *what))
+        };
+        actions.iter().filter_map(key).collect()
+    }
+}
+
+/// The same route as closing the window, so `on_exit` finishes a recording
+/// first.
+fn quit(ctx: &egui::Context) {
+    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
 }
 
 impl eframe::App for App {
@@ -717,9 +734,8 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.pump(&ctx);
+        self.press_hook(&ctx);
         self.hotkeys(&ctx);
-        #[cfg(windows)]
-        self.menu.shortcuts(&ctx);
         self.menu_commands(&ctx);
 
         let full = ui.max_rect();
@@ -772,6 +788,7 @@ impl eframe::App for App {
         let show = !live
             || self.settings_open
             || self.mixer_open
+            || self.shortcuts_open
             || egui::Popup::is_any_open(&ctx)
             || idle_for < Duration::from_millis(2500);
         let alpha = ctx.animate_bool_with_time(egui::Id::unique("chrome"), show, 0.18);
@@ -794,6 +811,9 @@ impl eframe::App for App {
         }
         if self.mixer_open {
             self.mixer(&ctx);
+        }
+        if self.shortcuts_open {
+            self.shortcuts_window(&ctx);
         }
         self.toast_ui(&ctx);
         #[cfg(windows)]

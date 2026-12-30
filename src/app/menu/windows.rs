@@ -5,13 +5,14 @@
 use std::cell::Cell;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
-use egui::{Key, KeyboardShortcut, Modifiers, RichText};
+use egui::RichText;
 use egui_phosphor::regular as icon;
 
 use super::{Command, State};
 use crate::app::displays::{self, Display};
 use crate::app::tip::Tip;
 use crate::app::{panel_frame, FG, MUTED};
+use crate::shortcuts::{Action as Do, Chord, Shortcuts};
 
 const APP_NAME: &str = "Nightport";
 
@@ -29,28 +30,22 @@ enum Entry {
     Submenu { title: String, entries: Vec<Entry> },
 }
 
-/// Every shortcut, and what it does. Of two for one command, the menu shows
-/// the first.
-const SHORTCUTS: [(KeyboardShortcut, Command); 9] = [
-    (KeyboardShortcut::new(Modifiers::CTRL, Key::S), Command::Screenshot),
-    (KeyboardShortcut::new(Modifiers::CTRL, Key::R), Command::Record),
-    (KeyboardShortcut::new(Modifiers::CTRL, Key::K), Command::Pause),
-    (KeyboardShortcut::new(Modifiers::CTRL, Key::Comma), Command::Settings),
-    (KeyboardShortcut::new(Modifiers::CTRL, Key::Q), Command::Quit),
-    (KeyboardShortcut::new(Modifiers::NONE, Key::F11), Command::Fullscreen),
-    (KeyboardShortcut::new(Modifiers::ALT, Key::Enter), Command::Fullscreen),
-    (KeyboardShortcut::new(Modifiers::CTRL, Key::I), Command::Stats),
-    (KeyboardShortcut::new(Modifiers::CTRL, Key::W), Command::Quit),
-];
+/// The keys shown beside an item. Those that need no typing come first, as
+/// Windows menus have them.
+fn shortcut(action: &Action, shortcuts: &Shortcuts) -> Option<String> {
+    match action {
+        Action::Send(Command::Do(action)) => {
+            let chords = shortcuts.chords(*action);
+            chords.iter().find(|c| c.is_command()).or(chords.first()).map(|c| c.label())
+        }
+        Action::Send(Command::Quit) => Some("Ctrl+Q".into()),
+        _ => None,
+    }
+}
 
-fn shortcut(action: &Action) -> Option<String> {
-    let Action::Send(command) = action else {
-        return None;
-    };
-    let (keys, _) = SHORTCUTS.iter().find(|(_, c)| c == command)?;
-    let modifier = if keys.modifiers.ctrl { "Ctrl+" } else { "" };
-    let key = if keys.logical_key == Key::Comma { "," } else { keys.logical_key.name() };
-    Some(format!("{modifier}{key}"))
+/// The app runs every shortcut itself: the menu only shows them.
+pub fn handles(_: &Shortcuts, _: Do, _: Chord) -> bool {
+    false
 }
 
 fn item(title: &str, command: Command, enabled: bool, checked: bool) -> Entry {
@@ -61,19 +56,23 @@ fn item(title: &str, command: Command, enabled: bool, checked: bool) -> Entry {
 fn menus(state: &State, displays: &[Display]) -> Vec<(&'static str, Vec<Entry>)> {
     let plain = |title: &str, command: Command| item(title, command, true, false);
     let file = vec![
-        item("Take Screenshot", Command::Screenshot, state.session, false),
+        item("Take Screenshot", Command::Do(Do::Screenshot), state.session, false),
         item(
             if state.recording { "Stop Recording" } else { "Start Recording" },
-            Command::Record,
+            Command::Do(Do::Record),
             state.can_record,
             false,
         ),
-        item(if state.paused { "Resume Recording" } else { "Pause Recording" }, Command::Pause, state.recording, false),
-        // No shortcut, as on macOS: the bare B key does it.
-        item("Save Replay", Command::SaveReplay, state.can_replay, false),
-        plain("Show Recordings in File Explorer", Command::ShowRecordings),
+        item(
+            if state.paused { "Resume Recording" } else { "Pause Recording" },
+            Command::Do(Do::Pause),
+            state.recording,
+            false,
+        ),
+        item("Save Replay", Command::Do(Do::SaveReplay(None)), state.can_replay, false),
+        plain("Show Recordings in File Explorer", Command::Do(Do::ShowRecordings)),
         Entry::Separator,
-        plain("Settings…", Command::Settings),
+        plain("Settings…", Command::Do(Do::Settings)),
         plain("Exit", Command::Quit),
     ];
 
@@ -90,14 +89,16 @@ fn menus(state: &State, displays: &[Display]) -> Vec<(&'static str, Vec<Entry>)>
         on.push(item("Chosen Display (Not Connected)", Command::FullscreenOn(Some(id.into())), false, true));
     }
     let view = vec![
-        plain(if state.fullscreen { "Exit Full Screen" } else { "Enter Full Screen" }, Command::Fullscreen),
+        plain(if state.fullscreen { "Exit Full Screen" } else { "Enter Full Screen" }, Command::Do(Do::Fullscreen)),
         Entry::Submenu { title: "Full Screen On".into(), entries: on },
         Entry::Separator,
-        item("Stats Overlay", Command::Stats, true, state.stats),
-        item("Always on Top", Command::AlwaysOnTop, true, state.always_on_top),
+        item("Stats Overlay", Command::Do(Do::Stats), true, state.stats),
+        item("Always on Top", Command::Do(Do::AlwaysOnTop), true, state.always_on_top),
     ];
-    let help =
-        vec![Entry::Item { title: format!("About {APP_NAME}"), action: Action::About, enabled: true, checked: false }];
+    let help = vec![
+        plain("Keyboard Shortcuts", Command::Do(Do::Shortcuts)),
+        Entry::Item { title: format!("About {APP_NAME}"), action: Action::About, enabled: true, checked: false },
+    ];
     vec![("File", file), ("View", view), ("Help", help)]
 }
 
@@ -155,7 +156,7 @@ impl MenuBar {
         let mut out = String::new();
         for (title, entries) in menus(&self.state, &displays::list()) {
             out += &format!("{title}\n");
-            describe(&entries, 1, &mut out);
+            describe(&entries, 1, &self.state.shortcuts, &mut out);
         }
         out
     }
@@ -176,15 +177,6 @@ impl MenuBar {
         (self.wake)();
     }
 
-    /// Run the commands of any shortcuts pressed.
-    pub fn shortcuts(&self, ctx: &egui::Context) {
-        for (keys, command) in SHORTCUTS {
-            if ctx.input_mut(|i| i.consume_shortcut(&keys)) {
-                self.run(Action::Send(command));
-            }
-        }
-    }
-
     /// The menu's button, and the menu while it is open.
     pub fn button(&mut self, ui: &mut egui::Ui) {
         let mut chosen = None;
@@ -197,10 +189,10 @@ impl MenuBar {
                     ui.separator();
                 }
                 ui.label(RichText::new(*title).size(11.0).color(MUTED));
-                draw(ui, entries, &mut chosen);
+                draw(ui, entries, &self.state.shortcuts, &mut chosen);
             }
         });
-        Tip::new("Menu", &[]).show(&shown.response, ui.opacity());
+        Tip::new("Menu", Vec::new()).show(&shown.response, ui.opacity());
         if shown.inner.is_none() {
             self.displays = None;
         }
@@ -230,17 +222,17 @@ impl MenuBar {
     }
 }
 
-fn draw(ui: &mut egui::Ui, entries: &[Entry], chosen: &mut Option<Action>) {
+fn draw(ui: &mut egui::Ui, entries: &[Entry], shortcuts: &Shortcuts, chosen: &mut Option<Action>) {
     for entry in entries {
         match entry {
             Entry::Separator => drop(ui.separator()),
             Entry::Submenu { title, entries } => {
-                ui.menu_button(format!("      {title}"), |ui| draw(ui, entries, chosen));
+                ui.menu_button(format!("      {title}"), |ui| draw(ui, entries, shortcuts, chosen));
             }
             Entry::Item { title, action, enabled, checked } => {
                 let mark = if *checked { icon::CHECK } else { "  " };
-                let button =
-                    egui::Button::new(format!("{mark}  {title}")).shortcut_text(shortcut(action).unwrap_or_default());
+                let button = egui::Button::new(format!("{mark}  {title}"))
+                    .shortcut_text(shortcut(action, shortcuts).unwrap_or_default());
                 if ui.add_enabled(*enabled, button).clicked() {
                     *chosen = Some(action.clone());
                     ui.close();
@@ -250,18 +242,18 @@ fn draw(ui: &mut egui::Ui, entries: &[Entry], chosen: &mut Option<Action>) {
     }
 }
 
-fn describe(entries: &[Entry], depth: usize, out: &mut String) {
+fn describe(entries: &[Entry], depth: usize, shortcuts: &Shortcuts, out: &mut String) {
     let pad = "  ".repeat(depth);
     for entry in entries {
         match entry {
             Entry::Separator => *out += &format!("{pad}----\n"),
             Entry::Submenu { title, entries } => {
                 *out += &format!("{pad}[ ] {title}\n");
-                describe(entries, depth + 1, out);
+                describe(entries, depth + 1, shortcuts, out);
             }
             Entry::Item { title, action, enabled, checked } => {
                 let mark = if *checked { "[x]" } else { "[ ]" };
-                let keys = shortcut(action).map_or(String::new(), |s| format!("   {s}"));
+                let keys = shortcut(action, shortcuts).map_or(String::new(), |s| format!("   {s}"));
                 let off = if *enabled { "" } else { "   (disabled)" };
                 *out += &format!("{pad}{mark} {title}{keys}{off}\n");
             }
@@ -282,10 +274,10 @@ mod tests {
         let idle = State::default();
         assert_eq!(choose(&idle, "File>Start Recording"), Err("Start Recording is disabled".into()));
         assert_eq!(choose(&idle, "File>Take Screenshot"), Err("Take Screenshot is disabled".into()));
-        assert_eq!(choose(&idle, "File>Settings…"), Ok(Action::Send(Command::Settings)));
+        assert_eq!(choose(&idle, "File>Settings…"), Ok(Action::Send(Command::Do(Do::Settings))));
         let recording = State { session: true, recording: true, can_record: true, paused: true, ..State::default() };
-        assert_eq!(choose(&recording, "File>Stop Recording"), Ok(Action::Send(Command::Record)));
-        assert_eq!(choose(&recording, "File>Resume Recording"), Ok(Action::Send(Command::Pause)));
+        assert_eq!(choose(&recording, "File>Stop Recording"), Ok(Action::Send(Command::Do(Do::Record))));
+        assert_eq!(choose(&recording, "File>Resume Recording"), Ok(Action::Send(Command::Do(Do::Pause))));
         assert!(choose(&recording, "File>Start Recording").is_err());
     }
 
@@ -309,11 +301,15 @@ mod tests {
 
     #[test]
     fn shortcuts_are_named_as_windows_names_them() {
-        let named = |command| shortcut(&Action::Send(command)).unwrap_or_default();
-        assert_eq!(named(Command::Settings), "Ctrl+,");
-        assert_eq!(named(Command::Record), "Ctrl+R");
-        assert_eq!(named(Command::Quit), "Ctrl+Q");
-        assert_eq!(named(Command::Fullscreen), "F11");
-        assert_eq!(named(Command::SaveReplay), "");
+        let mut shortcuts = Shortcuts::default();
+        let named = |s: &Shortcuts, action| shortcut(&Action::Send(Command::Do(action)), s).unwrap_or_default();
+        assert_eq!(named(&shortcuts, Do::Settings), "Ctrl+,");
+        assert_eq!(named(&shortcuts, Do::Record), "Ctrl+R");
+        assert_eq!(named(&shortcuts, Do::Fullscreen), "F11");
+        assert_eq!(named(&shortcuts, Do::SaveReplay(None)), "B");
+        assert_eq!(named(&shortcuts, Do::AlwaysOnTop), "");
+        assert_eq!(shortcut(&Action::Send(Command::Quit), &shortcuts).unwrap(), "Ctrl+Q");
+        shortcuts.assign(Do::AlwaysOnTop, None, Chord::parse("Ctrl+Shift+T").unwrap());
+        assert_eq!(named(&shortcuts, Do::AlwaysOnTop), "Ctrl+Shift+T");
     }
 }

@@ -11,6 +11,11 @@ impl App {
         let mut area =
             ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_center_size(full.center(), vec2(520.0, 300.0))));
         area.vertical_centered(|ui| {
+            // The panels sit over this and are not quite opaque: what is
+            // under them would show through their rows.
+            if self.shortcuts_open {
+                return;
+            }
             ui.label(RichText::new("NIGHTPORT").size(13.0).color(MUTED).extra_letter_spacing(3.0));
             ui.add_space(10.0);
             let (headline, detail) = match (&device, state, permission) {
@@ -35,8 +40,7 @@ impl App {
                     (d.name.clone(), format!("Ready at {} · {} fps", short_res(w, h), fps_label(fps)))
                 }
             };
-            // The settings panel sits over the rest and is not quite opaque:
-            // what is under it would show through its rows.
+            // Settings leaves room for the name above it.
             if self.settings_open {
                 return;
             }
@@ -55,7 +59,18 @@ impl App {
                 .min_size(vec2(150.0, 44.0));
                 start = ui.add(button).clicked();
                 ui.add_space(14.0);
-                ui.label(RichText::new("Return to start · , for settings · F for fullscreen").size(12.0).color(MUTED));
+                let hints = [
+                    (Action::Capture, "to start"),
+                    (Action::Settings, "for settings"),
+                    (Action::Fullscreen, "for full screen"),
+                    (Action::Shortcuts, "for all shortcuts"),
+                ];
+                let hint = |(action, what)| {
+                    let chord = self.settings.shortcuts.chords(action).first()?.label();
+                    Some(format!("{chord} {what}"))
+                };
+                let text = hints.into_iter().filter_map(hint).collect::<Vec<_>>().join(" · ");
+                ui.label(RichText::new(text).size(12.0).color(MUTED));
             }
         });
         if start {
@@ -225,7 +240,7 @@ impl App {
                         let gear = tool(
                             ui,
                             icon::GEAR_SIX,
-                            Tip::new("Settings", &[","]).unless(self.settings_open),
+                            self.tip("Settings", Action::Settings).unless(self.settings_open),
                             self.settings_open,
                             TEAL,
                         );
@@ -239,11 +254,12 @@ impl App {
                         // Open to use without a picture too: a microphone is best checked before the game.
                         let on = self.settings.audio_on;
                         let glyph = if on { icon::SPEAKER_HIGH } else { icon::SPEAKER_SLASH };
-                        let mut tip = Tip::new("Volume", &["V"]).unless(self.mixer_open);
+                        let mut tip = self.tip("Volume", Action::Mixer).unless(self.mixer_open);
                         let mute = if on { "Mute" } else { "Unmute" };
-                        let keys = [("A", mute), (icon::ARROW_UP, "Louder"), (icon::ARROW_DOWN, "Quieter")];
+                        let keys =
+                            [(Action::Mute, mute), (Action::VolumeUp, "Louder"), (Action::VolumeDown, "Quieter")];
                         if live {
-                            tip = tip.more(&keys);
+                            tip = tip.more(self.tip_keys(&keys));
                         }
                         let resp = tool(ui, glyph, tip, self.mixer_open || (on && live), TEAL);
                         self.mixer_x = resp.rect.center().x;
@@ -263,7 +279,7 @@ impl App {
                             if tool(
                                 ui,
                                 icon::FLIP_HORIZONTAL,
-                                Tip::new("Mirror", &["M"]).note("Flip image horizontally"),
+                                self.tip("Mirror", Action::Mirror).note("Flip image horizontally"),
                                 self.settings.mirror,
                                 TEAL,
                             )
@@ -274,7 +290,7 @@ impl App {
                             if tool(
                                 ui,
                                 icon::SPARKLE,
-                                Tip::new("Sharpen", &["U"]),
+                                self.tip("Sharpen", Action::Sharpen),
                                 self.settings.effect == Effect::Sharpen,
                                 TEAL,
                             )
@@ -285,7 +301,7 @@ impl App {
                             if tool(
                                 ui,
                                 icon::TELEVISION_SIMPLE,
-                                Tip::new("CRT Filter", &["C"]),
+                                self.tip("CRT Filter", Action::Crt),
                                 self.settings.effect == Effect::Crt,
                                 TEAL,
                             )
@@ -294,7 +310,8 @@ impl App {
                                 self.set_effect(Effect::Crt);
                             }
                             ui.add_space(6.0);
-                            if tool(ui, icon::CAMERA, Tip::new("Screenshot", &["S"]), false, TEAL).clicked() {
+                            if tool(ui, icon::CAMERA, self.tip("Screenshot", Action::Screenshot), false, TEAL).clicked()
+                            {
                                 self.take_screenshot(ctx);
                             }
                             let recording = self.recorder.elapsed().is_some();
@@ -303,16 +320,16 @@ impl App {
                             } else {
                                 (icon::RECORD, "Record")
                             };
-                            if tool(ui, glyph, Tip::new(name, &["R", "Space"]), recording, CORAL).clicked() {
+                            if tool(ui, glyph, self.tip(name, Action::Record), recording, CORAL).clicked() {
                                 self.toggle_recording(ctx);
                             }
                             if self.settings.replay_on {
-                                let tip = Tip::new("Save replay", &["B"]).more(&[
-                                    ("1", "Last 15 s"),
-                                    ("2", "30 s"),
-                                    ("3", "60 s"),
-                                    ("4", "120 s"),
-                                ]);
+                                let tip = self.tip("Save replay", Action::SaveReplay(None)).more(self.tip_keys(&[
+                                    (Action::SaveReplay(Some(15)), "Last 15 s"),
+                                    (Action::SaveReplay(Some(30)), "30 s"),
+                                    (Action::SaveReplay(Some(60)), "60 s"),
+                                    (Action::SaveReplay(Some(120)), "120 s"),
+                                ]));
                                 let saving = self.recorder.replay_saving();
                                 if tool(ui, icon::CLOCK_COUNTER_CLOCKWISE, tip, saving, TEAL).clicked() {
                                     self.save_replay(None, ctx);
@@ -325,7 +342,7 @@ impl App {
                                 } else {
                                     (icon::PAUSE, "Pause recording")
                                 };
-                                if tool(ui, glyph, Tip::new(name, &["K"]), paused, CORAL).clicked() {
+                                if tool(ui, glyph, self.tip(name, Action::Pause), paused, CORAL).clicked() {
                                     self.toggle_pause();
                                 }
                             }
@@ -333,7 +350,7 @@ impl App {
                             if tool(
                                 ui,
                                 icon::PICTURE_IN_PICTURE,
-                                Tip::new("Webcam inset", &["P"]),
+                                self.tip("Webcam inset", Action::Inset),
                                 self.settings.pip_on,
                                 TEAL,
                             )
@@ -344,7 +361,7 @@ impl App {
                             if tool(
                                 ui,
                                 icon::CHART_LINE,
-                                Tip::new("Signal info", &["I"]),
+                                self.tip("Signal info", Action::Stats),
                                 self.settings.show_stats,
                                 TEAL,
                             )
@@ -357,10 +374,14 @@ impl App {
                             } else {
                                 (icon::CORNERS_OUT, "Fullscreen")
                             };
-                            if tool(ui, glyph, Tip::new(name, &["F"]), self.fullscreen, TEAL).clicked() {
+                            if tool(ui, glyph, self.tip(name, Action::Fullscreen), self.fullscreen, TEAL).clicked() {
                                 self.toggle_fullscreen(ctx);
                             }
                         });
+                        let tip = self.tip("Keyboard shortcuts", Action::Shortcuts);
+                        if tool(ui, icon::KEYBOARD, tip, self.shortcuts_open, TEAL).clicked() {
+                            self.toggle_shortcuts();
+                        }
                     });
                 });
             });
@@ -371,7 +392,12 @@ impl App {
     /// way for the settings panel. Leaving it alone keeps the check off.
     pub(super) fn update_question(&mut self, ctx: &egui::Context, alpha: f32) {
         let can_update = self.updater.is_some() || self.test_ask;
-        if !can_update || self.settings_open || self.mixer_open || !self.settings.ask_about_updates() {
+        if !can_update
+            || self.settings_open
+            || self.mixer_open
+            || self.shortcuts_open
+            || !self.settings.ask_about_updates()
+        {
             return;
         }
         let mut answer = None;
