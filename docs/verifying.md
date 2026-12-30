@@ -563,8 +563,10 @@ has been checked:
 
 - **Being taken for a card.** `capture::is_capture_card` goes by the name,
   and by the USB maker for MacroSilicon chips, which are in most cards sold
-  without a well-known name. A card taken for a webcam gets no sound, does
-  not start by itself, and has its MJPEG read as full-range BT.601. The names
+  without a well-known name. A card taken for a webcam has to be
+  picked in Settings, gets no sound by itself, and has its MJPEG read as
+  full-range BT.601. The other way round matters too: with no card connected
+  the app waits for one, and never turns on a webcam nobody picked. The names
   tested are ones their owners reported, not cards we had.
 - **Its sound.** On Windows the sound input is the one in the same container
   as the picture, and only failing that the one with the same name. Many

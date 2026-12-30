@@ -24,6 +24,10 @@ impl App {
                     "Waiting for your capture card".to_string(),
                     "Plug it back in, or pick another device in Settings.".to_string(),
                 ),
+                (None, _, _) if !self.devices.video.is_empty() => (
+                    "No capture card found".to_string(),
+                    "Plug one in, or pick another device in Settings.".to_string(),
+                ),
                 (None, _, _) => ("No capture device found".to_string(), "Plug in a capture card to begin.".to_string()),
                 (Some(d), _, _) if self.want_running => (format!("Connecting to {}…", d.name), String::new()),
                 (Some(d), _, _) => {

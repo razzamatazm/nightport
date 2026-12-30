@@ -330,16 +330,11 @@ impl App {
         if app.apply_test_args() {
             return app;
         }
-        // Start straight away when a capture card is waiting and access was
-        // granted before. A webcam is never opened without a click.
-        if app.settings.auto_start && app.camera_permission() == Permission::Granted {
-            let explicit = app.settings.video_device.is_some();
-            if let Some(dev) = app.main_device() {
-                if explicit || dev.is_card() {
-                    app.want_running = true;
-                    app.ask_for_audio();
-                }
-            }
+        // Start straight away when a capture card, or the device the user
+        // chose, is waiting and access was granted before.
+        if app.settings.auto_start && app.camera_permission() == Permission::Granted && app.main_device().is_some() {
+            app.want_running = true;
+            app.ask_for_audio();
         }
         app
     }

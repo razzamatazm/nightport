@@ -132,21 +132,9 @@ impl App {
 
     // -- device resolution ---------------------------------------------------
 
-    /// The capture device in use. A device the user chose is waited for when
-    /// unplugged; with no choice, a capture card is preferred.
+    /// The capture device in use, if it is connected.
     pub(super) fn main_device(&self) -> Option<&VideoDevice> {
-        let list = &self.devices.video;
-        if let Some(id) = &self.settings.video_device {
-            return list.iter().find(|d| &d.id == id);
-        }
-        list.iter()
-            .find(|d| {
-                let n = d.name.to_lowercase();
-                n.contains("shadowcast") || n.contains("genki")
-            })
-            .or_else(|| list.iter().find(|d| d.is_card()))
-            .or_else(|| list.iter().find(|d| !is_virtual(&d.name)))
-            .or_else(|| list.first())
+        main_of(&self.devices.video, self.settings.video_device.as_deref())
     }
 
     /// Resolution and rate to ask this device for.
@@ -334,5 +322,46 @@ impl App {
     pub(super) fn end_session(&mut self) {
         self.stop_recording();
         self.want_running = false;
+    }
+}
+
+/// The device to show, of those connected. One the user chose is waited for
+/// when unplugged. With no choice only a capture card will do: a webcam is
+/// never turned on unless the user picked it.
+fn main_of<'a>(connected: &'a [VideoDevice], chosen: Option<&str>) -> Option<&'a VideoDevice> {
+    if let Some(id) = chosen {
+        return connected.iter().find(|d| d.id == id);
+    }
+    connected
+        .iter()
+        .find(|d| {
+            let n = d.name.to_lowercase();
+            n.contains("shadowcast") || n.contains("genki")
+        })
+        .or_else(|| connected.iter().find(|d| d.is_card()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{main_of, VideoDevice};
+
+    fn connected(names: &[&str]) -> Vec<VideoDevice> {
+        names
+            .iter()
+            .map(|n| VideoDevice { id: format!("id of {n}"), name: n.to_string(), unit: None, modes: Vec::new() })
+            .collect()
+    }
+
+    #[test]
+    fn a_webcam_is_only_used_when_chosen() {
+        let name = |d: Option<&VideoDevice>| d.map(|d| d.name.clone());
+        let webcams = connected(&["FaceTime HD Camera", "Camo Camera"]);
+        assert_eq!(name(main_of(&webcams, None)), None);
+        assert_eq!(name(main_of(&webcams, Some("id of Camo Camera"))).as_deref(), Some("Camo Camera"));
+
+        let with_card = connected(&["FaceTime HD Camera", "Cam Link 4K"]);
+        assert_eq!(name(main_of(&with_card, None)).as_deref(), Some("Cam Link 4K"));
+        // A chosen card that is unplugged is waited for, not replaced.
+        assert_eq!(name(main_of(&webcams, Some("id of Cam Link 4K"))), None);
     }
 }
