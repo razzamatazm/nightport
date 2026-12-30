@@ -1,5 +1,5 @@
 name: release
-# Pushing a tag like v0.1.0 builds the Windows download and publishes a
+# Pushing a tag like v1.0.0 builds the Windows download and publishes a
 # release with it. The tag must match the version in Cargo.toml.
 # The Mac download needs the Developer ID certificate, which is not kept
 # here: scripts/release-mac.sh --upload adds it from a Mac that has one.
@@ -45,5 +45,4 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* \
             --title "Nightport ${GITHUB_REF_NAME#v}" \
-            --notes-file docs/release-notes.md \
-            --prerelease
+            --notes-file docs/release-notes.md

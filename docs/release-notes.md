@@ -1,4 +1,4 @@
-An early build. It has been used with a ShadowCast 3 on macOS and Windows;
+Nightport has been used with a ShadowCast 3 on macOS and Windows;
 other capture cards are recognised but have had little testing.
 
 ## Downloads

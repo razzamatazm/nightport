@@ -18,6 +18,7 @@ differs there. Linux is not supported.
     cargo run --release          # run from a terminal
     scripts/bundle.sh --open     # macOS: build "target/Nightport.app" and launch it
     pwsh scripts/bundle.ps1 -Open  # Windows: build "target/Nightport.exe" and launch it
+    pwsh scripts/package-msix.ps1  # Windows: build "target/Nightport.msix" for the Microsoft Store
 
 The toolchain is pinned to Rust 1.95 in `rust-toolchain.toml`; rustup fetches
 it on first build. On Windows it also needs the C++ workload of the Visual
@@ -37,6 +38,14 @@ Certificates, add "Apple Development". Check with
 The download on the releases page is made by `scripts/release-mac.sh`: it
 signs with a "Developer ID Application" certificate, has Apple notarise the
 app, and packs it in a disk image with a shortcut to Applications.
+
+The Microsoft Store package is `Nightport.exe` with the manifest and tile
+images in `assets/msix`. It needs the Windows SDK. The package is not signed:
+the Store signs it, and until then Windows will not install it. To try the app
+the way the Store installs it, turn on Developer Mode and add `-Register`.
+The package's version is the one in `Cargo.toml` with `.0` added. A version
+installed from the Store keeps its settings in the package's own folder, and
+Windows removes them with the app; recordings and screenshots stay.
 
 ## Capture and recording
 
@@ -238,7 +247,7 @@ These run headless and exit.
 `scripts/check.sh` runs formatting, clippy and the tests; the pre-commit
 hook (`git config core.hooksPath .githooks`) and CI run the same script, CI on
 both systems for pull requests and pushes to main. Pushing a tag such as
-`v0.1.0` builds both downloads and publishes a release
+`v1.0.0` builds the Windows download and publishes a release
 (`.github/workflows/release.yml`).
 `docs/verifying.md` covers testing against a real card, including the
 `--ui-shot` flags that drive the actual window. `NIGHTPORT_DATA_DIR` moves
