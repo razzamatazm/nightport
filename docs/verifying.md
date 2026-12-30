@@ -6,7 +6,7 @@ to a scratch directory, never the user's Movies, Pictures or settings.
 
 ## Headless checks
 
-These are listed in `README.md` under Diagnostics: `--list`, `--formats`,
+These are listed in the [diagnostics reference](reference.md#diagnostics): `--list`, `--formats`,
 `--snapshot`, `--record`, `--replay`, `--audio-test`. Use `--snapshot` to
 judge a picture, `--record` to judge the encoder and `--replay` to judge the
 replay buffer (see "Instant replay" below).

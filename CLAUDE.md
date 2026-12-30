@@ -9,7 +9,7 @@ Rust capture app for macOS and Windows.
 - A change to shared code has to build on both systems. From either, lint the
   other with `cargo clippy --all-targets --target` and `aarch64-apple-darwin`
   or `x86_64-pc-windows-msvc`, in a `CARGO_TARGET_DIR` of its own.
-- Build, keys, diagnostics flags, module layout: `README.md`.
+- Keyboard shortcuts are in `README.md`. Build instructions, diagnostics flags and module layout are in `docs/reference.md`.
 - Review rules: `CODING_STANDARDS.md`.
 - Issues: GitHub Issues on `razzamatazm/nightport`.
 - Releases: bump `version` in `Cargo.toml`, then push a tag `vX.Y.Z`.
