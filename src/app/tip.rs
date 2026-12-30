@@ -10,19 +10,19 @@ const GAP: f32 = 18.0;
 
 pub(super) struct Tip<'a> {
     name: &'a str,
-    keys: &'a [&'a str],
+    keys: Vec<String>,
     /// Second line, in words.
     note: Option<&'a str>,
     /// Or as further keys, each with what it does.
-    more: &'a [(&'a str, &'a str)],
+    more: Vec<(String, &'a str)>,
     /// Second line on a greyed-out icon: what it waits for.
     disabled: &'a str,
     hidden: bool,
 }
 
 impl<'a> Tip<'a> {
-    pub fn new(name: &'a str, keys: &'a [&'a str]) -> Self {
-        Self { name, keys, note: None, more: &[], disabled: "Needs a live picture", hidden: false }
+    pub fn new(name: &'a str, keys: Vec<String>) -> Self {
+        Self { name, keys, note: None, more: Vec::new(), disabled: "Needs a live picture", hidden: false }
     }
 
     pub fn disabled(mut self, disabled: &'a str) -> Self {
@@ -41,7 +41,7 @@ impl<'a> Tip<'a> {
         self
     }
 
-    pub fn more(mut self, more: &'a [(&'a str, &'a str)]) -> Self {
+    pub fn more(mut self, more: Vec<(String, &'a str)>) -> Self {
         self.more = more;
         self
     }
@@ -68,7 +68,7 @@ impl<'a> Tip<'a> {
                     if !self.keys.is_empty() {
                         ui.add_space(5.0);
                     }
-                    for key in self.keys {
+                    for key in &self.keys {
                         keycap(ui, key);
                     }
                 });

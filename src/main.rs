@@ -14,6 +14,7 @@ mod record;
 mod replay;
 mod selftest;
 mod settings;
+mod shortcuts;
 mod updates;
 mod video;
 

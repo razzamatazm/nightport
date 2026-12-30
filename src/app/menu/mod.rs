@@ -1,7 +1,8 @@
 //! The menu. Items send a `Command` back to the app, which runs the same
-//! entry point the bare key and the toolbar button call, so the three cannot
-//! drift. The app hands the menu its state once a frame and the items follow
+//! entry point the shortcuts call, so the two cannot drift. The app hands the menu its state once a frame and the items follow
 //! it: titles, checks, and whether they can be chosen.
+
+use crate::shortcuts::{Action, Shortcuts};
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -15,22 +16,13 @@ pub use windows::*;
 /// What a menu item asks the app to do.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
-    Settings,
+    /// Something a shortcut can do too.
+    Do(Action),
     #[cfg(target_os = "macos")]
     CheckForUpdates,
     Quit,
-    Screenshot,
-    Record,
-    /// Pause the recording, or carry on with it.
-    Pause,
-    /// Save everything the replay buffer holds.
-    SaveReplay,
-    ShowRecordings,
-    Fullscreen,
     /// Use this display for fullscreen. `None` is the one the window is on.
     FullscreenOn(Option<String>),
-    Stats,
-    AlwaysOnTop,
 }
 
 /// What the items show. Compared each frame; the menu is touched only when
@@ -51,6 +43,11 @@ pub struct State {
     pub fullscreen_display: Option<String>,
     pub stats: bool,
     pub always_on_top: bool,
+    /// For the keys beside the items.
+    pub shortcuts: Shortcuts,
+    /// The shortcuts panel is waiting for keys, so the menu must not take them.
+    #[cfg_attr(windows, allow(dead_code))]
+    pub listening: bool,
     /// This copy of the app can look for updates.
     #[cfg(target_os = "macos")]
     pub can_update: bool,

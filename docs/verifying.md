@@ -50,6 +50,9 @@ printed as `saved PATH`, and each notice the window shows as `notice: TEXT`.
 | `--use-folders` | Let the folder settings take effect, to test them. The test directory then stands in for the default folders, so a fallback still lands in scratch space. Only pass scratch paths. |
 | `--mixer` | Mixer open. With `--idle` and `--mic NAME` it meters the microphone. |
 | `--settings`, `--stats`, `--idle` | Settings panel open, stats overlay on, do not start capture. |
+| `--shortcuts` | Keyboard shortcuts panel open. |
+| `--rebind LABEL` | The same, waiting for new keys in place of the first shortcut of the action the panel calls LABEL, such as `"Take a screenshot"`. |
+| `--press KEYS[,KEYS...]` | Hand the app key presses, half a second apart from the first second on, named as in the settings file: `R`, `Shift+J`, `Cmd+J`, `Comma`. They start inside the app, so they skip the Mac's menu bar: one that a menu item carries does nothing. |
 | `--settings-scroll N` | Scroll the settings panel down N points, to see its lower sections. |
 | `--update-found VERSION` | Show the notice of a newer version. Test runs never look for one. |
 | `--update-ask` | Show the question a first launch asks about the daily check for updates. |
@@ -60,7 +63,8 @@ printed as `saved PATH`, and each notice the window shows as `notice: TEXT`.
 | `--window-info` | Print the window's size, position, display and level before each menu click and before the picture is saved. |
 | `--keep-settings` | Load and save settings as a normal launch does, to test what a relaunch remembers. Use with `NIGHTPORT_DATA_DIR`. The flags above that set a setting still apply. |
 
-Mouse and keyboard input cannot be driven this way, and the saved picture is
+Mouse input cannot be driven this way, `--press` does not test the system's
+own handling of a key, and the saved picture is
 the window, not the menu bar. `--menu-click` runs an item's action without
 opening the menu, so it does not prove a shortcut reaches the item. Say so
 when a change depends on any of these.

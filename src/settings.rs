@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::shortcuts::Shortcuts;
 use crate::video::{Effect, Scaling};
 
 /// How to read black and white levels from the capture device.
@@ -207,6 +208,8 @@ pub struct Settings {
     /// Keep the window above other apps' windows.
     pub always_on_top: bool,
     pub show_stats: bool,
+    /// The keyboard shortcuts the user changed.
+    pub shortcuts: Shortcuts,
     /// Look for a newer version once a day. Off until the user turns it on.
     pub update_auto: bool,
     /// The user has said whether they want that check, so the app stops asking.
@@ -260,6 +263,7 @@ impl Default for Settings {
             fullscreen_display: None,
             always_on_top: false,
             show_stats: false,
+            shortcuts: Shortcuts::default(),
             update_auto: false,
             update_asked: false,
             update_checked: 0,

@@ -13,6 +13,7 @@ const TRACK: f32 = 130.0;
 
 impl App {
     pub(super) fn toggle_mixer(&mut self) {
+        self.close_shortcuts();
         self.mixer_open = !self.mixer_open;
         self.settings_open = false;
     }
@@ -47,6 +48,7 @@ impl App {
         // The game's meter shows what the speakers get.
         let heard = if self.settings.audio_on { self.level * self.settings.volume } else { 0.0 };
         let spoken = self.mic_level;
+        let mute_keys = self.keys(Action::Mute);
         let s = &mut self.settings;
 
         egui::Area::new(egui::Id::unique("mixer"))
@@ -64,7 +66,7 @@ impl App {
                             }
                             let glyph = if s.audio_on { icon::SPEAKER_HIGH } else { icon::SPEAKER_SLASH };
                             let name = if s.audio_on { "Mute" } else { "Unmute" };
-                            if tool(ui, glyph, Tip::new(name, &["A"]), !s.audio_on, CORAL).clicked() {
+                            if tool(ui, glyph, Tip::new(name, mute_keys), !s.audio_on, CORAL).clicked() {
                                 s.audio_on = !s.audio_on;
                             }
                         });
@@ -74,7 +76,7 @@ impl App {
                                     s.mic_on = true;
                                 }
                                 let glyph = if s.mic_on { icon::MICROPHONE } else { icon::MICROPHONE_SLASH };
-                                let tip = Tip::new(if s.mic_on { "Mute" } else { "Unmute" }, &[]);
+                                let tip = Tip::new(if s.mic_on { "Mute" } else { "Unmute" }, Vec::new());
                                 if tool(ui, glyph, tip.disabled("Choose a mic below"), !s.mic_on, CORAL).clicked() {
                                     s.mic_on = !s.mic_on;
                                 }

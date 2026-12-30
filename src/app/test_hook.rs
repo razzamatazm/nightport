@@ -5,8 +5,10 @@
 
 use std::time::{Duration, Instant};
 
+use super::shortcuts_panel::Listening;
 use super::App;
 use crate::settings::{Aspect, InsetShape};
+use crate::shortcuts::{Chord, ALL};
 use crate::video::Effect;
 
 /// `--replay-save AT[:LAST][,AT[:LAST]...]`: when to save a replay, in
@@ -70,6 +72,17 @@ impl App {
         }
         self.settings_open = has("--settings");
         self.mixer_open = has("--mixer");
+        self.shortcuts_open = has("--shortcuts");
+        if let Some(label) = crate::selftest::arg("--rebind") {
+            match ALL.iter().find(|s| s.label == label) {
+                Some(spec) => {
+                    let old = self.settings.shortcuts.chords(spec.action).first().copied();
+                    self.listening = Some(Listening { action: spec.action, old });
+                }
+                None => say!("no shortcut is called {label}"),
+            }
+            self.shortcuts_open = true;
+        }
         self.test_scroll = crate::selftest::arg("--settings-scroll").and_then(|n| n.parse().ok());
         self.test_update = crate::selftest::arg("--update-found");
         self.test_ask = has("--update-ask");
@@ -145,6 +158,38 @@ impl App {
         if let Some(pos) = self.test_hover.take_if(|_| due) {
             input.events.push(egui::Event::PointerMoved(pos));
         }
+    }
+
+    /// Test hook. `--press CHORD[,CHORD...]` hands the app key presses as the
+    /// window would, one every half second from the first second on.
+    pub(super) fn press_hook(&mut self, ctx: &egui::Context) {
+        let Some((_, at, _)) = &self.ui_shot else {
+            return;
+        };
+        let Some(list) = crate::selftest::arg("--press") else {
+            return;
+        };
+        let elapsed = self.test_length.saturating_sub(at.saturating_duration_since(Instant::now()));
+        let due = Duration::from_millis(1000 + 500 * self.test_presses as u64);
+        let Some(name) = list.split(',').nth(self.test_presses).filter(|_| elapsed >= due) else {
+            return;
+        };
+        self.test_presses += 1;
+        let Some(chord) = Chord::parse(name) else {
+            say!("no such keys: {name}");
+            return;
+        };
+        say!("pressed {name}");
+        let mac = cfg!(target_os = "macos");
+        let modifiers = egui::Modifiers {
+            alt: chord.alt,
+            ctrl: chord.ctrl,
+            shift: chord.shift,
+            mac_cmd: chord.cmd,
+            command: if mac { chord.cmd } else { chord.ctrl },
+        };
+        let event = egui::Event::Key { key: chord.key, physical_key: None, pressed: true, repeat: false, modifiers };
+        ctx.input_mut(|i| i.events.push(event));
     }
 
     /// Test hook. Keeps the chrome up, optionally drives a recording and a
