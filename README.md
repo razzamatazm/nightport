@@ -7,7 +7,7 @@ minutes of play with one key.
 
 [**Download Nightport**](https://github.com/razzamatazm/nightport/releases) · [First launch help](docs/release-notes.md#opening-it-the-first-time)
 
-- **macOS 14 or later** (Apple silicon) — Unzip and drag Nightport to Applications.
+- **macOS 14 or later** (Apple silicon) — Open the `.dmg` and drag Nightport to Applications.
 - **Windows 11** (64-bit) — Run the `.exe`. No installer needed.
 
 ## Get playing

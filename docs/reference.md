@@ -34,6 +34,10 @@ To get an identity: Xcode, Settings, Accounts, your Apple ID, Manage
 Certificates, add "Apple Development". Check with
 `security find-identity -v -p codesigning`.
 
+The download on the releases page is made by `scripts/release-mac.sh`: it
+signs with a "Developer ID Application" certificate, has Apple notarise the
+app, and packs it in a disk image with a shortcut to Applications.
+
 ## Capture and recording
 
 - Picks the device's exact format and frame rate instead of asking for a

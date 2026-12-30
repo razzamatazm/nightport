@@ -13,5 +13,7 @@ Rust capture app for macOS and Windows.
 - Review rules: `CODING_STANDARDS.md`.
 - Issues: GitHub Issues on `razzamatazm/nightport`.
 - Releases: bump `version` in `Cargo.toml`, then push a tag `vX.Y.Z`.
-  `.github/workflows/release.yml` builds both downloads. Notes come from
-  `docs/release-notes.md`.
+  `.github/workflows/release.yml` publishes the release with the Windows
+  download. Notes come from `docs/release-notes.md`. The Mac download is
+  made on a Mac that holds the Developer ID certificate: once the release
+  exists, run `scripts/release-mac.sh --upload` from the tagged commit.

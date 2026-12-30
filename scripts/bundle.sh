@@ -26,7 +26,12 @@ iconutil -c icns assets/AppIcon.iconset -o "$app/Contents/Resources/AppIcon.icns
 identities=$(security find-identity -v -p codesigning | sed -n 's/.*"\(.*\)"$/\1/p')
 identity=${NIGHTPORT_SIGN_ID:-$(printf '%s\n' "$identities" | grep -m1 '^Apple Development' || printf '%s\n' "$identities" | head -1)}
 if [ -n "$identity" ]; then
-    codesign --force --options runtime --entitlements assets/entitlements.plist --sign "$identity" "$app"
+    # Apple notarises only a signature that carries its own timestamp.
+    case "$identity" in
+        "Developer ID"*) stamp=--timestamp ;;
+        *) stamp=--timestamp=none ;;
+    esac
+    codesign --force "$stamp" --options runtime --entitlements assets/entitlements.plist --sign "$identity" "$app"
     echo "signed as: $identity"
 else
     codesign --force --sign - "$app" >/dev/null 2>&1
