@@ -17,9 +17,6 @@ your computer over USB, then open Nightport. Allow camera and microphone
 access for the card’s video and audio. If the picture doesn’t appear,
 press `Enter` to start capture or `,` to pick your card in Settings.
 
-Tested with the ShadowCast 3 at 4K60, 1440p120, and 1080p120. Other USB
-capture cards haven’t had much testing yet.
-
 ## Keyboard shortcuts
 
 | Key | Action |
@@ -55,12 +52,5 @@ while you play, even when recording is paused.
 Recordings and replays go to `Movies/Nightport` on Mac or `Videos\Nightport`
 on Windows. Screenshots go to the Nightport folder in Pictures. Change
 either location in **Settings → Folders**.
-
-## Updates
-
-Nightport does not look for updates unless you say so. It asks once whether
-to check every day, and you can change that or check now in **Settings →
-Updates**. On a Mac the update can install itself; on Windows the notice
-links to the download. The Microsoft Store updates its own version.
 
 [Ultrawide setup](docs/reference.md#ultrawide) · [Build from source](docs/reference.md#build-and-run) · [Diagnostics](docs/reference.md#diagnostics) · [Privacy](docs/privacy.md) · [Code signing policy](docs/code-signing.md) · [GPL-3.0](LICENSE)
