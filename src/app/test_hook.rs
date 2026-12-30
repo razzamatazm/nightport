@@ -26,6 +26,17 @@ fn click_time(args: &[String]) -> Duration {
     Duration::from_millis((1500 * clicks).saturating_sub(2500))
 }
 
+/// Prints a line of a test run's report. Unlike `println!`, which panics, it
+/// carries on when nobody is reading any more (`... | head`), so the run still
+/// saves its picture and closes its window.
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
+pub(super) use say;
+
 impl App {
     /// Apply `--ui-shot` and its companion flags. Returns true for a test
     /// run, which never writes settings back.
@@ -161,9 +172,9 @@ impl App {
                 let stats = &self.main.slot.stats;
                 if let Some(t) = self.recorder.elapsed() {
                     let state = if self.recorder.paused() { ", paused" } else { "" };
-                    println!("timer reads {:.2} s{state}", t.as_secs_f32());
+                    say!("timer reads {:.2} s{state}", t.as_secs_f32());
                 }
-                println!(
+                say!(
                     "recorded {} frames, skipped {}; capture dropped {} of {} since start",
                     count(&self.recorder.written),
                     count(&self.recorder.skipped),
@@ -179,10 +190,7 @@ impl App {
         let elapsed = self.test_length.saturating_sub(left).as_secs_f32();
         if let Some((_, last)) = replay_saves().get(self.test_replays).filter(|(at, _)| elapsed >= *at) {
             self.test_replays += 1;
-            println!(
-                "replay save asked for at {elapsed:.2} s: {}",
-                last.map_or("all".into(), |n| format!("last {n} s"))
-            );
+            say!("replay save asked for at {elapsed:.2} s: {}", last.map_or("all".into(), |n| format!("last {n} s")));
             self.save_replay(*last, ctx);
         }
 
@@ -192,7 +200,7 @@ impl App {
         let info = std::env::args().any(|a| a == "--window-info");
         let report = |app: &App| {
             if let Some(place) = app.place.as_ref().filter(|_| info) {
-                println!("{}", place.describe());
+                say!("{}", place.describe());
             }
         };
         let clicks: Vec<String> = std::env::args()
@@ -205,8 +213,8 @@ impl App {
                 report(self);
                 self.test_clicks += 1;
                 match self.menu.click(path) {
-                    Ok(()) => println!("chose {path}"),
-                    Err(e) => println!("could not choose {path}: {e}"),
+                    Ok(()) => say!("chose {path}"),
+                    Err(e) => say!("could not choose {path}: {e}"),
                 }
             }
         }
@@ -214,13 +222,13 @@ impl App {
         if !asked && left.is_zero() {
             report(self);
             if std::env::args().any(|a| a == "--menu-dump") {
-                print!("{}", self.menu.dump());
+                say!("{}", self.menu.dump().trim_end());
             }
             self.ui_shot = Some((path.clone(), at, true));
             if self.settings.replay_on {
                 let count = |c: &std::sync::atomic::AtomicU32| c.load(std::sync::atomic::Ordering::Relaxed);
                 let held = self.recorder.replay_held().unwrap_or_default();
-                println!(
+                say!(
                     "replay buffered {} frames, skipped {}; holds {:.1} s, {:.1} MB; microphone {}",
                     count(&self.recorder.replay_frames),
                     count(&self.recorder.replay_skipped),
@@ -230,10 +238,10 @@ impl App {
                 );
                 // Windows runs the buffer on an encoder of its own, which stands back for a recording.
                 #[cfg(windows)]
-                println!("replay left {} frames to a recording", count(&self.recorder.replay_yielded));
+                say!("replay left {} frames to a recording", count(&self.recorder.replay_yielded));
             }
             if has("--mic-meter") {
-                println!(
+                say!(
                     "microphone {} at the end; loudest peak {:.4} ({:.0}% of the meter)",
                     if self.mic.is_some() { "open" } else { "closed" },
                     self.test_mic_peak,
@@ -249,8 +257,8 @@ impl App {
                     image.height() as u32,
                     &bytes,
                 ) {
-                    Ok(()) => println!("saved {}", path.display()),
-                    Err(e) => eprintln!("window grab failed: {e}"),
+                    Ok(()) => say!("saved {}", path.display()),
+                    Err(e) => log::error!("window grab failed: {e}"),
                 }
                 ctx2.send_viewport_cmd(egui::ViewportCommand::Close);
             })));
