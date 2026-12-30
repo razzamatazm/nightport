@@ -1,7 +1,6 @@
-# Nightport, native
+# Nightport
 
-Rust capture app for macOS and Windows. The web app in the parent directory
-is separate and shares no code.
+Rust capture app for macOS and Windows.
 
 - Check before finishing a change: `scripts/check.sh` (also the pre-commit hook).
 - Verifying on real hardware, the `--ui-shot` test flags, and the ShadowCast's
@@ -12,3 +11,7 @@ is separate and shares no code.
   or `x86_64-pc-windows-msvc`, in a `CARGO_TARGET_DIR` of its own.
 - Build, keys, diagnostics flags, module layout: `README.md`.
 - Review rules: `CODING_STANDARDS.md`.
+- Issues: GitHub Issues on `razzamatazm/nightport`.
+- Releases: bump `version` in `Cargo.toml`, then push a tag `vX.Y.Z`.
+  `.github/workflows/release.yml` builds both downloads. Notes come from
+  `docs/release-notes.md`.

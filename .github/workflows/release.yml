@@ -1,0 +1,61 @@
+name: release
+# Pushing a tag like v0.1.0 builds the app on both systems and publishes a
+# release with the two downloads. The tag must match the version in Cargo.toml.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      # No signing identity here, so bundle.sh signs ad hoc.
+      - run: scripts/bundle.sh
+      - run: ditto -c -k --keepParent target/Nightport.app "Nightport-${GITHUB_REF_NAME}-macos-arm64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac
+          path: Nightport-*-macos-arm64.zip
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: ./scripts/bundle.ps1
+        shell: pwsh
+      - run: Copy-Item target/Nightport.exe "Nightport-$env:GITHUB_REF_NAME-windows-x64.exe"
+        shell: pwsh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: Nightport-*-windows-x64.exe
+          if-no-files-found: error
+
+  publish:
+    needs: [mac, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Check the tag against Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME is not v$version"; exit 1; }
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "Nightport ${GITHUB_REF_NAME#v}" \
+            --notes-file docs/release-notes.md \
+            --prerelease

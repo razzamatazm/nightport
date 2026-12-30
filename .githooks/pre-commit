@@ -1,0 +1,5 @@
+#!/bin/sh
+# Runs the checks before every commit.
+# Enable once per clone: git config core.hooksPath .githooks
+set -eu
+"$(git rev-parse --show-toplevel)/scripts/check.sh"

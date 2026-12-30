@@ -1,11 +1,48 @@
-# Nightport, native
+<p align="center"><img src="docs/images/icon.png" width="128" alt="Nightport icon"></p>
 
-Shows, records and replays what a USB capture card sends. It began as a Rust
-rewrite of the Genki Arcade app in the parent directory. No browser engine:
-capture comes straight from the system (AVFoundation, or Media Foundation on
-Windows), the picture is converted and scaled on the GPU with wgpu, audio is
-passed through with cpal, and recordings are made by the hardware encoder
-from the same frames the screen shows.
+# Nightport
+
+Shows, records and replays what a USB capture card sends, on macOS and
+Windows. Plug in a card, open the app, and the console's picture and sound
+are on screen with as little delay as the card allows.
+
+![Nightport waiting for a capture card](docs/images/idle.png)
+
+- Picks the card's exact resolution and frame rate: 4K60, 1440p120 and
+  1080p120 on a ShadowCast 3.
+- Shows the newest frame only, so the delay never grows.
+- Records the source feed at full size and rate with the hardware encoder,
+  with pause and resume, a microphone mix and a webcam inset.
+- Instant replay: keeps the last 15 seconds to 2 minutes in memory and saves
+  them on a key.
+- Never turns on a webcam by itself. With no capture card it waits.
+
+| Capture and sound | Webcam inset and recording |
+| --- | --- |
+| ![Settings: capture, audio and picture](docs/images/settings.png) | ![Settings: webcam inset and recording](docs/images/settings-recording.png) |
+
+## Download
+
+Builds for both systems are on the
+[releases page](https://github.com/razzamatazm/nightport/releases).
+
+- **macOS 14 or later, Apple silicon:** unzip and move Nightport to
+  Applications.
+- **Windows 11, 64-bit:** one `.exe`, no installer.
+
+Neither build is signed by a registered developer yet, so both systems warn
+the first time. On macOS open the app once, then choose Open Anyway under
+System Settings, Privacy & Security. On Windows choose More info, then Run
+anyway. Until the Mac build is properly signed, macOS asks for the camera
+and the microphone again after each update.
+
+## How it works
+
+No browser engine: capture comes straight from the system (AVFoundation, or
+Media Foundation on Windows), the picture is converted and scaled on the GPU
+with wgpu, audio is passed through with cpal, and recordings are made by the
+hardware encoder from the same frames the screen shows. It began as a native
+rewrite of the Genki Arcade web app and shares no code with it.
 
 Runs on macOS 14 or later and on Windows 11. See "On Windows" below for what
 differs there. Linux is not supported.
@@ -251,8 +288,10 @@ These run headless and exit.
                                              # this computer's video output cabled into it
 
 `scripts/check.sh` runs formatting, clippy and the tests; the pre-commit
-hook (`git config core.hooksPath .githooks`) and CI run the same script. CI runs
-it for pull requests and pushes to main that touch `native/`.
+hook (`git config core.hooksPath .githooks`) and CI run the same script, CI on
+both systems for pull requests and pushes to main. Pushing a tag such as
+`v0.1.0` builds both downloads and publishes a release
+(`.github/workflows/release.yml`).
 `docs/verifying.md` covers testing against a real card, including the
 `--ui-shot` flags that drive the actual window. `NIGHTPORT_DATA_DIR` moves
 settings, screenshots and recordings under one directory, and overrides the
@@ -291,3 +330,7 @@ where a clip's sound goes against its picture.
 
 A folder with `macos.rs` and `windows.rs` holds the two systems' versions of
 one interface; its `mod.rs` holds that interface and all they share.
+
+## License
+
+GPL-3.0. See `LICENSE`.
