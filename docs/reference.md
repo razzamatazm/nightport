@@ -47,6 +47,29 @@ The package's version is the one in `Cargo.toml` with `.0` added. A version
 installed from the Store keeps its settings in the package's own folder, and
 Windows removes them with the app; recordings and screenshots stay.
 
+## Updates
+
+`src/updates/` is the only code that uses the network, and it does nothing
+until the user presses "Check now" or turns on the daily check in Settings.
+It is behind the `updates` feature, on by default. `package-msix.ps1` builds
+without it, since the Microsoft Store does the updating.
+
+- Windows asks GitHub's API for the latest release and links to its page.
+- macOS uses [Sparkle](https://sparkle-project.org), which `bundle.sh` puts in
+  the app at the version pinned in `scripts/sparkle.sh`. It reads
+  `appcast.xml` from the latest release. A daily check only puts a notice in
+  Settings; Sparkle's window opens when the user asks. A relaunch waits for a
+  recording or replay to finish saving. `cargo run` has no bundle, so no updates.
+
+Neither sees pre-releases. Sparkle installs only what is signed with the key
+whose public half is `SUPublicEDKey` in `assets/Info.plist`. The private half
+is in the keychain of the Mac that makes releases, under the account
+`nightport`. Back it up with `target/sparkle-*/bin/generate_keys --account
+nightport -x FILE`, kept somewhere private, and restore it with `-f FILE`.
+
+After a release, `pwsh scripts/winget.ps1` writes and validates the manifests
+for [winget](https://github.com/microsoft/winget-pkgs) in `target/winget`.
+
 ## Capture and recording
 
 - Picks the device's exact format and frame rate instead of asking for a
@@ -281,6 +304,7 @@ where a clip's sound goes against its picture.
                      fullscreen display), test_hook.rs
     src/power/       keeps the display awake while live
     src/folder/      the system folder chooser
+    src/updates/     the check for a newer version
     src/settings.rs  persisted settings
     src/selftest.rs  the diagnostics above
     src/latency.rs   the loopback latency test

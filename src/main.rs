@@ -14,6 +14,7 @@ mod record;
 mod replay;
 mod selftest;
 mod settings;
+mod updates;
 mod video;
 
 use eframe::egui_wgpu::{self, wgpu};

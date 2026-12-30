@@ -15,6 +15,7 @@ use crate::capture::{self, Capture, CaptureState, ColorMatrix, Permission, Start
 use crate::inset::InsetSpec;
 use crate::record::{self, Recorder};
 use crate::settings::{self, Aspect, InsetShape, LevelsMode, Settings};
+use crate::updates::{self, Updater};
 use crate::video::{self, Effect, Gpu, Inset, Levels, Look, Source};
 
 mod displays;
@@ -194,6 +195,10 @@ pub struct App {
     toast: Option<Toast>,
 
     menu: menu::MenuBar,
+    /// `None` in builds that something else keeps up to date, and in test runs.
+    updater: Option<Updater>,
+    /// Test hook (`--update-found VERSION`): shows the notice without a check.
+    test_update: Option<String>,
     /// The window as the system sees it, for moving it between displays.
     place: Option<displays::WindowPlace>,
     settings_open: bool,
@@ -306,7 +311,9 @@ impl App {
             events_tx,
             events_rx,
             toast: None,
-            menu: menu::MenuBar::install(wake),
+            menu: menu::MenuBar::install(wake.clone()),
+            updater: None,
+            test_update: None,
             place: displays::WindowPlace::new(cc),
             settings_open: false,
             fullscreen: false,
@@ -330,6 +337,7 @@ impl App {
         if app.apply_test_args() {
             return app;
         }
+        app.updater = Updater::start(&app.settings, wake);
         // Start straight away when a capture card, or the device the user
         // chose, is waiting and access was granted before.
         if app.settings.auto_start && app.camera_permission() == Permission::Granted && app.main_device().is_some() {
@@ -437,6 +445,12 @@ impl App {
         while let Some(command) = self.menu.poll() {
             match command {
                 Command::Settings => self.toggle_settings(),
+                #[cfg(target_os = "macos")]
+                Command::CheckForUpdates => {
+                    if let Some(updater) = &self.updater {
+                        updater.check();
+                    }
+                }
                 // The same route as closing the window, so `on_exit` finishes
                 // a recording first.
                 Command::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
@@ -469,6 +483,16 @@ impl App {
             fullscreen_display: self.settings.fullscreen_display.clone(),
             stats: self.settings.show_stats,
             always_on_top: self.settings.always_on_top,
+            #[cfg(target_os = "macos")]
+            can_update: self.updater.is_some(),
+        }
+    }
+
+    /// What is known about newer versions. `None` when this build does not ask.
+    fn update_status(&self) -> Option<updates::Status> {
+        match &self.test_update {
+            Some(version) => Some(updates::Status::Available(version.clone())),
+            None => self.updater.as_ref().map(Updater::status),
         }
     }
 
@@ -571,6 +595,11 @@ impl App {
         if self.settings_open && self.mic.is_some() {
             // Keeps the meter moving on the idle screen, where nothing else repaints.
             ctx.request_repaint_after(Duration::from_millis(33));
+        }
+
+        if let Some(updater) = &mut self.updater {
+            let busy = self.recorder.elapsed().is_some() || self.recorder.busy() || self.recorder.replay_saving();
+            updater.sync(&mut self.settings, busy);
         }
 
         if !self.ephemeral && self.settings != self.saved && self.saved_at.elapsed() > Duration::from_secs(1) {

@@ -56,4 +56,11 @@ Recordings and replays go to `Movies/Nightport` on Mac or `Videos\Nightport`
 on Windows. Screenshots go to the Nightport folder in Pictures. Change
 either location in **Settings → Folders**.
 
-[Ultrawide setup](docs/reference.md#ultrawide) · [Build from source](docs/reference.md#build-and-run) · [Diagnostics](docs/reference.md#diagnostics) · [Privacy](docs/privacy.md) · [GPL-3.0](LICENSE)
+## Updates
+
+Nightport does not look for updates unless you ask. In **Settings →
+Updates** you can check now, or turn on a check once a day. On a Mac the
+update can install itself; on Windows the notice links to the download.
+The Microsoft Store updates its own version.
+
+[Ultrawide setup](docs/reference.md#ultrawide) · [Build from source](docs/reference.md#build-and-run) · [Diagnostics](docs/reference.md#diagnostics) · [Privacy](docs/privacy.md) · [Code signing policy](docs/code-signing.md) · [GPL-3.0](LICENSE)

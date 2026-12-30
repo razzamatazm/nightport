@@ -50,6 +50,7 @@ printed as `saved PATH`, and each notice the window shows as `notice: TEXT`.
 | `--use-folders` | Let the folder settings take effect, to test them. The test directory then stands in for the default folders, so a fallback still lands in scratch space. Only pass scratch paths. |
 | `--settings`, `--stats`, `--idle` | Settings panel open, stats overlay on, do not start capture. |
 | `--settings-scroll N` | Scroll the settings panel down N points, to see its lower sections. |
+| `--update-found VERSION` | Show the notice of a newer version. Test runs never look for one. |
 | `--crt`, `--sharpen` | Effect. |
 | `--menu-dump` | Print the menu bar as built: every title, shortcut, check mark and disabled item. |
 | `--menu-click PATH` | Choose a menu item as a click would, for example `"View>Stats Overlay"`. The application menu is `App`. Repeatable; they run 1.5 s apart from the first second, and the run lengthens to fit them. |

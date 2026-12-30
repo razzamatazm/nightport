@@ -16,7 +16,7 @@ const APP_NAME: &str = "Nightport";
 
 /// Commands that need nothing but their name. An item carries its place in
 /// this list, plus one, as its tag.
-const SIMPLE: [Command; 10] = [
+const SIMPLE: [Command; 11] = [
     Command::Settings,
     Command::Quit,
     Command::Screenshot,
@@ -27,6 +27,7 @@ const SIMPLE: [Command; 10] = [
     Command::AlwaysOnTop,
     Command::Pause,
     Command::SaveReplay,
+    Command::CheckForUpdates,
 ];
 
 struct TargetIvars {
@@ -120,6 +121,7 @@ pub struct MenuBar {
     /// Menu items hold their target weakly, so it is kept here.
     target: Retained<Target>,
     rx: Receiver<Command>,
+    updates: Retained<NSMenuItem>,
     screenshot: Retained<NSMenuItem>,
     record: Retained<NSMenuItem>,
     pause: Retained<NSMenuItem>,
@@ -202,6 +204,7 @@ impl MenuBar {
         // The first menu is the application menu. The system titles it.
         let app_menu = menu(mtm, &bar, "");
         standard(&app_menu, &format!("About {APP_NAME}"), sel!(orderFrontStandardAboutPanel:), "", CMD);
+        let updates = own(&app_menu, Command::CheckForUpdates, "Check for Updates…", "", CMD);
         separator(mtm, &app_menu);
         own(&app_menu, Command::Settings, "Settings…", ",", CMD);
         separator(mtm, &app_menu);
@@ -255,8 +258,20 @@ impl MenuBar {
         app.setMainMenu(Some(&bar));
         app.setWindowsMenu(Some(&window));
 
-        let mut this =
-            Self { target, rx, screenshot, record, pause, replay, fullscreen, displays, stats, on_top, shown: None };
+        let mut this = Self {
+            target,
+            rx,
+            updates,
+            screenshot,
+            record,
+            pause,
+            replay,
+            fullscreen,
+            displays,
+            stats,
+            on_top,
+            shown: None,
+        };
         this.sync(&State::default());
         this
     }
@@ -271,6 +286,7 @@ impl MenuBar {
         if self.shown.as_ref() == Some(state) {
             return;
         }
+        self.updates.setHidden(!state.can_update);
         self.screenshot.setEnabled(state.session);
         self.record.setEnabled(state.can_record);
         self.record.setTitle(if state.recording {

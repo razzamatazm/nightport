@@ -24,6 +24,16 @@
     <string>public.app-category.entertainment</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>SUFeedURL</key>
+    <string>https://github.com/razzamatazm/nightport/releases/latest/download/appcast.xml</string>
+    <key>SUPublicEDKey</key>
+    <string>SPARKLE_KEY_NOT_SET</string>
+    <key>SUEnableAutomaticChecks</key>
+    <false/>
+    <key>SUAllowsAutomaticUpdates</key>
+    <false/>
+    <key>SUVerifyUpdateBeforeExtraction</key>
+    <true/>
     <key>NSCameraUsageDescription</key>
     <string>Nightport shows the picture from your capture card.</string>
     <key>NSMicrophoneUsageDescription</key>

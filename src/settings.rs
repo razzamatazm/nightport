@@ -202,6 +202,12 @@ pub struct Settings {
     /// Keep the window above other apps' windows.
     pub always_on_top: bool,
     pub show_stats: bool,
+    /// Look for a newer version once a day. Off until the user turns it on.
+    pub update_auto: bool,
+    /// When the last daily check was made, in seconds since 1970, and the
+    /// newer version found, if any. Windows only: Sparkle keeps its own.
+    pub update_checked: u64,
+    pub update_found: Option<String>,
 }
 
 impl Default for Settings {
@@ -246,6 +252,9 @@ impl Default for Settings {
             fullscreen_display: None,
             always_on_top: false,
             show_stats: false,
+            update_auto: false,
+            update_checked: 0,
+            update_found: None,
         }
     }
 }
@@ -399,6 +408,8 @@ mod tests {
         assert!(!s.always_on_top);
         // Instant replay is off until asked for, and a minute long.
         assert!(!s.replay_on);
+        // So is anything that goes out to the network.
+        assert!(!s.update_auto);
         assert_eq!(s.replay_length(), 60);
     }
 

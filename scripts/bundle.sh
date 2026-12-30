@@ -9,12 +9,20 @@ cargo build --release
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 app="target/Nightport.app"
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
 cp target/release/nightport "$app/Contents/MacOS/nightport"
 sed "s/__VERSION__/$version/g" assets/Info.plist > "$app/Contents/Info.plist"
 
 # Every size is drawn for itself: the small ones leave out detail.
 iconutil -c icns assets/AppIcon.iconset -o "$app/Contents/Resources/AppIcon.icns"
+
+# Sparkle finds and installs updates. Its XPC services are only for sandboxed
+# apps, which this is not.
+sparkle=$(scripts/sparkle.sh)
+framework="$app/Contents/Frameworks/Sparkle.framework"
+ditto "$sparkle/Sparkle.framework" "$framework"
+rm -rf "$framework/XPCServices" "$framework/Versions/B/XPCServices"
+cp "$sparkle/LICENSE" "$app/Contents/Resources/Sparkle-LICENSE.txt"
 
 # Sign with a real identity when there is one: macOS then remembers camera
 # and microphone consent across rebuilds. NIGHTPORT_SIGN_ID names the identity.
@@ -31,9 +39,17 @@ if [ -n "$identity" ]; then
         "Developer ID"*) stamp=--timestamp ;;
         *) stamp=--timestamp=none ;;
     esac
+    # From the inside out: each signature covers the ones within it. The
+    # hardened runtime only loads a framework signed by the app's own team.
+    for part in Versions/B/Autoupdate Versions/B/Updater.app ""; do
+        codesign --force "$stamp" --options runtime --sign "$identity" "$framework/$part"
+    done
     codesign --force "$stamp" --options runtime --entitlements assets/entitlements.plist --sign "$identity" "$app"
     echo "signed as: $identity"
 else
+    for part in Versions/B/Autoupdate Versions/B/Updater.app ""; do
+        codesign --force --sign - "$framework/$part" >/dev/null 2>&1
+    done
     codesign --force --sign - "$app" >/dev/null 2>&1
     echo "signed ad-hoc (no signing identity found)"
 fi

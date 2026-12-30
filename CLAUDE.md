@@ -16,4 +16,6 @@ Rust capture app for macOS and Windows.
   `.github/workflows/release.yml` publishes the release with the Windows
   download. Notes come from `docs/release-notes.md`. The Mac download is
   made on a Mac that holds the Developer ID certificate: once the release
-  exists, run `scripts/release-mac.sh --upload` from the tagged commit.
+  exists, run `scripts/release-mac.sh --upload` from the tagged commit. Do it
+  soon: until then the Mac app's check for updates finds no feed. Then
+  `scripts/winget.ps1` writes the winget manifests.

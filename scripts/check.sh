@@ -6,5 +6,7 @@ cd "$(dirname "$0")/.."
 
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
+# The Microsoft Store's build, which leaves out the check for updates.
+cargo clippy --all-targets --no-default-features -- -D warnings
 cargo test --quiet
 echo "native checks passed"

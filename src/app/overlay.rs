@@ -222,7 +222,12 @@ impl App {
                 panel_frame(alpha).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        if tool(ui, icon::GEAR_SIX, "Settings  ,", self.settings_open, TEAL).clicked() {
+                        let gear = tool(ui, icon::GEAR_SIX, "Settings  ,", self.settings_open, TEAL);
+                        // The notice itself is in Settings.
+                        if matches!(self.update_status(), Some(crate::updates::Status::Available(_))) {
+                            ui.painter().circle_filled(gear.rect.right_top() + vec2(-9.0, 9.0), 3.5, TEAL);
+                        }
+                        if gear.clicked() {
                             self.toggle_settings();
                         }
                         ui.add_enabled_ui(live, |ui| {

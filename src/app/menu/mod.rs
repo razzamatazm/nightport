@@ -16,6 +16,8 @@ pub use windows::*;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Settings,
+    #[cfg(target_os = "macos")]
+    CheckForUpdates,
     Quit,
     Screenshot,
     Record,
@@ -49,4 +51,7 @@ pub struct State {
     pub fullscreen_display: Option<String>,
     pub stats: bool,
     pub always_on_top: bool,
+    /// This copy of the app can look for updates.
+    #[cfg(target_os = "macos")]
+    pub can_update: bool,
 }

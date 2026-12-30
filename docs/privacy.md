@@ -4,7 +4,7 @@ Last updated: December 30, 2026
 
 Nightport is a desktop app that shows, records and replays the picture and sound from a capture card. It is published by Razzamatazm.
 
-**In short: Nightport does not collect your data. It has no account, no ads and no analytics, and it does not send anything over the internet. What you record stays on your computer.**
+**In short: Nightport does not collect your data. It has no account, no ads and no analytics, and what you record stays on your computer. The only thing it uses the internet for is updates, and only if you ask it to.**
 
 ## What Nightport uses, and why
 
@@ -15,11 +15,19 @@ Nightport uses the following on your computer to do its job. None of it is sent 
 - **Microphone**, only if you choose one in Settings. Nightport then uses it to record your voice, to show its level while Settings is open, and to include it in instant replay while a session is running.
 - **Names and identifiers of your video, audio and display devices**, to list them and remember the ones you chose.
 
+## Checking for updates
+
+Nightport looks for a newer version only when you press **Check now**, or once a day if you turn that on in Settings. It is off until you do.
+
+A check asks GitHub, where Nightport is published, for the latest version. The request holds the app's name and, on a Mac, its version. It holds nothing about you, your devices or your recordings. As with any website, GitHub sees your IP address, and handles it under its [privacy statement](https://docs.github.com/site-policy/privacy-policies/github-privacy-statement). We do not receive it. On a Mac, an update you choose to install is downloaded from GitHub too.
+
+The version from the Microsoft Store has no such check. The Store updates it, and it does not connect to the internet at all.
+
 ## What Nightport saves on your computer
 
 - **Recordings and screenshots**, when you make them, in your Videos (or Movies) and Pictures folders, or in folders you choose. They can include your webcam and microphone if you turned those on.
 - **Instant replay**, if you turn it on. The last 15 to 120 seconds are held in memory only, and are discarded when the session ends or you close the app. A replay is written to disk only when you save it.
-- **Your settings**, such as the chosen devices, folders, picture and sound options.
+- **Your settings**, such as the chosen devices, folders, picture and sound options, and when it last looked for an update.
 
 ## Storage and security
 
@@ -36,7 +44,7 @@ If you contact us through GitHub Issues, what you write is public, along with yo
 ## Your choices
 
 - Turn camera or microphone access on or off in your computer's privacy settings. Without camera access, Nightport cannot show your capture card.
-- Turn the webcam, microphone and instant replay on or off in Nightport at any time.
+- Turn the webcam, microphone, instant replay and the daily check for updates on or off in Nightport at any time.
 - View, move or delete your recordings and screenshots like any other files. They stay on your computer if you uninstall Nightport.
 
 We hold no copy of any of this, so there is nothing for us to look up or delete. You can edit what you post on GitHub, and ask us there to delete an issue you opened.

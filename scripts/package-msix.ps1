@@ -14,7 +14,7 @@ try {
     $makeappx = $kit.FullName
     $makepri = Join-Path $kit.DirectoryName 'makepri.exe'
 
-    & (Join-Path $PSScriptRoot 'bundle.ps1') | Out-Null
+    & (Join-Path $PSScriptRoot 'bundle.ps1') -Store | Out-Null
 
     # The Store keeps the fourth number for itself: it has to be 0.
     $line = Select-String -Path Cargo.toml -Pattern '^version = "([1-9]\d*\.\d+\.\d+)"' | Select-Object -First 1

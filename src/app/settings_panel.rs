@@ -4,10 +4,11 @@ use egui::{vec2, Align2, FontId, RichText, Sense};
 
 use std::path::{Path, PathBuf};
 
-use super::{fps_label, level_bar, panel_frame, App, Folder, CORAL, FG, MAX_INSET_ZOOM, MUTED, PANEL_2};
+use super::{fps_label, level_bar, panel_frame, App, Folder, CORAL, FG, MAX_INSET_ZOOM, MUTED, PANEL_2, TEAL};
 use crate::audio::meter_position;
 use crate::capture::{self, Permission};
 use crate::settings::{self, Aspect, Codec, InsetShape, LevelsMode, Quality};
+use crate::updates::{self, Status};
 use crate::video::Scaling;
 
 impl App {
@@ -18,6 +19,8 @@ impl App {
         let recording = self.recorder.elapsed().is_some();
         let max_height = (ctx.content_rect().height() - 130.0).max(160.0);
         let mut choose = None;
+        let update = self.update_status();
+        let (mut check_update, mut get_update) = (false, false);
         // What the meter row under the microphone picker has to say.
         let mic_access = self.mic_permission();
         if self.settings.mic_device.is_some() && mic_access == Permission::NotDetermined && !self.mic_asked {
@@ -62,6 +65,14 @@ impl App {
                 ui.spacing_mut().item_spacing.y = 8.0;
                 ui.set_width(380.0);
                 let s = &mut self.settings;
+
+                if let Some(Status::Available(version)) = &update {
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(26.0);
+                        ui.label(RichText::new(format!("Nightport {version} is available")).size(13.0).color(TEAL));
+                        get_update = ui.button(updates::GET).clicked();
+                    });
+                }
 
                 section(ui, "Capture");
                 row(ui, "Device", |ui| {
@@ -356,11 +367,42 @@ impl App {
                         super::saving::show_recordings(s.recordings_dir.as_deref());
                     }
                 });
+
+                if let Some(status) = &update {
+                    section(ui, "Updates");
+                    row(ui, "", |ui| {
+                        ui.checkbox(&mut s.update_auto, "Check for a new version once a day");
+                    });
+                    row(ui, "", |ui| {
+                        let idle = *status != Status::Checking;
+                        check_update = ui.add_enabled(idle, egui::Button::new("Check now")).clicked();
+                        let note = match status {
+                            Status::Unknown => format!("This is version {}.", env!("CARGO_PKG_VERSION")),
+                            Status::Checking => "Checking…".into(),
+                            Status::Current => format!("Version {} is the latest.", env!("CARGO_PKG_VERSION")),
+                            Status::Available(version) => format!("Version {version} is available."),
+                            Status::Failed => "Could not reach GitHub. Try again later.".into(),
+                        };
+                        ui.label(RichText::new(note).size(12.5).color(MUTED));
+                    });
+                    row(ui, "", |ui| {
+                        let note = "A check asks GitHub for the latest version. Nightport uses\n\
+                                    the internet for updates and nothing else.";
+                        ui.label(RichText::new(note).size(11.5).color(MUTED));
+                    });
+                }
                 });
                 });
             });
         if let Some(which) = choose {
             self.choose_folder(which, ctx);
+        }
+        if let Some(updater) = &self.updater {
+            if get_update {
+                updater.get();
+            } else if check_update {
+                updater.check();
+            }
         }
     }
 }

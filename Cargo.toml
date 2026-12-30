@@ -11,6 +11,9 @@ name = "nightport"
 path = "src/main.rs"
 
 [features]
+default = ["updates"]
+# The check for a newer version. Left out of the Microsoft Store's build.
+updates = []
 # Set by scripts/bundle.ps1: the Windows program opens no console window.
 bundle = []
 
@@ -37,6 +40,9 @@ raw-window-handle = "0.6"
 memchr = "2"
 rayon = "1"
 windows = { version = "0.62", features = [
+    "Foundation",
+    "Web_Http_Filters",
+    "Web_Http_Headers",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Display",
     "Win32_Devices_Properties",
