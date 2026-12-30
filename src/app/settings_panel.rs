@@ -388,11 +388,6 @@ impl App {
                         };
                         ui.label(RichText::new(note).size(12.5).color(MUTED));
                     });
-                    row(ui, "", |ui| {
-                        let note = "A check asks GitHub for the latest version. Nightport uses\n\
-                                    the internet for updates and nothing else.";
-                        ui.label(RichText::new(note).size(11.5).color(MUTED));
-                    });
                 }
                 });
                 });
