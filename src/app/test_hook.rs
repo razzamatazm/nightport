@@ -72,6 +72,10 @@ impl App {
         self.test_scroll = crate::selftest::arg("--settings-scroll").and_then(|n| n.parse().ok());
         self.test_update = crate::selftest::arg("--update-found");
         self.test_ask = has("--update-ask");
+        self.test_hover = crate::selftest::arg("--hover").and_then(|at| {
+            let (x, y) = at.split_once(',')?;
+            Some(egui::pos2(x.parse().ok()?, y.parse().ok()?))
+        });
         self.want_running = !has("--idle");
         self.settings.pip_on = has("--pip");
         self.settings.show_stats = has("--stats");
@@ -131,6 +135,17 @@ impl App {
     }
 }
 impl App {
+    /// `--hover X,Y` rests the pointer there two seconds before the picture.
+    pub(super) fn test_pointer(&mut self, input: &mut egui::RawInput) {
+        let due = self
+            .ui_shot
+            .as_ref()
+            .is_some_and(|(_, at, _)| at.saturating_duration_since(Instant::now()) < Duration::from_secs(2));
+        if let Some(pos) = self.test_hover.take_if(|_| due) {
+            input.events.push(egui::Event::PointerMoved(pos));
+        }
+    }
+
     /// Test hook. Keeps the chrome up, optionally drives a recording and a
     /// still through the real code paths (`--rec`), then saves the window.
     pub(super) fn ui_shot_hook(&mut self, ctx: &egui::Context) {

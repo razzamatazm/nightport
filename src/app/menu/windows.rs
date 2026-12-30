@@ -10,6 +10,7 @@ use egui_phosphor::regular as icon;
 
 use super::{Command, State};
 use crate::app::displays::{self, Display};
+use crate::app::tip::Tip;
 use crate::app::{panel_frame, FG, MUTED};
 
 const APP_NAME: &str = "Nightport";
@@ -199,6 +200,7 @@ impl MenuBar {
                 draw(ui, entries, &mut chosen);
             }
         });
+        Tip::new("Menu", &[]).show(&shown.response, ui.opacity());
         if shown.inner.is_none() {
             self.displays = None;
         }

@@ -17,6 +17,7 @@ use crate::record::{self, Recorder};
 use crate::settings::{self, Aspect, InsetShape, LevelsMode, Settings};
 use crate::updates::{self, Updater};
 use crate::video::{self, Effect, Gpu, Inset, Levels, Look, Source};
+use tip::Tip;
 
 mod displays;
 mod menu;
@@ -25,6 +26,7 @@ mod saving;
 mod session;
 mod settings_panel;
 mod test_hook;
+mod tip;
 
 #[cfg(windows)]
 pub use displays::monitors;
@@ -230,6 +232,8 @@ pub struct App {
     test_scroll: Option<f32>,
     /// Test hook (`--mic-meter`): the highest level the microphone meter reached.
     test_mic_peak: f32,
+    /// `--hover X,Y`, until the pointer has been put there.
+    test_hover: Option<egui::Pos2>,
 }
 
 impl App {
@@ -336,6 +340,7 @@ impl App {
             test_replays: 0,
             test_scroll: None,
             test_mic_peak: 0.0,
+            test_hover: None,
         };
         if app.apply_test_args() {
             return app;
@@ -695,6 +700,10 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.test_pointer(input);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.pump(&ctx);
@@ -815,7 +824,7 @@ fn level_bar(painter: &egui::Painter, rect: Rect, level: f32) {
     painter.rect_filled(bar, 1.0, TEAL);
 }
 
-fn tool(ui: &mut egui::Ui, glyph: &str, tip: &str, active: bool, tint: Color32) -> egui::Response {
+fn tool(ui: &mut egui::Ui, glyph: &str, tip: Tip, active: bool, tint: Color32) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::click());
     let bg = if active {
         tint.gamma_multiply(0.18)
@@ -833,7 +842,8 @@ fn tool(ui: &mut egui::Ui, glyph: &str, tip: &str, active: bool, tint: Color32) 
         MUTED
     };
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(20.0), color);
-    resp.on_hover_text(tip)
+    tip.show(&resp, ui.opacity());
+    resp
 }
 
 fn install_theme(ctx: &egui::Context) {

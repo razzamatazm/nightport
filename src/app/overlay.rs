@@ -222,7 +222,7 @@ impl App {
                 panel_frame(alpha).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        let gear = tool(ui, icon::GEAR_SIX, "Settings  ,", self.settings_open, TEAL);
+                        let gear = tool(ui, icon::GEAR_SIX, Tip::new("Settings", &[","]), self.settings_open, TEAL);
                         // The notice itself is in Settings.
                         if matches!(self.update_status(), Some(crate::updates::Status::Available(_))) {
                             ui.painter().circle_filled(gear.rect.right_top() + vec2(-9.0, 9.0), 3.5, TEAL);
@@ -233,7 +233,14 @@ impl App {
                         ui.add_enabled_ui(live, |ui| {
                             let on = self.settings.audio_on;
                             let glyph = if on { icon::SPEAKER_HIGH } else { icon::SPEAKER_SLASH };
-                            let resp = tool(ui, glyph, "Audio  A   (↑ ↓ volume)", on, TEAL);
+                            let resp = tool(
+                                ui,
+                                glyph,
+                                Tip::new("Volume", &["A"])
+                                    .more(&[(icon::ARROW_UP, "Louder"), (icon::ARROW_DOWN, "Quieter")]),
+                                on,
+                                TEAL,
+                            );
                             if on && live {
                                 // Thin level meter under the icon: proof that sound is arriving.
                                 let r = resp.rect;
@@ -246,30 +253,59 @@ impl App {
                             if resp.clicked() {
                                 self.settings.audio_on = !on;
                             }
-                            if tool(ui, icon::FLIP_HORIZONTAL, "Mirror  M", self.settings.mirror, TEAL).clicked() {
+                            if tool(
+                                ui,
+                                icon::FLIP_HORIZONTAL,
+                                Tip::new("Mirror", &["M"]).note("Flip image horizontally"),
+                                self.settings.mirror,
+                                TEAL,
+                            )
+                            .clicked()
+                            {
                                 self.settings.mirror = !self.settings.mirror;
                             }
-                            if tool(ui, icon::SPARKLE, "Sharpen  U", self.settings.effect == Effect::Sharpen, TEAL)
-                                .clicked()
+                            if tool(
+                                ui,
+                                icon::SPARKLE,
+                                Tip::new("Sharpen", &["U"]),
+                                self.settings.effect == Effect::Sharpen,
+                                TEAL,
+                            )
+                            .clicked()
                             {
                                 self.set_effect(Effect::Sharpen);
                             }
-                            if tool(ui, icon::TELEVISION_SIMPLE, "CRT  C", self.settings.effect == Effect::Crt, TEAL)
-                                .clicked()
+                            if tool(
+                                ui,
+                                icon::TELEVISION_SIMPLE,
+                                Tip::new("CRT Filter", &["C"]),
+                                self.settings.effect == Effect::Crt,
+                                TEAL,
+                            )
+                            .clicked()
                             {
                                 self.set_effect(Effect::Crt);
                             }
                             ui.add_space(6.0);
-                            if tool(ui, icon::CAMERA, "Screenshot  S", false, TEAL).clicked() {
+                            if tool(ui, icon::CAMERA, Tip::new("Screenshot", &["S"]), false, TEAL).clicked() {
                                 self.take_screenshot(ctx);
                             }
                             let recording = self.recorder.elapsed().is_some();
-                            let glyph = if recording { icon::STOP_CIRCLE } else { icon::RECORD };
-                            if tool(ui, glyph, "Record  R / Space", recording, CORAL).clicked() {
+                            let (glyph, name) = if recording {
+                                (icon::STOP_CIRCLE, "Stop recording")
+                            } else {
+                                (icon::RECORD, "Record")
+                            };
+                            if tool(ui, glyph, Tip::new(name, &["R", "Space"]), recording, CORAL).clicked() {
                                 self.toggle_recording(ctx);
                             }
                             if self.settings.replay_on {
-                                let tip = "Save replay  B   (1 2 3 4 save the last 15, 30, 60, 120 s)";
+                                let tip = Tip::new("Save replay", &["B"]).more(&[
+                                    ("1", "Last 15 s"),
+                                    ("2", "30 s"),
+                                    ("3", "60 s"),
+                                    ("4", "120 s"),
+                                ]);
                                 let saving = self.recorder.replay_saving();
                                 if tool(ui, icon::CLOCK_COUNTER_CLOCKWISE, tip, saving, TEAL).clicked() {
                                     self.save_replay(None, ctx);
@@ -277,26 +313,44 @@ impl App {
                             }
                             if recording {
                                 let paused = self.recorder.paused();
-                                let (glyph, tip) = if paused {
-                                    (icon::PLAY, "Resume recording  K")
+                                let (glyph, name) = if paused {
+                                    (icon::PLAY, "Resume recording")
                                 } else {
-                                    (icon::PAUSE, "Pause recording  K")
+                                    (icon::PAUSE, "Pause recording")
                                 };
-                                if tool(ui, glyph, tip, paused, CORAL).clicked() {
+                                if tool(ui, glyph, Tip::new(name, &["K"]), paused, CORAL).clicked() {
                                     self.toggle_pause();
                                 }
                             }
                             ui.add_space(6.0);
-                            if tool(ui, icon::PICTURE_IN_PICTURE, "Webcam inset  P", self.settings.pip_on, TEAL)
-                                .clicked()
+                            if tool(
+                                ui,
+                                icon::PICTURE_IN_PICTURE,
+                                Tip::new("Webcam inset", &["P"]),
+                                self.settings.pip_on,
+                                TEAL,
+                            )
+                            .clicked()
                             {
                                 self.settings.pip_on = !self.settings.pip_on;
                             }
-                            if tool(ui, icon::CHART_LINE, "Signal info  I", self.settings.show_stats, TEAL).clicked() {
+                            if tool(
+                                ui,
+                                icon::CHART_LINE,
+                                Tip::new("Signal info", &["I"]),
+                                self.settings.show_stats,
+                                TEAL,
+                            )
+                            .clicked()
+                            {
                                 self.toggle_stats();
                             }
-                            let glyph = if self.fullscreen { icon::CORNERS_IN } else { icon::CORNERS_OUT };
-                            if tool(ui, glyph, "Fullscreen  F", self.fullscreen, TEAL).clicked() {
+                            let (glyph, name) = if self.fullscreen {
+                                (icon::CORNERS_IN, "Leave fullscreen")
+                            } else {
+                                (icon::CORNERS_OUT, "Fullscreen")
+                            };
+                            if tool(ui, glyph, Tip::new(name, &["F"]), self.fullscreen, TEAL).clicked() {
                                 self.toggle_fullscreen(ctx);
                             }
                         });
