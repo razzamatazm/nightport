@@ -35,6 +35,11 @@ impl App {
                     (d.name.clone(), format!("Ready at {} · {} fps", short_res(w, h), fps_label(fps)))
                 }
             };
+            // The settings panel sits over the rest and is not quite opaque:
+            // what is under it would show through its rows.
+            if self.settings_open {
+                return;
+            }
             ui.label(RichText::new(headline).size(30.0).strong().color(FG));
             if !detail.is_empty() {
                 ui.add_space(6.0);
