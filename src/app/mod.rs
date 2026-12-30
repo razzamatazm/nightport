@@ -400,7 +400,7 @@ impl App {
         let text = text.into();
         if self.ephemeral {
             // Test runs cannot see the window, so they print what it said.
-            println!("notice: {}", text.replace('\n', " "));
+            test_hook::say!("notice: {}", text.replace('\n', " "));
         }
         self.toast = Some(Toast { text, path, error, at: Instant::now() });
     }
@@ -486,7 +486,7 @@ impl App {
                 Event::Saved { path, instead_of } => {
                     if self.ephemeral {
                         // Test runs report where their output went.
-                        println!("saved {}", path.display());
+                        test_hook::say!("saved {}", path.display());
                     }
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     match instead_of {
@@ -500,7 +500,7 @@ impl App {
                 }
                 Event::ReplaySaved { path, instead_of, seconds, asked } => {
                     if self.ephemeral {
-                        println!("saved {}", path.display());
+                        test_hook::say!("saved {}", path.display());
                     }
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     let mut text = format!("Saved {name}\n{}", saving::replay_length_note(seconds, asked));
