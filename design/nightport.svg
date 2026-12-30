@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+<defs>
+<linearGradient id="rim" x2="0" y2="1">
+  <stop offset="0.0000" stop-color="#92949b" stop-opacity="1.000"/>
+  <stop offset="0.5000" stop-color="#484952" stop-opacity="1.000"/>
+  <stop offset="1.0000" stop-color="#62636d" stop-opacity="1.000"/>
+</linearGradient>
+<linearGradient id="tile" x2="0" y2="1">
+  <stop offset="0.0000" stop-color="#1d1a1b" stop-opacity="1.000"/>
+  <stop offset="0.5000" stop-color="#0f0d10" stop-opacity="1.000"/>
+  <stop offset="1.0000" stop-color="#191415" stop-opacity="1.000"/>
+</linearGradient>
+<radialGradient id="ambient">
+  <stop offset="0.0000" stop-color="#ff9723" stop-opacity="1.000"/>
+  <stop offset="0.3333" stop-color="#ff8418" stop-opacity="0.827"/>
+  <stop offset="0.6667" stop-color="#ef6417" stop-opacity="0.208"/>
+  <stop offset="1.0000" stop-color="#fa6600" stop-opacity="0.000"/>
+</radialGradient>
+
+<linearGradient id="face" x2="0" y2="1">
+  <stop offset="0.0000" stop-color="#893809" stop-opacity="1.000"/>
+  <stop offset="0.3333" stop-color="#3b1b0b" stop-opacity="1.000"/>
+  <stop offset="0.6667" stop-color="#1e1010" stop-opacity="1.000"/>
+  <stop offset="1.0000" stop-color="#803403" stop-opacity="1.000"/>
+</linearGradient>
+<linearGradient id="space" x2="0" y2="1">
+  <stop offset="0.0000" stop-color="#291305" stop-opacity="1.000"/>
+  <stop offset="0.3333" stop-color="#110d0d" stop-opacity="1.000"/>
+  <stop offset="0.6667" stop-color="#100e0e" stop-opacity="1.000"/>
+  <stop offset="1.0000" stop-color="#38200e" stop-opacity="1.000"/>
+</linearGradient>
+<filter id="blur" x="-25%" y="-50%" width="150%" height="200%"><feGaussianBlur stdDeviation="26"/></filter>
+</defs>
+<rect x="106" y="106" width="812" height="812" rx="184" fill="url(#tile)" stroke="url(#rim)" stroke-width="12"/>
+<g transform="translate(0 5)">
+<ellipse cx="512" cy="512" rx="406" ry="365" fill="url(#ambient)"/>
+<path d="M267 317H757Q824 317 824 384V505Q824 533 804 553L683 674Q663 694 635 694H389Q361 694 341 674L220 553Q200 533 200 505V384Q200 317 267 317Z" fill="#ff9e22" filter="url(#blur)"/>
+<path d="M267 317H757Q824 317 824 384V505Q824 533 804 553L683 674Q663 694 635 694H389Q361 694 341 674L220 553Q200 533 200 505V384Q200 317 267 317Z" fill="url(#face)" stroke="#ffde82" stroke-width="27"/>
+<path d="M332 427H692Q710 427 710 445V487L620 577Q613 584 601 584H423Q411 584 404 577L314 487V445Q314 427 332 427Z" fill="url(#space)" stroke="#ffbd54" stroke-width="13"/>
+</g>
+</svg>
