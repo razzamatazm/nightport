@@ -199,6 +199,8 @@ pub struct App {
     updater: Option<Updater>,
     /// Test hook (`--update-found VERSION`): shows the notice without a check.
     test_update: Option<String>,
+    /// Test hook (`--update-ask`): shows the question about the daily check.
+    test_ask: bool,
     /// The window as the system sees it, for moving it between displays.
     place: Option<displays::WindowPlace>,
     settings_open: bool,
@@ -314,6 +316,7 @@ impl App {
             menu: menu::MenuBar::install(wake.clone()),
             updater: None,
             test_update: None,
+            test_ask: false,
             place: displays::WindowPlace::new(cc),
             settings_open: false,
             fullscreen: false,
@@ -753,6 +756,7 @@ impl eframe::App for App {
             ui.set_opacity(alpha);
             self.top_bar(&ctx, &state, alpha);
             self.dock(&ctx, live, alpha);
+            self.update_question(&ctx, alpha);
         } else if live {
             ctx.set_cursor_icon(egui::CursorIcon::None);
         }

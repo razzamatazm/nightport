@@ -204,6 +204,8 @@ pub struct Settings {
     pub show_stats: bool,
     /// Look for a newer version once a day. Off until the user turns it on.
     pub update_auto: bool,
+    /// The user has said whether they want that check, so the app stops asking.
+    pub update_asked: bool,
     /// When the last daily check was made, in seconds since 1970, and the
     /// newer version found, if any. Windows only: Sparkle keeps its own.
     pub update_checked: u64,
@@ -253,6 +255,7 @@ impl Default for Settings {
             always_on_top: false,
             show_stats: false,
             update_auto: false,
+            update_asked: false,
             update_checked: 0,
             update_found: None,
         }
@@ -289,6 +292,18 @@ impl Settings {
     pub fn replay_length(&self) -> u32 {
         let lengths = crate::replay::LENGTHS;
         lengths.into_iter().min_by_key(|l| l.abs_diff(self.replay_seconds)).unwrap_or(lengths[2])
+    }
+
+    /// Whether to ask about the daily check for updates: once, and never
+    /// someone who has already turned it on.
+    pub fn ask_about_updates(&self) -> bool {
+        !self.update_asked && !self.update_auto
+    }
+
+    /// Take the user's answer, from the question or from Settings.
+    pub fn answer_updates(&mut self, auto: bool) {
+        self.update_auto = auto;
+        self.update_asked = true;
     }
 
     pub fn load() -> Self {
@@ -411,6 +426,24 @@ mod tests {
         // So is anything that goes out to the network.
         assert!(!s.update_auto);
         assert_eq!(s.replay_length(), 60);
+    }
+
+    #[test]
+    fn the_daily_check_is_asked_about_once() {
+        assert!(Settings::default().ask_about_updates());
+        for auto in [true, false] {
+            let mut s = Settings::default();
+            s.answer_updates(auto);
+            let mut back: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+            assert_eq!((back.update_auto, back.ask_about_updates()), (auto, false));
+            // Turning it off later is an answer too.
+            back.answer_updates(false);
+            assert!(!back.ask_about_updates());
+        }
+        // Version 1.0.0 had the check but not the question.
+        let from_1_0_0 = |json: &str| serde_json::from_str::<Settings>(json).unwrap().ask_about_updates();
+        assert!(!from_1_0_0(r#"{"update_auto": true}"#));
+        assert!(from_1_0_0(r#"{"update_auto": false}"#));
     }
 
     #[test]

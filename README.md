@@ -58,9 +58,9 @@ either location in **Settings → Folders**.
 
 ## Updates
 
-Nightport does not look for updates unless you ask. In **Settings →
-Updates** you can check now, or turn on a check once a day. On a Mac the
-update can install itself; on Windows the notice links to the download.
-The Microsoft Store updates its own version.
+Nightport does not look for updates unless you say so. It asks once whether
+to check every day, and you can change that or check now in **Settings →
+Updates**. On a Mac the update can install itself; on Windows the notice
+links to the download. The Microsoft Store updates its own version.
 
 [Ultrawide setup](docs/reference.md#ultrawide) · [Build from source](docs/reference.md#build-and-run) · [Diagnostics](docs/reference.md#diagnostics) · [Privacy](docs/privacy.md) · [Code signing policy](docs/code-signing.md) · [GPL-3.0](LICENSE)

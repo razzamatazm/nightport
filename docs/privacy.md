@@ -17,7 +17,7 @@ Nightport uses the following on your computer to do its job. None of it is sent 
 
 ## Checking for updates
 
-Nightport looks for a newer version only when you press **Check now**, or once a day if you turn that on in Settings. It is off until you do.
+Nightport looks for a newer version only when you press **Check now**, or once a day if you say yes when it asks, or turn that on in Settings. It is off until you do.
 
 A check asks GitHub, where Nightport is published, for the latest version. The request holds the app's name and, on a Mac, its version. It holds nothing about you, your devices or your recordings. As with any website, GitHub sees your IP address, and handles it under its [privacy statement](https://docs.github.com/site-policy/privacy-policies/github-privacy-statement). We do not receive it. On a Mac, an update you choose to install is downloaded from GitHub too.
 

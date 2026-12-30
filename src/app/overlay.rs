@@ -305,6 +305,40 @@ impl App {
             });
     }
 
+    /// Asks once whether to look for a newer version every day. It sits above
+    /// the dock and hides with it, so it never stays over the game, and makes
+    /// way for the settings panel. Leaving it alone keeps the check off.
+    pub(super) fn update_question(&mut self, ctx: &egui::Context, alpha: f32) {
+        let can_update = self.updater.is_some() || self.test_ask;
+        if !can_update || self.settings_open || !self.settings.ask_about_updates() {
+            return;
+        }
+        let mut answer = None;
+        egui::Area::new(egui::Id::unique("update-question"))
+            .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -84.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                ui.set_opacity(alpha);
+                panel_frame(alpha).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(26.0);
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                        ui.label(RichText::new("Check for new versions once a day?").size(13.0).color(FG));
+                        ui.add_space(6.0);
+                        if ui.button("Yes").clicked() {
+                            answer = Some(true);
+                        }
+                        if ui.button("No thanks").clicked() {
+                            answer = Some(false);
+                        }
+                    });
+                });
+            });
+        if let Some(auto) = answer {
+            self.settings.answer_updates(auto);
+        }
+    }
+
     pub(super) fn stats(&self, ctx: &egui::Context, state: &CaptureState) {
         let CaptureState::Running(n) = state else {
             return;

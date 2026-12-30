@@ -371,7 +371,10 @@ impl App {
                 if let Some(status) = &update {
                     section(ui, "Updates");
                     row(ui, "", |ui| {
-                        ui.checkbox(&mut s.update_auto, "Check for a new version once a day");
+                        let mut auto = s.update_auto;
+                        if ui.checkbox(&mut auto, "Check for a new version once a day").changed() {
+                            s.answer_updates(auto);
+                        }
                     });
                     row(ui, "", |ui| {
                         let idle = *status != Status::Checking;

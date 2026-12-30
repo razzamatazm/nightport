@@ -50,7 +50,8 @@ Windows removes them with the app; recordings and screenshots stay.
 ## Updates
 
 `src/updates/` is the only code that uses the network, and it does nothing
-until the user presses "Check now" or turns on the daily check in Settings.
+until the user presses "Check now" or turns on the daily check. The app asks
+about the daily check once, above the dock; Settings has the same switch.
 It is behind the `updates` feature, on by default. `package-msix.ps1` builds
 without it, since the Microsoft Store does the updating.
 

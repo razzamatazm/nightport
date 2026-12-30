@@ -11,7 +11,7 @@ other capture cards are recognised but have had little testing.
 - **macOS:** the app is signed and checked by Apple. macOS asks once whether to open an app downloaded from the internet, and asks for the camera and the microphone the first time a capture card is used.
 - **Windows:** the build is not signed yet, so SmartScreen says it protected your PC. Choose More info, then Run anyway.
 
-Nightport looks for newer versions only if you ask: see Settings, Updates.
+Nightport asks once whether to look for newer versions every day. It is off unless you say yes, and you can change it in Settings, Updates.
 [Code signing policy](https://github.com/razzamatazm/nightport/blob/main/docs/code-signing.md)
 
 What the app does, its keys and its settings are in the [README](https://github.com/razzamatazm/nightport#readme).

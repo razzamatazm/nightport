@@ -71,6 +71,7 @@ impl App {
         self.settings_open = has("--settings");
         self.test_scroll = crate::selftest::arg("--settings-scroll").and_then(|n| n.parse().ok());
         self.test_update = crate::selftest::arg("--update-found");
+        self.test_ask = has("--update-ask");
         self.want_running = !has("--idle");
         self.settings.pip_on = has("--pip");
         self.settings.show_stats = has("--stats");
