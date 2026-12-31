@@ -73,7 +73,7 @@ impl App {
             meter: self.panel.meters_mic() && self.mic_permission() == Permission::Granted,
         };
         if self.mic.follow(wanted, uses, &self.devices.audio.inputs) {
-            self.notify("Microphone disconnected. Trying to reconnect.", None, true);
+            self.notify(microphone::DISCONNECTED, None, true);
         }
     }
 

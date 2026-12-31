@@ -31,7 +31,37 @@ mod windows;
 #[cfg(windows)]
 pub use windows::*;
 
+#[derive(Default)]
+struct Replay {
+    want: Option<ReplayOptions>,
+    /// When the first frame came after `want` was last set, for the wait
+    /// on the sound's format. Not when it was set: that is before the
+    /// device opens, and a 4K picture can then beat the first sound by
+    /// longer than the wait, leaving the buffer silent for good.
+    #[cfg(target_os = "macos")]
+    since: Option<Instant>,
+    #[cfg(target_os = "macos")]
+    opening: Option<Opening>,
+    buffer: Option<Buffer>,
+    /// The encoder would not open or stopped. Not tried again until the
+    /// options change.
+    broken: bool,
+}
+
 impl Recorder {
+    /// Claim sound while starting, but give it up on terminal failure.
+    pub fn replay_needs_mic(&self) -> bool {
+        let replay = self.replay.lock();
+        !replay.broken && replay.want.as_ref().is_some_and(|options| options.with_audio)
+    }
+
+    #[cfg(test)]
+    pub fn simulate_replay_failure(&self) {
+        let mut replay = self.replay.lock();
+        replay.broken = true;
+        *self.replay_failure.lock() = Some("encoder failed".into());
+    }
+
     pub(crate) fn write_replay(
         &self,
         path: PathBuf,

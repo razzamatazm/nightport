@@ -11,6 +11,8 @@ use cpal::ErrorKind;
 use crate::audio::{self, AudioDevice, Mic, MicSource, REOPEN_INTERVAL};
 use crate::record::Recorder;
 
+pub(super) const DISCONNECTED: &str = "Microphone disconnected. Trying to reconnect.";
+
 /// What the microphone needs from the sound system and the recorder. The
 /// tests put a fake here.
 pub(super) trait Backend {
@@ -104,7 +106,7 @@ pub(super) struct Microphone<B: Backend = Engines> {
     previous: Uses,
     inputs: Vec<AudioDevice>,
     /// True while a recording is holding `stream` open.
-    recording: bool,
+    held_by_recording: bool,
     /// True while the replay buffer is holding `stream` open.
     replay: bool,
 }
@@ -118,7 +120,7 @@ impl<B: Backend> Microphone<B> {
             error: None,
             previous: Uses::default(),
             inputs: Vec::new(),
-            recording: false,
+            held_by_recording: false,
             replay: false,
         }
     }
@@ -135,7 +137,7 @@ impl<B: Backend> Microphone<B> {
 
     /// Whether files get the microphone: a recording, a replay or both.
     pub fn mixed_in(&self) -> bool {
-        self.stream.is_some() && (self.recording || self.replay)
+        self.stream.is_some() && (self.held_by_recording || self.replay)
     }
 
     /// Whether the replay buffer has the microphone.
@@ -152,7 +154,7 @@ impl<B: Backend> Microphone<B> {
         {
             // The replay buffer already mixes this microphone in, and the
             // recording gets the sound it is mixed into.
-            self.recording = true;
+            self.held_by_recording = true;
             return Ok(());
         }
         // Replaces the one a level meter may have open.
@@ -167,7 +169,7 @@ impl<B: Backend> Microphone<B> {
             }
         };
         self.backend.mix(Some(source));
-        self.recording = true;
+        self.held_by_recording = true;
         Ok(())
     }
 
@@ -191,11 +193,11 @@ impl<B: Backend> Microphone<B> {
         }
         let was_mixing = self.mixed_in();
         let file = uses.recording || uses.finishing;
-        self.recording &= file;
+        self.held_by_recording &= file;
         // A recording pins its original input, including the absence of one.
-        let wanted = if self.recording { self.device.clone() } else { wanted };
-        self.replay = uses.replay && (!file || self.recording) && wanted.is_some();
-        let mix = self.recording || self.replay;
+        let wanted = if self.held_by_recording { self.device.clone() } else { wanted };
+        self.replay = uses.replay && (!file || self.held_by_recording) && wanted.is_some();
+        let mix = self.held_by_recording || self.replay;
         let wanted = wanted.filter(|_| mix || uses.meter);
         let same = wanted == self.device;
         let lost = same && self.stream.as_ref().is_some_and(|stream| self.backend.lost(stream));
@@ -208,8 +210,7 @@ impl<B: Backend> Microphone<B> {
         let Some(id) = wanted else { return false };
         if lost {
             self.stream = None;
-            self.error =
-                Some(("Microphone disconnected. Trying to reconnect.".into(), Retry::At(now + REOPEN_INTERVAL)));
+            self.error = Some((DISCONNECTED.into(), Retry::At(now + REOPEN_INTERVAL)));
             return true;
         }
         if same {

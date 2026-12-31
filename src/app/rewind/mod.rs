@@ -238,15 +238,8 @@ impl App {
         let Some(p) = &self.rewind.player else { return };
         let (a, b) = p.timeline.range();
         let movie = p.movie.clone();
-        let settings::SaveDir { path: dir, unavailable: instead_of } =
-            settings::movies_dir(self.settings.recordings_dir.as_deref());
-        let (path, claim) = match saving::movie(&dir, &format!("Nightport Clip {}", settings::stamp())) {
-            Ok(output) => output,
-            Err(e) => {
-                self.notify(e.to_string(), None, true);
-                return;
-            }
-        };
+        let Some((path, claim, dir)) = self.reserve_movie(saving::MovieKind::Clip) else { return };
+        let instead_of = dir.unavailable;
         let tx = self.events_tx.clone();
         let ctx = ctx.clone();
         self.rewind.export = Some(Export::start(move |quit| {
