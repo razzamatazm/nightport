@@ -78,7 +78,8 @@ impl App {
         }
     }
 
-    pub(super) fn shortcuts_window(&mut self, ctx: &egui::Context) {
+    /// With `click_closes`, a click anywhere off the panel closes it.
+    pub(super) fn shortcuts_window(&mut self, ctx: &egui::Context, click_closes: bool) {
         let area = ctx.content_rect();
         let max_height = (area.height() - 130.0).max(160.0);
         let wide = area.width() >= 2.0 * COLUMN + GAP + 60.0;
@@ -87,7 +88,7 @@ impl App {
         let lost = &self.lost_shortcuts;
         let refused = self.shortcut_refused;
         let mut click = None;
-        egui::Area::new(egui::Id::unique("shortcuts"))
+        let panel = egui::Area::new(egui::Id::unique("shortcuts"))
             .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -84.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
@@ -156,6 +157,9 @@ impl App {
             // A click anywhere else gives up waiting.
             None if ctx.input(|i| i.pointer.any_click()) => self.listening = None,
             None => {}
+        }
+        if click_closes && panel.response.clicked_elsewhere() {
+            self.close_shortcuts();
         }
     }
 }

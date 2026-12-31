@@ -56,6 +56,7 @@ printed as `saved PATH`, and each notice the window shows as `notice: TEXT`.
 | `--settings-scroll N` | Scroll the settings panel down N points, to see its lower sections. |
 | `--update-found VERSION` | Show the notice of a newer version. Test runs never look for one. |
 | `--update-ask` | Show the question a first launch asks about the daily check for updates. |
+| `--click X,Y[/X,Y...]` | Click at those points of the window, one every half second from the first second on. Keep the real mouse off the window. |
 | `--hover X,Y` | Rest the pointer at that point of the window, in points from the top left, two seconds before the picture. For tooltips. Keep the real mouse off the window: it takes over. |
 | `--crt`, `--sharpen` | Effect. |
 | `--menu-dump` | Print the menu bar as built: every title, shortcut, check mark and disabled item. |

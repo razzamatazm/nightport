@@ -39,7 +39,8 @@ impl App {
         }
     }
 
-    pub(super) fn mixer(&mut self, ctx: &egui::Context) {
+    /// With `click_closes`, a click anywhere off the panel closes it.
+    pub(super) fn mixer(&mut self, ctx: &egui::Context, click_closes: bool) {
         let problem = self.mic_problem();
         let recording = self.recorder.elapsed().is_some();
         let left_out = recording && !self.mic.mixed_in();
@@ -51,7 +52,7 @@ impl App {
         let mute_keys = self.keys(Action::Mute);
         let s = &mut self.settings;
 
-        egui::Area::new(egui::Id::unique("mixer"))
+        let panel = egui::Area::new(egui::Id::unique("mixer"))
             .pivot(Align2::CENTER_BOTTOM)
             .fixed_pos(pos2(self.mixer_x, ctx.content_rect().bottom() - 84.0))
             .order(egui::Order::Foreground)
@@ -101,6 +102,9 @@ impl App {
                     ui.label(RichText::new(note).size(11.5).color(color));
                 });
             });
+        if click_closes && panel.response.clicked_elsewhere() {
+            self.mixer_open = false;
+        }
     }
 }
 
