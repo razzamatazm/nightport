@@ -29,6 +29,7 @@ pub(super) struct Listening {
 pub(super) struct Lost {
     action: Action,
     chord: Chord,
+    /// Where it was in its row, counting the other lost ones.
     index: usize,
 }
 
@@ -72,17 +73,7 @@ impl App {
             Heard::Refused(chord) => self.shortcut_refused = Some(chord),
             Heard::Chord(chord) => {
                 self.listening = None;
-                let action = listening.action;
-                let before = self.settings.shortcuts.clone();
-                if let Some(from) = self.settings.shortcuts.assign(action, listening.old, chord) {
-                    let index = before.chords(from).iter().position(|c| *c == chord).unwrap_or(0);
-                    self.lost_shortcuts.push(Lost { action: from, chord, index });
-                }
-                let filled = |l: &Lost| l.action == action && (Some(l.chord) == listening.lost || l.chord == chord);
-                if let Some(lost) = self.lost_shortcuts.iter().find(|l| filled(l)) {
-                    self.settings.shortcuts.place(action, chord, lost.index);
-                }
-                self.lost_shortcuts.retain(|l| !filled(l));
+                give(&mut self.settings.shortcuts, &mut self.lost_shortcuts, listening, chord);
             }
         }
     }
@@ -153,7 +144,9 @@ impl App {
                 self.listening = None;
                 match click {
                     Click::Listen(listening) => self.listening = Some(listening),
-                    Click::Remove(action, chord) => self.settings.shortcuts.remove(action, chord),
+                    Click::Remove(action, chord) => {
+                        remove(&mut self.settings.shortcuts, &mut self.lost_shortcuts, action, chord)
+                    }
                     Click::Restore => {
                         self.settings.shortcuts.restore();
                         self.lost_shortcuts.clear();
@@ -167,6 +160,69 @@ impl App {
     }
 }
 
+/// The chords of `action` with the places of those it lost among them, which
+/// are marked `true`.
+fn row(shortcuts: &Shortcuts, lost: &[Lost], action: Action) -> Vec<(Chord, bool)> {
+    let mut row: Vec<(Chord, bool)> = shortcuts.chords(action).into_iter().map(|c| (c, false)).collect();
+    let mut lost: Vec<&Lost> = lost.iter().filter(|l| l.action == action).collect();
+    lost.sort_by_key(|l| l.index);
+    for l in lost {
+        row.insert(l.index.min(row.len()), (l.chord, true));
+    }
+    row
+}
+
+/// Give `chord` to the action that waits, in the place that was clicked, and
+/// mark the place it leaves in another action's row.
+fn give(shortcuts: &mut Shortcuts, lost: &mut Vec<Lost>, listening: Listening, chord: Chord) {
+    let Listening { action, old, lost: filled } = listening;
+    let before = shortcuts.clone();
+    let places = row(&before, lost, action);
+    let place_of = |chord: Chord| places.iter().position(|(c, _)| *c == chord);
+    let source = place_of(chord);
+    let target = old.or(filled).and_then(place_of);
+
+    let from = shortcuts.assign(action, old, chord);
+    let taken = from.map(|from| {
+        let index = row(&before, lost, from).iter().position(|(c, _)| *c == chord).unwrap_or(0);
+        Lost { action: from, chord, index }
+    });
+    if let Some(place) = target.or(source).filter(|p| places[*p].1) {
+        let index = places[..place].iter().filter(|(c, is_lost)| !is_lost && *c != chord).count();
+        shortcuts.place(action, chord, index);
+    }
+    lost.retain(|l| l.action != action || (l.chord != chord && Some(l.chord) != filled));
+    // Its own chord again: the row is one place shorter.
+    if let (Some(source), Some(target)) = (source, target) {
+        if source != target {
+            let stays = old.is_some() && !places[source].1;
+            close_gap(lost, action, if stays { target } else { source });
+        }
+    }
+    lost.extend(taken);
+    drop_returned(shortcuts, lost);
+}
+
+fn remove(shortcuts: &mut Shortcuts, lost: &mut Vec<Lost>, action: Action, chord: Chord) {
+    let place = row(shortcuts, lost, action).iter().position(|(c, _)| *c == chord);
+    shortcuts.remove(action, chord);
+    if let Some(place) = place {
+        close_gap(lost, action, place);
+    }
+    drop_returned(shortcuts, lost);
+}
+
+fn close_gap(lost: &mut [Lost], action: Action, place: usize) {
+    for l in lost.iter_mut().filter(|l| l.action == action && l.index > place) {
+        l.index -= 1;
+    }
+}
+
+/// A default chord goes back to its action when the other lets go of it.
+fn drop_returned(shortcuts: &Shortcuts, lost: &mut Vec<Lost>) {
+    lost.retain(|l| !shortcuts.chords(l.action).contains(&l.chord));
+}
+
 fn shortcut_row(
     ui: &mut egui::Ui,
     action: Action,
@@ -176,14 +232,7 @@ fn shortcut_row(
     refused: Option<Chord>,
 ) -> Option<Click> {
     let mut click = None;
-    // Its chords, with the places of those it lost among them.
-    let mut places: Vec<(Chord, bool)> = shortcuts.chords(action).into_iter().map(|c| (c, false)).collect();
-    for l in lost.iter().filter(|l| l.action == action) {
-        // One can come back by itself, when the other action lets go of it.
-        if !places.iter().any(|(c, _)| *c == l.chord) {
-            places.insert(l.index.min(places.len()), (l.chord, true));
-        }
-    }
+    let places = row(shortcuts, lost, action);
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(vec2(160.0, 24.0), Sense::hover());
         let label = action.spec().label;
@@ -230,4 +279,90 @@ fn shortcut_row(
         }
     });
     click
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chord(name: &str) -> Chord {
+        Chord::parse(name).unwrap()
+    }
+
+    fn add(action: Action) -> Listening {
+        Listening { action, old: None, lost: None }
+    }
+
+    fn change(action: Action, old: &str) -> Listening {
+        Listening { action, old: Some(chord(old)), lost: None }
+    }
+
+    fn fill(action: Action, lost: &str) -> Listening {
+        Listening { action, old: None, lost: Some(chord(lost)) }
+    }
+
+    /// Recording's row, lost places in brackets. By default "R Space Mod+R".
+    fn recording(s: &Shortcuts, lost: &[Lost]) -> String {
+        let name = |c: Chord| ["R", "Space", "Mod+R", "J", "G"].into_iter().find(|n| chord(n) == c).unwrap();
+        let place = |(c, is_lost)| if is_lost { format!("[{}]", name(c)) } else { name(c).to_string() };
+        row(s, lost, Action::Record).into_iter().map(place).collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn lost_places_keep_their_order_and_fill_in_any() {
+        for (first, second) in [("R", "Space"), ("Space", "R")] {
+            let (mut s, mut lost) = (Shortcuts::default(), Vec::new());
+            give(&mut s, &mut lost, add(Action::Mute), chord(first));
+            give(&mut s, &mut lost, add(Action::Mirror), chord(second));
+            assert_eq!(recording(&s, &lost), "[R] [Space] Mod+R");
+            give(&mut s, &mut lost, fill(Action::Record, "Space"), chord("J"));
+            assert_eq!(recording(&s, &lost), "[R] J Mod+R");
+            give(&mut s, &mut lost, fill(Action::Record, "R"), chord("G"));
+            assert_eq!(recording(&s, &lost), "G J Mod+R");
+            assert!(lost.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_chord_that_comes_back_leaves_no_lost_place() {
+        for let_go in [true, false] {
+            let (mut s, mut lost) = (Shortcuts::default(), Vec::new());
+            give(&mut s, &mut lost, change(Action::Mute, "A"), chord("R"));
+            assert_eq!(recording(&s, &lost), "[R] Space Mod+R");
+            if let_go {
+                remove(&mut s, &mut lost, Action::Mute, chord("R"));
+            } else {
+                give(&mut s, &mut lost, change(Action::Mute, "R"), chord("G"));
+            }
+            assert_eq!(recording(&s, &lost), "R Space Mod+R");
+            give(&mut s, &mut lost, change(Action::Record, "R"), chord("J"));
+            assert_eq!(recording(&s, &lost), "J Space Mod+R");
+        }
+    }
+
+    #[test]
+    fn a_row_that_gets_shorter_keeps_its_lost_places() {
+        let taken = || {
+            let (mut s, mut lost) = (Shortcuts::default(), Vec::new());
+            give(&mut s, &mut lost, add(Action::Mute), chord("Space"));
+            assert_eq!(recording(&s, &lost), "R [Space] Mod+R");
+            (s, lost)
+        };
+        let (mut s, mut lost) = taken();
+        remove(&mut s, &mut lost, Action::Record, chord("R"));
+        assert_eq!(recording(&s, &lost), "[Space] Mod+R");
+        // Replaced by one it has already.
+        let (mut s, mut lost) = taken();
+        give(&mut s, &mut lost, change(Action::Record, "R"), chord("Mod+R"));
+        assert_eq!(recording(&s, &lost), "[Space] Mod+R");
+        // Its own chord moved to the lost place.
+        let (mut s, mut lost) = taken();
+        give(&mut s, &mut lost, fill(Action::Record, "Space"), chord("R"));
+        assert_eq!(recording(&s, &lost), "R Mod+R");
+        // Taken back.
+        let (mut s, mut lost) = taken();
+        give(&mut s, &mut lost, fill(Action::Record, "Space"), chord("Space"));
+        assert_eq!(recording(&s, &lost), "R Space Mod+R");
+        assert_eq!(s.chords(Action::Mute), [chord("A")]);
+    }
 }
