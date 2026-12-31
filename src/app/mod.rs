@@ -198,8 +198,6 @@ pub struct App {
     /// The window as the system sees it, for moving it between displays.
     place: Option<displays::WindowPlace>,
     panel: OpenPanel,
-    /// Middle of the toolbar's speaker, which the mixer opens over.
-    mixer_x: f32,
     fullscreen: bool,
     last_activity: Instant,
     render_delay_ms: f32,
@@ -320,7 +318,6 @@ impl App {
             test_ask: false,
             place: displays::WindowPlace::new(cc),
             panel: OpenPanel::default(),
-            mixer_x: 0.0,
             fullscreen: false,
             last_activity: Instant::now(),
             render_delay_ms: 0.0,

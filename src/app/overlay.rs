@@ -40,8 +40,8 @@ impl App {
                     format!("Ready at {} · {} fps", short_res(p.width, p.height), fps_label(p.fps)),
                 ),
             };
-            // Settings leaves room for the name above it.
-            if self.panel.is(Panel::Settings) {
+            // Settings and the mixer leave room for the name above them.
+            if self.panel.which().is_some() {
                 return;
             }
             ui.label(RichText::new(headline).size(30.0).strong().color(FG));
@@ -273,7 +273,6 @@ impl App {
                         let mixing = app.panel == Some(Panel::Mixer);
                         let tip = self.tip(Action::Mixer, &app).unless(mixing).more(self.tip_keys(&keys));
                         let resp = tool(ui, glyph, tip, mixing || heard, TEAL);
-                        self.mixer_x = resp.rect.center().x;
                         if heard {
                             // Thin level meter under the icon: proof that sound is arriving.
                             let r = resp.rect;
