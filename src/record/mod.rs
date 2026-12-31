@@ -287,7 +287,8 @@ pub trait Platform: Sized + Send + Sync + 'static {
     /// True once the sound has reached the end of the picture and every
     /// frame is out of the encoder, as far as finishing needs that.
     fn settled(recording: &Self::Recording) -> bool;
-    /// Close the file and say how it went. Never called on the capture queue.
+    /// Close the file and say how it went. Never called on the capture queue,
+    /// unless the system will not give the recorder a thread to wait on.
     fn finish(recording: Self::Recording, done: Done);
 
     fn tape(buffer: &Self::Buffer) -> &Arc<Self::Tape>;
@@ -691,7 +692,8 @@ impl<P: Platform> RecorderOn<P> {
     /// and the last frames may still be in the encoder, so the picture stops
     /// here and both are given a moment to arrive before the file is closed.
     /// That wait has a thread of its own: the capture may stop first, and
-    /// then nothing else would close the file.
+    /// then nothing else would close the file. It holds on to the recorder,
+    /// so the file is closed even if nobody else does.
     fn drain(&self, state: &mut State<P>, done: Done) {
         let State::Writing(mut recording) = std::mem::replace(state, State::Idle) else {
             return;
@@ -700,19 +702,17 @@ impl<P: Platform> RecorderOn<P> {
         *state = State::Draining { recording, done };
         self.finishing.fetch_add(1, Ordering::SeqCst);
         let deadline = Instant::now() + AUDIO_CATCH_UP;
-        let this = self.this.clone();
-        let spawned = std::thread::Builder::new().name("recording-end".into()).spawn(move || {
-            while let Some(this) = this.upgrade() {
-                let mut state = this.state.lock();
-                let waiting = matches!(&*state, State::Draining { recording, .. } if !P::settled(recording));
-                if !waiting || Instant::now() >= deadline {
-                    let ended = std::mem::replace(&mut *state, State::Idle);
-                    drop(state);
-                    return this.finish(ended);
-                }
+        let this = self.this.upgrade().expect("a recorder in use is in its Arc");
+        let spawned = std::thread::Builder::new().name("recording-end".into()).spawn(move || loop {
+            let mut state = this.state.lock();
+            let waiting = matches!(&*state, State::Draining { recording, .. } if !P::settled(recording));
+            if !waiting || Instant::now() >= deadline {
+                let ended = std::mem::replace(&mut *state, State::Idle);
                 drop(state);
-                std::thread::sleep(Duration::from_millis(5));
+                return this.finish(ended);
             }
+            drop(state);
+            std::thread::sleep(Duration::from_millis(5));
         });
         if let Err(e) = spawned {
             // Better a stall here than a file that never closes.

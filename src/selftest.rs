@@ -223,6 +223,26 @@ pub fn run(out: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Stop a recording and wait for its file. One that was cut short before
+/// this is an error, with the recorder's reason.
+fn finish(recorder: &crate::record::Recorder) -> Result<std::path::PathBuf, String> {
+    let limit = Duration::from_secs(20);
+    let cut_short = || {
+        let reason = recorder.take_failure()?;
+        recorder.wait_until_finished(limit);
+        Some(format!("recording stopped: {reason}"))
+    };
+    if let Some(e) = cut_short() {
+        return Err(e);
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    recorder.stop(move |r| {
+        let _ = tx.send(r);
+    });
+    // It may have been cut short just now, and then nothing answers.
+    rx.recv_timeout(limit).map_err(|_| cut_short().unwrap_or_else(|| "finish timed out".into()))?
+}
+
 /// `nightport --audio-test [NAME]`: run the passthrough silently for a few
 /// seconds and print how deep the buffer sits.
 pub fn audio(name: &str) -> Result<(), String> {
@@ -309,11 +329,7 @@ pub fn record(out: &str) -> Result<(), String> {
         println!("timer reads {:.2} s{}", recorded.as_secs_f32(), if recorder.paused() { ", paused" } else { "" });
     }
     let measured = capture.slot.measured_fps();
-    let (tx, rx) = std::sync::mpsc::channel();
-    recorder.stop(move |r| {
-        let _ = tx.send(r);
-    });
-    let path = rx.recv_timeout(Duration::from_secs(20)).map_err(|_| "finish timed out".to_string())??;
+    let path = finish(&recorder)?;
     // Counted once the file is whole: the last frames are still in the encoder at the stop.
     println!(
         "measured {measured:.2} fps; encoder took {} frames, skipped {}",
@@ -467,11 +483,7 @@ pub fn replay(out: &str) -> Result<(), String> {
             pause(&recorder, since);
             std::thread::sleep(Duration::from_millis(2));
         }
-        let (tx, rx) = std::sync::mpsc::channel();
-        recorder.stop(move |r| {
-            let _ = tx.send(r);
-        });
-        let path = rx.recv_timeout(Duration::from_secs(20)).map_err(|_| "finish timed out".to_string())??;
+        let path = finish(&recorder)?;
         // Counted once the file is whole: the last frames are still in the encoder at the stop.
         println!("recording: encoder took {} frames, skipped {}", count(&recorder.written), count(&recorder.skipped));
         println!("wrote {}", path.display());

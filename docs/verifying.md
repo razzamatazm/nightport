@@ -460,7 +460,9 @@ Nothing but the recorder ends the file. Given 1080p frames and then 720p
 ones, the Mac's encoder took them all and scaled the second lot to 1080p,
 and the same from 720p to 1080p. Neither the encoder nor the writer
 reported an error. A change of pixel format alone it converts, so that
-does not end a recording.
+does not end a recording. With the webcam inset on, though, the file loses
+the inset from there, or gets it in the wrong colours: `inset::copy` needs
+both pictures in one format.
 
 With no card, `NIGHTPORT_TEST_OUT=DIR cargo test --release -- --ignored
 --nocapture` with these names writes the files to DIR on a Mac:

@@ -38,6 +38,8 @@ struct Fake {
     broken: Arc<Mutex<Option<String>>>,
     /// Where each frame of the finished files went, in thousandths.
     files: Arc<Mutex<Vec<Vec<i64>>>>,
+    /// What the files were told besides their frames, in order.
+    told: Arc<Mutex<Vec<&'static str>>>,
 }
 
 struct File {
@@ -48,6 +50,7 @@ struct File {
     frames: Vec<i64>,
     sound_late: Arc<AtomicBool>,
     files: Arc<Mutex<Vec<Vec<i64>>>>,
+    told: Arc<Mutex<Vec<&'static str>>>,
 }
 
 struct Memory {
@@ -74,7 +77,12 @@ impl Platform for Fake {
     fn failure(file: &File) -> Option<String> {
         file.broken.lock().clone()
     }
-    fn end(_: &mut File) {}
+    fn resumed(file: &mut File) {
+        file.told.lock().push("resumed");
+    }
+    fn end(file: &mut File) {
+        file.told.lock().push("ended");
+    }
     fn settled(file: &File) -> bool {
         !file.sound_late.load(Ordering::SeqCst)
     }
@@ -125,6 +133,7 @@ impl RecorderOn<Fake> {
                 frames: Vec::new(),
                 sound_late: self.system.sound_late.clone(),
                 files: self.system.files.clone(),
+                told: self.system.told.clone(),
             };
             *state = State::Idle;
             match broken.clone() {
@@ -234,6 +243,21 @@ fn a_stopped_recording_waits_for_its_last_sound() {
 }
 
 #[test]
+fn a_file_is_closed_though_nobody_keeps_the_recorder() {
+    let r = recorder();
+    r.start("a.mp4".into(), Options::default());
+    r.video(HD, 0);
+    let sound_late = r.system.sound_late.clone();
+    sound_late.store(true, Ordering::SeqCst);
+    let (tx, rx) = channel();
+    r.stop(move |result| drop(tx.send(result)));
+    drop(r);
+    std::thread::sleep(Duration::from_millis(50));
+    sound_late.store(false, Ordering::SeqCst);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(Ok("a.mp4".into())));
+}
+
+#[test]
 fn sound_that_never_comes_does_not_hold_the_file_open() {
     let r = recorder();
     r.start("a.mp4".into(), Options::default());
@@ -338,6 +362,8 @@ fn frames_during_a_pause_are_left_out_and_later_ones_close_the_gap() {
     }
     let _ = r.stopped();
     assert_eq!(*r.system.files.lock(), [vec![0, 20, 40, 60]]);
+    // The Mac's encoder and the sound on Windows go by these.
+    assert_eq!(*r.system.told.lock(), ["resumed", "ended"]);
 }
 
 #[test]
