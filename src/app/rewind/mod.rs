@@ -8,8 +8,8 @@ use media::{Movie, Pictures};
 pub(super) struct Rewind {
     pending: Option<Receiver<Result<Arc<Movie>, String>>>,
     player: Option<Player>,
-    hidden: bool,
-    corner: Option<Vec2>,
+    monitor_hidden: bool,
+    monitor_position_fraction: Option<Vec2>,
     export: Option<Export>,
     audio_jobs: Vec<std::thread::JoinHandle<()>>,
     helper: Arc<media::Helper>,
@@ -59,6 +59,7 @@ impl Rewind {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Handle {
     In,
     Out,
@@ -70,12 +71,12 @@ struct Player {
     texture: Option<egui::TextureHandle>,
     sound: Receiver<audio::Pcm>,
     timeline: Timeline,
-    last: Instant,
+    last_tick: Instant,
     drag: Option<Handle>,
 }
 struct Timeline {
     length: f64,
-    frame: f64,
+    frame_secs: f64,
     pos: f64,
     start: Option<f64>,
     end: Option<f64>,
@@ -87,7 +88,7 @@ impl Timeline {
     fn new(length: f64, fps: f64) -> Self {
         Self {
             length,
-            frame: 1. / fps,
+            frame_secs: 1. / fps,
             pos: (length - 10.).max(0.),
             start: None,
             end: None,
@@ -100,6 +101,24 @@ impl Timeline {
         let end = self.end.unwrap_or(self.pos);
         let start = self.start.unwrap_or((end - 15.).max(0.));
         (start, end.max(start))
+    }
+    fn selection_valid(&self) -> bool {
+        let (start, end) = self.range();
+        end - start >= self.frame_secs - 1e-6
+    }
+    fn drag_handle(&mut self, handle: Handle, time: f64) {
+        match handle {
+            Handle::In => {
+                let end = self.range().1;
+                self.seek(time.min(end - self.frame_secs));
+                self.start = Some(self.pos);
+                self.end = Some(end);
+            }
+            Handle::Out => {
+                self.seek(time.max(self.start.unwrap_or(0.) + self.frame_secs));
+                self.end = Some(self.pos);
+            }
+        }
     }
     fn seek(&mut self, t: f64) {
         self.pos = t.clamp(0., self.length);
@@ -120,8 +139,8 @@ impl Timeline {
         match command {
             Back => self.seek(self.pos - 10.),
             Forward => self.seek(self.pos + 10.),
-            StepBack => self.seek(self.pos - self.frame),
-            StepForward => self.seek(self.pos + self.frame),
+            StepBack => self.seek(self.pos - self.frame_secs),
+            StepForward => self.seek(self.pos + self.frame_secs),
             TogglePlay => {
                 if self.pos >= self.length {
                     self.seek(0.)
@@ -135,9 +154,8 @@ impl Timeline {
                     self.end = None
                 }
             }
-            MarkOut if self.pos > self.range().0 => {
+            MarkOut if self.pos > self.start.unwrap_or(0.) => {
                 self.seek(self.pos);
-                self.start = Some(self.range().0);
                 self.end = Some(self.pos);
             }
             Clear => {
@@ -146,13 +164,13 @@ impl Timeline {
                 self.preview = false;
             }
             Preview => {
-                let (a, b) = self.range();
                 if self.preview {
                     self.seek(self.pos)
-                } else if b - a >= self.frame - 1e-6 {
-                    self.start = Some(a);
-                    self.end = Some(b);
-                    self.pos = a;
+                } else if self.selection_valid() {
+                    // Hold Out while the playhead moves. An unmarked In still follows Out.
+                    let (start, end) = self.range();
+                    self.end = Some(end);
+                    self.pos = start;
                     self.playing = true;
                     self.preview = true;
                 }
@@ -181,7 +199,7 @@ impl App {
         match self.recorder.save_replay(None, dir.path().join(media::SOURCE), move |result| {
             let _ = tx.send(result.and_then(|(_, seconds)| {
                 let executable = helper.executable()?;
-                Ok(Arc::new(Movie { dir, seconds, fps, size, executable }))
+                Ok(Arc::new(Movie { dir, duration_secs: seconds, fps, size, executable }))
             }));
             ctx.request_repaint();
         }) {
@@ -210,12 +228,12 @@ impl App {
                 playback.follow(0., 0.);
                 playback.load(Vec::new());
                 self.rewind.player = Some(Player {
-                    timeline: Timeline::new(movie.seconds, movie.fps),
+                    timeline: Timeline::new(movie.duration_secs, movie.fps),
                     pictures: Pictures::new(movie.clone(), ctx.clone()),
                     movie,
                     sound,
                     texture: None,
-                    last: Instant::now(),
+                    last_tick: Instant::now(),
                     drag: None,
                 })
             }
@@ -228,7 +246,7 @@ impl App {
     }
 
     pub(super) fn toggle_live_view(&mut self) {
-        self.rewind.hidden = !self.rewind.hidden;
+        self.rewind.monitor_hidden = !self.rewind.monitor_hidden;
     }
 
     fn export_clip(&mut self, ctx: &egui::Context) {
@@ -255,21 +273,25 @@ impl App {
 }
 
 const GOLD: Color32 = Color32::from_rgb(255, 207, 132);
-fn chip(ui: &egui::Ui, id: &str, rect: Rect, text: &str, color: Color32) -> bool {
+
+fn badge(painter: &egui::Painter, rect: Rect, text: &str, color: Color32) {
+    painter.rect_filled(rect, 12., PANEL);
+    painter.text(rect.center(), Align2::CENTER_CENTER, text, FontId::proportional(14.), color);
+}
+
+enum ButtonStyle {
+    Standard(Color32),
+    Primary,
+}
+use ButtonStyle::{Primary, Standard};
+
+fn chip(ui: &egui::Ui, id: &str, rect: Rect, text: &str, style: ButtonStyle) -> bool {
     let r = ui.interact(rect, ui.scope_id().with(id), Sense::click());
-    let primary = id == "save" && color == TEAL;
-    let color = if primary { PANEL } else { color };
-    ui.painter().rect_filled(
-        rect,
-        9.,
-        if primary {
-            TEAL
-        } else if r.hovered() {
-            BORDER
-        } else {
-            PANEL_2
-        },
-    );
+    let (color, fill) = match style {
+        Primary => (PANEL, TEAL),
+        Standard(color) => (color, if r.hovered() { BORDER } else { PANEL_2 }),
+    };
+    ui.painter().rect_filled(rect, 9., fill);
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, FontId::proportional(14.), color);
     r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }
@@ -313,22 +335,11 @@ impl Player {
             } else {
                 None
             };
-            if self.drag.is_some() {
-                t.start = Some(a);
-                t.end = Some(b)
-            }
         }
         if let Some(point) = response.interact_pointer_pos().filter(|_| response.clicked() || response.dragged()) {
             let v = ((point.x - r.left()) / r.width()).clamp(0., 1.) as f64 * t.length;
             match self.drag {
-                Some(Handle::In) => {
-                    t.seek(v.min(b - t.frame));
-                    t.start = Some(t.pos);
-                }
-                Some(Handle::Out) => {
-                    t.seek(v.max(a + t.frame));
-                    t.end = Some(t.pos);
-                }
+                Some(handle) => t.drag_handle(handle, v),
                 None => t.seek(v),
             }
         }
@@ -351,43 +362,60 @@ impl Player {
         self.track(ui, line);
         let t = &mut self.timeline;
         let mut x = r.left() + 12.;
-        let mut button = |id: &str, text: &str, w: f32, color: Color32| {
+        let mut button = |id: &str, text: &str, w: f32, style: ButtonStyle| {
             let rect = Rect::from_min_size(egui::pos2(x, r.bottom() - 42.), vec2(w, 31.));
             x += w + 6.;
-            chip(ui, id, rect, text, color)
+            chip(ui, id, rect, text, style)
         };
-        if button("back", "−10", 44., FG) {
+        if button("back", "−10", 44., Standard(FG)) {
             t.apply(Command::Back)
         }
-        if button("play", if t.playing { "Pause" } else { "Play" }, 52., FG) {
+        if button("play", if t.playing { "Pause" } else { "Play" }, 52., Standard(FG)) {
             t.apply(Command::TogglePlay)
         }
-        if button("next", "+10", 44., FG) {
+        if button("next", "+10", 44., Standard(FG)) {
             t.apply(Command::Forward)
         }
-        if button("rate", &format!("{}×", t.rate), 52., FG) {
-            t.rate = if t.rate >= 2. { 0.25 } else { t.rate * 2. }
+        let (speed, next_rate) = match t.rate {
+            1. => ("1×", 2.),
+            2. => ("2×", 0.25),
+            0.25 => ("¼×", 0.5),
+            _ => ("½×", 1.),
+        };
+        if button("rate", speed, 52., Standard(FG)) {
+            t.rate = next_rate;
         }
-        if button("in", "Mark In", 65., if t.start.is_some() { GOLD } else { FG }) {
+        if button("in", "Mark In", 65., Standard(if t.start.is_some() { GOLD } else { FG })) {
             t.apply(Command::MarkIn)
         }
-        if button("out", "Mark Out", 74., if t.end.is_some() { GOLD } else { FG }) {
+        if button("out", "Mark Out", 74., Standard(if t.end.is_some() { GOLD } else { FG })) {
             t.apply(Command::MarkOut)
         }
         let (a, b) = t.range();
-        let valid = b - a >= t.frame - 1e-6;
-        if button("preview", if t.preview { "Stop" } else { "Preview" }, 68., if valid { FG } else { MUTED }) {
+        let valid = t.selection_valid();
+        let preview = if t.preview { "Stop" } else { "Preview" };
+        if button("preview", preview, 68., Standard(if valid { FG } else { MUTED })) {
             t.apply(Command::Preview)
         }
-        if button("clear", "Clear", 48., MUTED) {
+        if button("clear", "Clear", 48., Standard(MUTED)) {
             t.apply(Command::Clear)
         }
         let label = if saving { "Saving…".to_owned() } else { format!("Save {:.2}s", b - a) };
-        button("save", &label, 96., if valid && !saving { TEAL } else { MUTED }) && valid && !saving
+        let can_save = valid && !saving;
+        button("save", &label, 96., if can_save { Primary } else { Standard(MUTED) }) && can_save
     }
 }
 
 impl App {
+    fn paint_live(&self, painter: &egui::Painter, rect: Rect, ppp: f32) {
+        if let Some(cb) = self.main_src.paint(rect, ppp, &self.look()) {
+            painter.add(cb);
+        }
+        if self.settings.pip_on && self.pip_active.is_some() {
+            self.paint_pip(painter, rect, ppp, self.pip_fractions());
+        }
+    }
+
     pub(super) fn rewind_ui(&mut self, ui: &egui::Ui, full: Rect, ppp: f32) {
         let ctx = ui.ctx();
         let back = Rect::from_min_size(full.right_top() + vec2(-135., 14.), vec2(120., 32.));
@@ -399,28 +427,23 @@ impl App {
             self.leave_rewind();
             return;
         }
-        let draw_return = || {
-            ui.painter().rect_filled(back, 9., PANEL_2);
-            ui.painter().text(back.center(), Align2::CENTER_CENTER, "Go live   Esc", FontId::proportional(14.), TEAL);
-        };
+        let draw_return = || badge(ui.painter(), back, "Go live   Esc", TEAL);
         let saving = self.rewind.saving();
         let Some(p) = &mut self.rewind.player else {
-            if let Some(cb) = self.main_src.paint(self.video_rect, ppp, &self.look()) {
-                ui.painter().add(cb);
-            }
+            self.paint_live(ui.painter(), self.video_rect, ppp);
             draw_return();
             let wait = Rect::from_center_size(full.center_bottom() - vec2(0., 48.), vec2(200., 44.));
             ui.painter().rect_filled(wait, 12., PANEL);
             ui.painter().text(wait.center(), Align2::CENTER_CENTER, "Preparing replay…", FontId::proportional(18.), FG);
             return;
         };
-        let dt = p.last.elapsed().as_secs_f64();
-        p.last = Instant::now();
+        let dt = p.last_tick.elapsed().as_secs_f64();
+        p.last_tick = Instant::now();
         let t = &mut p.timeline;
         if p.texture.is_some() {
             t.advance(dt);
         }
-        let frame = (t.pos.min((t.length - t.frame).max(0.)) * p.movie.fps).round() as u64;
+        let frame = (t.pos.min((t.length - t.frame_secs).max(0.)) * p.movie.fps).round() as u64;
         if let Some(result) = p.pictures.picture(frame) {
             match result {
                 Ok(image) => {
@@ -456,24 +479,16 @@ impl App {
         }
         if self.recorder.elapsed().is_some() {
             let status = if self.recorder.paused() { "REC PAUSED" } else { "REC LIVE" };
-            let badge = Rect::from_min_size(full.min + vec2(170., 14.), vec2(110., 32.));
-            ui.painter().rect_filled(badge, 12., PANEL);
-            ui.painter().text(badge.center(), Align2::CENTER_CENTER, status, FontId::proportional(14.), CORAL);
+            let rect = Rect::from_min_size(full.min + vec2(170., 14.), vec2(110., 32.));
+            badge(ui.painter(), rect, status, CORAL);
         }
         let label = Rect::from_min_size(full.min + vec2(15., 14.), vec2(148., 32.));
-        ui.painter().rect_filled(label, 12., PANEL);
-        ui.painter().text(
-            label.center(),
-            Align2::CENTER_CENTER,
-            format!("REPLAY    −{}", clock(t.length - t.pos)),
-            FontId::proportional(14.),
-            TEAL,
-        );
+        badge(ui.painter(), label, &format!("REPLAY    −{}", clock(t.length - t.pos)), TEAL);
         let deck = Rect::from_center_size(full.center_bottom() - vec2(0., 55.), vec2(614., 86.));
         let save = p.deck(ui, deck, saving);
-        if self.rewind.hidden {
-            if chip(ui, "restore", back.translate(vec2(0., 40.)), "Show live view", TEAL) {
-                self.rewind.hidden = false
+        if self.rewind.monitor_hidden {
+            if chip(ui, "restore", back.translate(vec2(0., 40.)), "Show live view", Standard(TEAL)) {
+                self.rewind.monitor_hidden = false
             }
         } else {
             let bounds = Rect::from_min_max(
@@ -482,20 +497,18 @@ impl App {
             );
             let size = fit(
                 Rect::from_min_size(bounds.min, vec2((full.width() * 0.23).clamp(140., 360.), bounds.height() * 0.8)),
-                aspect,
+                self.video_rect.aspect_ratio(),
             )
             .size();
             let span = (bounds.size() - size).max(Vec2::splat(1.));
-            let corner = self.rewind.corner.get_or_insert(vec2(1., 0.));
-            let rect = snap(Rect::from_min_size(bounds.min + span * *corner, size), ppp);
+            let position = self.rewind.monitor_position_fraction.get_or_insert(vec2(1., 0.));
+            let rect = snap(Rect::from_min_size(bounds.min + span * *position, size), ppp);
             let drag = ui
                 .interact(rect, ui.scope_id().with("live monitor"), Sense::drag())
                 .on_hover_cursor(egui::CursorIcon::Grab);
-            *corner = (*corner + drag.drag_delta() / span).clamp(Vec2::ZERO, Vec2::splat(1.));
+            *position = (*position + drag.drag_delta() / span).clamp(Vec2::ZERO, Vec2::splat(1.));
             ui.painter().rect_filled(rect.expand(3.), 4., PANEL);
-            if let Some(cb) = self.main_src.paint(rect, ppp, &self.look()) {
-                ui.painter().add(cb);
-            }
+            self.paint_live(ui.painter(), rect, ppp);
             let tag = Rect::from_min_size(rect.min + vec2(5., 5.), vec2(54., 22.));
             ui.painter().rect_filled(tag, 8., PANEL);
             ui.painter().circle_filled(tag.left_center() + vec2(10., 0.), 3., TEAL);
@@ -506,8 +519,9 @@ impl App {
                 FontId::proportional(12.),
                 TEAL,
             );
-            if chip(ui, "hide", Rect::from_min_size(rect.right_top() + vec2(-29., 5.), Vec2::splat(24.)), icon::X, FG) {
-                self.rewind.hidden = true
+            let hide = Rect::from_min_size(rect.right_top() + vec2(-29., 5.), Vec2::splat(24.));
+            if chip(ui, "hide", hide, icon::X, Standard(FG)) {
+                self.rewind.monitor_hidden = true
             }
         }
         // Drawn last so the full-size replay cannot cover the control.
@@ -521,6 +535,53 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moving_out_keeps_the_default_start_relative_to_out() {
+        let mut t = Timeline::new(120., 60.);
+        t.seek(25.);
+        t.apply(Command::MarkOut);
+        assert_eq!(t.start, None);
+        assert_eq!(t.range(), (10., 25.));
+        t.seek(90.);
+        t.apply(Command::MarkOut);
+        assert_eq!(t.range(), (75., 90.));
+        t.apply(Command::Preview);
+        assert_eq!(t.pos, 75.);
+        t.advance(16.);
+        assert_eq!(t.pos, 90.);
+        assert_eq!(t.start, None);
+        t.seek(7.);
+        t.apply(Command::MarkOut);
+        assert_eq!(t.range(), (0., 7.));
+        assert_eq!(t.start, None);
+    }
+
+    #[test]
+    fn dragging_out_after_preview_only_respects_an_explicit_in() {
+        let mut t = Timeline::new(120., 60.);
+        t.apply(Command::Preview);
+        t.drag_handle(Handle::Out, 20.);
+        assert_eq!(t.start, None);
+        assert_eq!(t.range(), (5., 20.));
+        t.drag_handle(Handle::Out, 60.);
+        assert_eq!(t.range(), (45., 60.));
+        t.drag_handle(Handle::In, 15.);
+        t.drag_handle(Handle::Out, 90.);
+        assert_eq!(t.range(), (15., 90.));
+    }
+
+    #[test]
+    fn selection_must_cover_at_least_one_frame() {
+        let mut t = Timeline::new(120., 60.);
+        t.apply(Command::MarkIn);
+        let start = t.pos;
+        for (frames, valid) in [(0.99, false), (1., true), (1.01, true)] {
+            t.seek(start + frames * t.frame_secs);
+            t.apply(Command::MarkOut);
+            assert_eq!(t.selection_valid(), valid, "{frames} frames");
+        }
+    }
 
     #[test]
     fn preview_holds_both_ends_after_a_seek_and_stops_at_out() {

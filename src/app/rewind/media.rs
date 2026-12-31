@@ -11,7 +11,7 @@ pub(super) const SOURCE: &str = "buffer.mp4";
 
 pub(super) struct Movie {
     pub dir: TempDir,
-    pub seconds: f64,
+    pub duration_secs: f64,
     pub fps: f64,
     pub size: [usize; 2],
     pub executable: PathBuf,
@@ -314,7 +314,7 @@ fn target(mut frame: u64, requests: impl Iterator<Item = u64>, mut window: u64) 
 
 pub(super) struct Pictures {
     request: Option<Sender<u64>>,
-    last: Option<u64>,
+    last_requested_frame: Option<u64>,
     ready: Arc<Mutex<Option<Result<egui::ColorImage, String>>>>,
     process: Arc<Mutex<Process>>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -373,12 +373,12 @@ impl Pictures {
                 ctx.request_repaint();
             }
         });
-        Self { request: Some(request), last: None, ready, process, worker: Some(worker) }
+        Self { request: Some(request), last_requested_frame: None, ready, process, worker: Some(worker) }
     }
     pub fn picture(&mut self, frame: u64) -> Option<Result<egui::ColorImage, String>> {
-        if self.last != Some(frame) {
+        if self.last_requested_frame != Some(frame) {
             let _ = self.request.as_ref()?.send(frame);
-            self.last = Some(frame);
+            self.last_requested_frame = Some(frame);
         }
         self.ready.lock().take()
     }
@@ -443,7 +443,7 @@ mod tests {
         let helper = Helper::default();
         let dir = temporary("nightport-rewind-").unwrap();
         let executable = helper.extract(b"first").unwrap();
-        let movie = Movie { dir, seconds: 1., fps: 30., size: [160, 90], executable };
+        let movie = Movie { dir, duration_secs: 1., fps: 30., size: [160, 90], executable };
         File::create_new(movie.source()).unwrap();
         assert!(movie.source().starts_with(&root));
         assert!(movie.executable.starts_with(&root));
@@ -472,10 +472,9 @@ mod tests {
                     let executable = helper.extract(b"test helper").unwrap();
                     entered.send(executable.parent().unwrap().to_owned()).unwrap();
                     resume.recv_timeout(Duration::from_secs(5)).unwrap();
-                    let _ = movie
-                        .send(result.map(|(_, seconds)| {
-                            Arc::new(Movie { dir, seconds, fps: 30., size: [16, 16], executable })
-                        }));
+                    let _ = movie.send(result.map(|(_, seconds)| {
+                        Arc::new(Movie { dir, duration_secs: seconds, fps: 30., size: [16, 16], executable })
+                    }));
                 },
             )
             .unwrap();
@@ -515,7 +514,7 @@ kill -STOP $$
         let helper_dir = executable.parent().unwrap().to_owned();
         let pid_file = executable.with_extension("exe.pid");
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
-        let movie = Movie { dir, executable, seconds: 1., fps: 30., size: [16, 16] };
+        let movie = Movie { dir, executable, duration_secs: 1., fps: 30., size: [16, 16] };
         File::create_new(movie.source()).unwrap();
         let (clip, claim) = saving::movie(root.path(), "clip").unwrap();
         let (result, exported) = channel();
@@ -612,7 +611,7 @@ kill -STOP $$
         let movie = Arc::new(Movie {
             executable: std::env::var_os("NIGHTPORT_TEST_FFMPEG").map_or_else(|| "ffmpeg".into(), PathBuf::from),
             dir,
-            seconds: f64::from(seconds),
+            duration_secs: f64::from(seconds),
             fps: 30.,
             size: [160, 90],
         });
