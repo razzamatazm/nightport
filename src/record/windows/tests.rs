@@ -202,7 +202,7 @@ fn a_pause_is_left_out_of_the_timeline() {
     let at = |i: i64| Ticks(START + i * 10_000_000 / 60);
     assert_eq!(recording.stream.timeline.place(at(25)), at(25).minus(at(20).minus(at(10))));
     assert_eq!(recorder.written.load(Ordering::Relaxed), 20);
-    drop(recording.finish());
+    drop(recording.close());
     let _ = std::fs::remove_file(path);
 }
 
