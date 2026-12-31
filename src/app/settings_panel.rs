@@ -8,13 +8,12 @@ use super::{fps_label, level_bar, panel_frame, App, Folder, CORAL, FG, MAX_INSET
 use crate::audio::{meter_position, AudioDevice};
 use crate::capture::VideoMode;
 use crate::settings::{self, Aspect, Codec, InsetShape, LevelsMode, Quality};
-use crate::shortcuts::Action;
+use crate::shortcuts::{Action, Panel};
 use crate::updates::{self, Status};
 use crate::video::Scaling;
 
 impl App {
-    /// With `click_closes`, a click anywhere off the panel closes it.
-    pub(super) fn settings_window(&mut self, ctx: &egui::Context, click_closes: bool) {
+    pub(super) fn settings_window(&mut self, ctx: &egui::Context) -> egui::Response {
         let picture = self.choice().picture;
         let mode = picture.map(|p| (p.width, p.height, p.fps));
         let signal = picture.and_then(|p| p.mode).map(VideoMode::signal);
@@ -378,11 +377,8 @@ impl App {
                 });
                 });
             });
-        if click_closes && panel.response.clicked_elsewhere() {
-            self.settings_open = false;
-        }
         if shortcuts {
-            self.toggle_shortcuts();
+            self.panel.open(Panel::Shortcuts);
         }
         if let Some(which) = choose {
             self.choose_folder(which, ctx);
@@ -394,6 +390,7 @@ impl App {
                 updater.check();
             }
         }
+        panel.response
     }
 }
 

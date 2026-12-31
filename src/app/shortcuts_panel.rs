@@ -1,11 +1,11 @@
 //! The keyboard shortcuts panel: every shortcut, each one changed by
 //! clicking it and pressing the new keys.
 
-use egui::{vec2, Align2, FontId, RichText, Sense, Stroke};
+use egui::{vec2, Align2, Event, FontId, RichText, Sense, Stroke};
 use egui_phosphor::regular as icon;
 
 use super::settings_panel::section;
-use super::{panel_frame, App, CORAL, FG, MUTED, TEAL};
+use super::{panel_frame, CORAL, FG, MUTED, TEAL};
 use crate::shortcuts::{self, Action, Chord, Group, Heard, Shortcuts, ALL};
 
 const COLUMN: f32 = 380.0;
@@ -33,60 +33,68 @@ pub(super) struct Lost {
     index: usize,
 }
 
-enum Click {
-    Listen(Listening),
-    Remove(Action, Chord),
-    Restore,
+/// Changing a shortcut, from the click that asks for it to the keys that
+/// answer. It lasts as long as the panel is open.
+#[derive(Default)]
+pub(super) struct Changing {
+    /// Keys do nothing else while it waits.
+    listening: Option<Listening>,
+    /// The keys last pressed, when they cannot be used.
+    refused: Option<Chord>,
+    lost: Vec<Lost>,
 }
 
-impl App {
-    pub(super) fn toggle_shortcuts(&mut self) {
-        let open = !self.shortcuts_open;
-        (self.settings_open, self.mixer_open) = (false, false);
-        self.close_shortcuts();
-        self.shortcuts_open = open;
+impl Changing {
+    pub fn listening(&self) -> bool {
+        self.listening.is_some()
     }
 
-    pub(super) fn close_shortcuts(&mut self) {
-        self.shortcuts_open = false;
+    /// Wait for the keys of a shortcut.
+    pub fn listen(&mut self, listening: Listening) {
+        self.refused = None;
+        self.listening = Some(listening);
+    }
+
+    /// Stop waiting for keys.
+    fn cancel(&mut self) {
+        self.refused = None;
         self.listening = None;
-        self.shortcut_refused = None;
-        self.lost_shortcuts.clear();
     }
 
-    /// Take the keys pressed as the shortcut the panel is waiting for.
-    pub(super) fn hear_shortcut(&mut self, ctx: &egui::Context, listening: Listening) {
-        // Keys move the focus between controls before they get here.
-        ctx.memory_mut(|m| {
-            m.move_focus(egui::FocusDirection::None);
-            if let Some(id) = m.focused() {
-                m.surrender_focus(id);
-            }
-        });
-        let Some(heard) = ctx.input_mut(|i| shortcuts::listen(&mut i.events)) else {
+    /// Take the keys pressed in `events` as the shortcut waited for, and take
+    /// them out. Without one waited for, they are left alone.
+    pub fn hear(&mut self, events: &mut Vec<Event>, shortcuts: &mut Shortcuts) {
+        let Some(listening) = self.listening else {
             return;
         };
-        self.shortcut_refused = None;
-        match heard {
-            Heard::Cancel => self.listening = None,
+        match shortcuts::listen(events) {
+            None => {}
+            Some(Heard::Cancel) => self.cancel(),
             // Keeps waiting for another.
-            Heard::Refused(chord) => self.shortcut_refused = Some(chord),
-            Heard::Chord(chord) => {
-                self.listening = None;
-                give(&mut self.settings.shortcuts, &mut self.lost_shortcuts, listening, chord);
+            Some(Heard::Refused(chord)) => self.refused = Some(chord),
+            Some(Heard::Chord(chord)) => {
+                self.cancel();
+                give(shortcuts, &mut self.lost, listening, chord);
             }
         }
     }
 
-    /// With `click_closes`, a click anywhere off the panel closes it.
-    pub(super) fn shortcuts_window(&mut self, ctx: &egui::Context, click_closes: bool) {
+    fn click(&mut self, click: Click, shortcuts: &mut Shortcuts) {
+        self.cancel();
+        match click {
+            Click::Listen(listening) => self.listen(listening),
+            Click::Remove(action, chord) => remove(shortcuts, &mut self.lost, action, chord),
+            Click::Restore => {
+                shortcuts.restore();
+                self.lost.clear();
+            }
+        }
+    }
+
+    pub fn window(&mut self, ctx: &egui::Context, shortcuts: &mut Shortcuts) -> egui::Response {
         let area = ctx.content_rect();
         let max_height = (area.height() - 130.0).max(160.0);
         let wide = area.width() >= 2.0 * COLUMN + GAP + 60.0;
-        let shortcuts = &self.settings.shortcuts;
-        let listening = self.listening;
-        let lost = &self.lost_shortcuts;
-        let refused = self.shortcut_refused;
         let mut click = None;
         let panel = egui::Area::new(egui::Id::unique("shortcuts"))
             .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -84.0))
@@ -102,8 +110,10 @@ impl App {
                             for group in groups {
                                 section(ui, group.title());
                                 for spec in ALL.iter().filter(|s| s.group == group) {
-                                    let waits = listening.filter(|l| l.action == spec.action);
-                                    if let Some(c) = shortcut_row(ui, spec.action, shortcuts, lost, waits, refused) {
+                                    let waits = self.listening.filter(|l| l.action == spec.action);
+                                    if let Some(c) =
+                                        shortcut_row(ui, spec.action, shortcuts, &self.lost, waits, self.refused)
+                                    {
                                         click = Some(c);
                                     }
                                 }
@@ -140,28 +150,19 @@ impl App {
                 });
             });
         match click {
-            Some(click) => {
-                self.shortcut_refused = None;
-                self.listening = None;
-                match click {
-                    Click::Listen(listening) => self.listening = Some(listening),
-                    Click::Remove(action, chord) => {
-                        remove(&mut self.settings.shortcuts, &mut self.lost_shortcuts, action, chord)
-                    }
-                    Click::Restore => {
-                        self.settings.shortcuts.restore();
-                        self.lost_shortcuts.clear();
-                    }
-                }
-            }
+            Some(click) => self.click(click, shortcuts),
             // A click anywhere else gives up waiting.
-            None if ctx.input(|i| i.pointer.any_click()) => self.listening = None,
+            None if ctx.input(|i| i.pointer.any_click()) => self.cancel(),
             None => {}
         }
-        if click_closes && panel.response.clicked_elsewhere() {
-            self.close_shortcuts();
-        }
+        panel.response
     }
+}
+
+enum Click {
+    Listen(Listening),
+    Remove(Action, Chord),
+    Restore,
 }
 
 /// The chords of `action` with the places of those it lost among them, which
@@ -310,6 +311,135 @@ mod tests {
         let name = |c: Chord| ["R", "Space", "Mod+R", "J", "G"].into_iter().find(|n| chord(n) == c).unwrap();
         let place = |(c, is_lost)| if is_lost { format!("[{}]", name(c)) } else { name(c).to_string() };
         row(s, lost, Action::Record).into_iter().map(place).collect::<Vec<_>>().join(" ")
+    }
+
+    /// Hand over key presses one frame at a time, as the window does. None
+    /// may be left for the rest of the app.
+    fn press(changing: &mut Changing, s: &mut Shortcuts, keys: &[&str]) {
+        for name in keys {
+            let mut events = vec![key(name, false)];
+            changing.hear(&mut events, s);
+            assert_eq!(events, [], "{name}");
+        }
+    }
+
+    fn key(name: &str, repeat: bool) -> Event {
+        let Chord { key, ctrl, alt, shift, cmd } = chord(name);
+        let modifiers = egui::Modifiers { ctrl, alt, shift, mac_cmd: cmd, command: false };
+        Event::Key { key, physical_key: None, pressed: true, repeat, modifiers }
+    }
+
+    #[test]
+    fn replacing_a_shortcut() {
+        let (mut s, mut changing) = (Shortcuts::default(), Changing::default());
+        changing.listen(change(Action::Record, "R"));
+        assert!(changing.listening());
+        press(&mut changing, &mut s, &["J"]);
+        assert!(!changing.listening());
+        assert_eq!(recording(&s, &changing.lost), "J Space Mod+R");
+        assert_eq!((s.action(chord("J")), s.action(chord("R"))), (Some(Action::Record), None));
+        // By one the action has already: the old one goes all the same.
+        changing.listen(change(Action::Record, "J"));
+        press(&mut changing, &mut s, &["Space"]);
+        assert_eq!(recording(&s, &changing.lost), "Space Mod+R");
+        assert_eq!(s.action(chord("J")), None);
+        // By itself.
+        changing.listen(change(Action::Record, "Space"));
+        press(&mut changing, &mut s, &["Space"]);
+        assert_eq!(recording(&s, &changing.lost), "Space Mod+R");
+        // One more.
+        changing.listen(add(Action::Record));
+        press(&mut changing, &mut s, &["G"]);
+        assert_eq!(recording(&s, &changing.lost), "Space Mod+R G");
+        assert_eq!(changing.lost.len(), 0);
+    }
+
+    #[test]
+    fn taking_a_shortcut_from_another_action() {
+        let taken = || {
+            let (mut s, mut changing) = (Shortcuts::default(), Changing::default());
+            changing.listen(change(Action::Mute, "A"));
+            press(&mut changing, &mut s, &["R"]);
+            assert_eq!(s.chords(Action::Mute), [chord("R")]);
+            assert_eq!(s.action(chord("A")), None);
+            assert_eq!(recording(&s, &changing.lost), "[R] Space Mod+R");
+            (s, changing)
+        };
+        // Other keys fill the place it left.
+        let (mut s, mut changing) = taken();
+        changing.listen(fill(Action::Record, "R"));
+        press(&mut changing, &mut s, &["G"]);
+        assert_eq!(recording(&s, &changing.lost), "G Space Mod+R");
+        assert_eq!(s.action(chord("R")), Some(Action::Mute));
+        // It is taken back.
+        let (mut s, mut changing) = taken();
+        changing.listen(fill(Action::Record, "R"));
+        press(&mut changing, &mut s, &["R"]);
+        assert_eq!(recording(&s, &changing.lost), "R Space Mod+R");
+        assert_eq!(s.chords(Action::Mute), []);
+        // The other action goes back to its own.
+        let (mut s, mut changing) = taken();
+        changing.listen(change(Action::Mute, "R"));
+        press(&mut changing, &mut s, &["A"]);
+        assert_eq!(recording(&s, &changing.lost), "R Space Mod+R");
+        assert!(!s.changed());
+        // The other action lets go of it.
+        let (mut s, mut changing) = taken();
+        changing.listen(change(Action::Mute, "R"));
+        changing.click(Click::Remove(Action::Mute, chord("R")), &mut s);
+        assert!(!changing.listening());
+        assert_eq!(recording(&s, &changing.lost), "R Space Mod+R");
+        // Everything goes back.
+        let (mut s, mut changing) = taken();
+        changing.click(Click::Restore, &mut s);
+        assert_eq!(recording(&s, &changing.lost), "R Space Mod+R");
+        assert_eq!(s.chords(Action::Mute), [chord("A")]);
+    }
+
+    #[test]
+    fn keys_that_cannot_be_used_are_refused_and_others_awaited() {
+        let (mut s, mut changing) = (Shortcuts::default(), Changing::default());
+        changing.listen(change(Action::Record, "R"));
+        for refused in ["Tab", "Mod+Q"] {
+            press(&mut changing, &mut s, &[refused]);
+            assert_eq!(changing.refused, Some(chord(refused)));
+            assert!(changing.listening());
+            assert_eq!(s, Shortcuts::default());
+        }
+        // A key still held from before is no answer, and does nothing else.
+        let mut held = vec![key("J", true)];
+        changing.hear(&mut held, &mut s);
+        assert_eq!(held, []);
+        assert_eq!(changing.refused, Some(chord("Mod+Q")));
+        press(&mut changing, &mut s, &["J"]);
+        assert_eq!((changing.refused, changing.listening()), (None, false));
+        assert_eq!(recording(&s, &changing.lost), "J Space Mod+R");
+    }
+
+    #[test]
+    fn escape_cancels_and_changes_nothing() {
+        let (mut s, mut changing) = (Shortcuts::default(), Changing::default());
+        changing.listen(change(Action::Record, "R"));
+        press(&mut changing, &mut s, &["Escape"]);
+        assert!(!changing.listening());
+        assert_eq!(s, Shortcuts::default());
+        // Keys are the app's again.
+        let mut events = vec![key("J", false)];
+        changing.hear(&mut events, &mut s);
+        assert_eq!(events, [key("J", false)]);
+        assert_eq!(s, Shortcuts::default());
+        // After keys that were refused.
+        changing.listen(change(Action::Record, "R"));
+        press(&mut changing, &mut s, &["Tab", "Escape"]);
+        assert_eq!((changing.refused, changing.listening()), (None, false));
+        assert_eq!(s, Shortcuts::default());
+        // A lost place stays lost.
+        changing.listen(add(Action::Mute));
+        press(&mut changing, &mut s, &["Space"]);
+        changing.listen(fill(Action::Record, "Space"));
+        press(&mut changing, &mut s, &["Escape"]);
+        assert_eq!(recording(&s, &changing.lost), "R [Space] Mod+R");
+        assert_eq!(s.action(chord("Space")), Some(Action::Mute));
     }
 
     #[test]

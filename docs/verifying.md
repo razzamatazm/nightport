@@ -40,7 +40,7 @@ printed as `saved PATH`, and each notice the window shows as `notice: TEXT`.
 | `--mic NAME` | Select a microphone: mixed into the recording, and metered while the settings panel is open. |
 | `--mic-gain X` | The Mic level setting. |
 | `--mic-meter` | Print whether the microphone is open at the end, and the loudest level its meter showed. |
-| `--settings-close` | Close the settings panel a second before the end. The meter's microphone should close with it. |
+| `--settings-close` | Close the open panel a second before the end. The meter's microphone should close with it. |
 | `--h264`, `--hevc` | Force the recording codec (the Codec setting). |
 | `--quality compact`, `--quality high` | The Quality setting. |
 | `--replay-on` | The Instant replay setting. The run prints what the buffer took, skipped and holds at the end. |
@@ -48,7 +48,7 @@ printed as `saved PATH`, and each notice the window shows as `notice: TEXT`.
 | `--replay-save AT[:LAST][,...]` | Save a replay AT seconds into the run, through the same call as the keys, the toolbar button and the menu: the last LAST seconds (as the 1 to 4 keys), or the whole buffer when LAST is left out (as B). The run lengthens to fit, and with `--rec` the recording sits at the end of it. |
 | `--rec-dir PATH`, `--shot-dir PATH` | The two folder settings. Ignored, as in any test run, unless `--use-folders` is given. |
 | `--use-folders` | Let the folder settings take effect, to test them. The test directory then stands in for the default folders, so a fallback still lands in scratch space. Only pass scratch paths. |
-| `--mixer` | Mixer open. With `--idle` and `--mic NAME` it meters the microphone. |
+| `--mixer` | Mixer open. One panel is open at most: of `--mixer`, `--settings`, `--shortcuts` and `--rebind` the last one wins. With `--idle` and `--mic NAME` it meters the microphone. |
 | `--settings`, `--stats`, `--idle` | Settings panel open, stats overlay on, do not start capture. |
 | `--shortcuts` | Keyboard shortcuts panel open. |
 | `--rebind LABEL` | The same, waiting for new keys in place of the first shortcut of the action the panel calls LABEL, such as `"Take a screenshot"`. |

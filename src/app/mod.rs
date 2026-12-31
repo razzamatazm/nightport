@@ -15,10 +15,11 @@ use crate::capture::{self, Capture, CaptureState, ColorMatrix, Permission, Start
 use crate::inset::InsetSpec;
 use crate::record::{self, Recorder};
 use crate::settings::{self, Aspect, InsetShape, LevelsMode, Settings};
-use crate::shortcuts::{self, Action, AppState, Available, Chord};
+use crate::shortcuts::{self, Action, AppState, Available, Chord, Panel};
 use crate::updates::{self, Updater};
 use crate::video::{self, Effect, Gpu, Inset, Levels, Look, Source};
 use microphone::Microphone;
+use panel::OpenPanel;
 use tip::Tip;
 
 mod choice;
@@ -27,6 +28,7 @@ mod menu;
 mod microphone;
 mod mixer;
 mod overlay;
+mod panel;
 mod saving;
 mod session;
 mod settings_panel;
@@ -195,17 +197,9 @@ pub struct App {
     test_ask: bool,
     /// The window as the system sees it, for moving it between displays.
     place: Option<displays::WindowPlace>,
-    settings_open: bool,
-    mixer_open: bool,
+    panel: OpenPanel,
     /// Middle of the toolbar's speaker, which the mixer opens over.
     mixer_x: f32,
-    /// Never open along with Settings or the mixer: they take the same place.
-    shortcuts_open: bool,
-    /// The shortcut its panel is waiting for. Keys do nothing else meanwhile.
-    listening: Option<shortcuts_panel::Listening>,
-    /// The keys last pressed there, when they cannot be used.
-    shortcut_refused: Option<Chord>,
-    lost_shortcuts: Vec<shortcuts_panel::Lost>,
     fullscreen: bool,
     last_activity: Instant,
     render_delay_ms: f32,
@@ -325,13 +319,8 @@ impl App {
             test_update: None,
             test_ask: false,
             place: displays::WindowPlace::new(cc),
-            settings_open: false,
-            mixer_open: false,
+            panel: OpenPanel::default(),
             mixer_x: 0.0,
-            shortcuts_open: false,
-            listening: None,
-            shortcut_refused: None,
-            lost_shortcuts: Vec::new(),
             fullscreen: false,
             last_activity: Instant::now(),
             render_delay_ms: 0.0,
@@ -449,12 +438,6 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
     }
 
-    fn toggle_settings(&mut self) {
-        self.close_shortcuts();
-        self.settings_open = !self.settings_open;
-        self.mixer_open = false;
-    }
-
     fn toggle_stats(&mut self) {
         self.settings.show_stats = !self.settings.show_stats;
     }
@@ -485,9 +468,9 @@ impl App {
         match action {
             Action::Capture if self.want_running => self.end_session(),
             Action::Capture => self.start_session(),
-            Action::Settings => self.toggle_settings(),
-            Action::Shortcuts => self.toggle_shortcuts(),
-            Action::Mixer => self.toggle_mixer(),
+            Action::Settings => self.panel.toggle(Panel::Settings),
+            Action::Shortcuts => self.panel.toggle(Panel::Shortcuts),
+            Action::Mixer => self.panel.toggle(Panel::Mixer),
             Action::Record => self.toggle_recording(ctx),
             Action::Pause => self.toggle_pause(),
             Action::Screenshot => self.take_screenshot(ctx),
@@ -518,9 +501,7 @@ impl App {
             finishing: self.recorder.busy(),
             replay_on: s.replay_on,
             replay_saving: self.recorder.replay_saving(),
-            settings_open: self.settings_open,
-            shortcuts_open: self.shortcuts_open,
-            mixer_open: self.mixer_open,
+            panel: self.panel.which(),
             fullscreen: self.fullscreen,
             inset: s.pip_on,
             mirror: s.mirror,
@@ -537,7 +518,7 @@ impl App {
             app: self.action_state(),
             fullscreen_display: self.settings.fullscreen_display.clone(),
             shortcuts: self.settings.shortcuts.clone(),
-            listening: self.listening.is_some(),
+            listening: self.panel.listening(),
             #[cfg(target_os = "macos")]
             can_update: self.updater.is_some(),
         }
@@ -647,7 +628,7 @@ impl App {
             Some(mic) => self.mic_level = mic.take_peak().max(self.mic_level * 0.85),
             None => self.mic_level = 0.0,
         }
-        if (self.settings_open || self.mixer_open) && self.mic.stream().is_some() {
+        if self.panel.meters_mic() && self.mic.stream().is_some() {
             // Keeps the meter moving on the idle screen, where nothing else repaints.
             ctx.request_repaint_after(Duration::from_millis(33));
         }
@@ -672,8 +653,15 @@ impl App {
     }
 
     fn hotkeys(&mut self, ctx: &egui::Context) {
-        if let Some(listening) = self.listening {
-            self.hear_shortcut(ctx, listening);
+        if let Some(changing) = self.panel.changing().filter(|c| c.listening()) {
+            // Keys move the focus between controls before they get here.
+            ctx.memory_mut(|m| {
+                m.move_focus(egui::FocusDirection::None);
+                if let Some(id) = m.focused() {
+                    m.surrender_focus(id);
+                }
+            });
+            ctx.input_mut(|i| changing.hear(&mut i.events, &mut self.settings.shortcuts));
             return;
         }
         let focused = ctx.egui_wants_keyboard_input();
@@ -683,10 +671,8 @@ impl App {
                 continue;
             }
             if chord == Chord::new(Key::Escape, egui::Modifiers::NONE) && !covered && !repeat {
-                if self.shortcuts_open {
-                    self.close_shortcuts();
-                } else if self.settings_open || self.mixer_open {
-                    (self.settings_open, self.mixer_open) = (false, false);
+                if self.panel.which().is_some() {
+                    self.panel.close();
                 } else if self.fullscreen {
                     self.toggle_fullscreen(ctx);
                 }
@@ -739,13 +725,10 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        // The panels a click elsewhere closes. Taken before anything handles
+        // The panel a click elsewhere closes. Taken before anything handles
         // this frame's click: one that opens a panel, or closes a dropdown or
         // menu over it, does no more.
-        let clear = !covered(&ctx);
-        let close_settings = clear && self.settings_open;
-        let close_mixer = clear && self.mixer_open;
-        let close_shortcuts = clear && self.shortcuts_open;
+        let click_closes = self.panel.which().filter(|_| !covered(&ctx));
         self.pump(&ctx);
         self.press_hook(&ctx);
         self.hotkeys(&ctx);
@@ -795,9 +778,7 @@ impl eframe::App for App {
         }
         let idle_for = self.last_activity.elapsed();
         let show = !live
-            || self.settings_open
-            || self.mixer_open
-            || self.shortcuts_open
+            || self.panel.which().is_some()
             || egui::Popup::is_any_open(&ctx)
             || idle_for < Duration::from_millis(2500);
         let alpha = ctx.animate_bool_with_time(egui::Id::unique("chrome"), show, 0.18);
@@ -815,14 +796,15 @@ impl eframe::App for App {
         if self.settings.show_stats && live {
             self.stats(&ctx, &state);
         }
-        if self.settings_open {
-            self.settings_window(&ctx, close_settings);
-        }
-        if self.mixer_open {
-            self.mixer(&ctx, close_mixer);
-        }
-        if self.shortcuts_open {
-            self.shortcuts_window(&ctx, close_shortcuts);
+        let shown = match self.panel.which() {
+            Some(Panel::Settings) => Some(self.settings_window(&ctx)),
+            Some(Panel::Mixer) => Some(self.mixer(&ctx)),
+            Some(Panel::Shortcuts) => self.panel.changing().map(|c| c.window(&ctx, &mut self.settings.shortcuts)),
+            None => None,
+        };
+        // Settings may have made way for the shortcuts panel meanwhile.
+        if click_closes == self.panel.which() && shown.is_some_and(|panel| panel.clicked_elsewhere()) {
+            self.panel.close();
         }
         self.toast_ui(&ctx);
         #[cfg(windows)]

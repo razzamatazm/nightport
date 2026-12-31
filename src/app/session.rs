@@ -70,7 +70,7 @@ impl App {
             recording: self.recorder.elapsed().is_some(),
             finishing: self.recorder.busy(),
             replay: self.replay_set.as_ref().is_some_and(|replay| replay.with_audio),
-            meter: (self.settings_open || self.mixer_open) && self.mic_permission() == Permission::Granted,
+            meter: self.panel.meters_mic() && self.mic_permission() == Permission::Granted,
         };
         self.mic.follow(wanted, uses);
     }
