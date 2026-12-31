@@ -763,11 +763,7 @@ impl Recorder {
     fn wants(&self, stream: &mut Stream, frame: &Frame) -> bool {
         stream.seen = frame.time.seconds();
         let paused = self.want_paused.load(Ordering::Relaxed);
-        if paused && !stream.timeline.paused() {
-            stream.timeline.pause(frame.time);
-        } else if !paused && stream.timeline.paused() {
-            // Not inside the log call, which leaves its arguments alone when nobody listens.
-            let left_out = stream.timeline.resume(frame.time);
+        if let Some(left_out) = stream.timeline.follow(paused, frame.time) {
             log::info!("recording resumed, {left_out:.4} s left out");
         }
         if paused {

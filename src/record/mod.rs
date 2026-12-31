@@ -119,7 +119,6 @@ impl<T: Time> Timeline<T> {
     /// The frame path asks this of every frame. It once ended a pause from
     /// inside the arguments of a log line, which are left alone unless
     /// somebody is listening: with the log quiet no pause ever ended.
-    #[cfg_attr(windows, allow(dead_code))]
     fn follow(&mut self, paused: bool, at: T) -> Option<f64> {
         match (paused, self.paused()) {
             (true, false) => {
