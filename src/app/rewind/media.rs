@@ -197,7 +197,11 @@ impl Movie {
         let [w, h] = self.size;
         // Keep the preceding keyframe even for a seek beyond the picture track.
         // Let fps trim the preroll *after* tpad has cloned the last picture.
-        let filter = format!("tpad=stop_mode=clone:stop=-1,fps={}:start_time=0,scale={w}:{h}:flags=bilinear", self.fps);
+        // Match convert.wgsl's left-sited chroma and interpolate it for every RGB pixel.
+        let filter = format!(
+            "tpad=stop_mode=clone:stop=-1,fps={}:start_time=0,scale={w}:{h}:flags=bilinear+full_chroma_int:in_h_chr_pos=0",
+            self.fps
+        );
         let mut child = self
             .input_with_options(frame as f64 / self.fps, &["-noaccurate_seek"])
             .args(["-an", "-vf", &filter, "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"])

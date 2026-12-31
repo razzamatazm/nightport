@@ -698,3 +698,115 @@ the mode under test, then compare the means of 16x16 pixel blocks. Two grabs
 of the same mode differ by about 0.08 of a code value; uncompressed YUY2
 against NV12 by 0.09; corrected MJPEG by 0.4 to 0.7. An uncorrected MJPEG
 frame is off by about 15.
+
+### Live rewind without a card
+
+Start with one static frame of SMPTE HD bars at 1920×1080, limited-range
+BT.709, 8-bit 4:2:0. Repeat it for a second at 30 fps and encode it once
+as a stand-in for the buffer. A pixel shape of 9:10 gives a 16:10 preview
+at 1280×800 and makes any reset to square pixels easy to spot in ffprobe.
+Seek to frame 12 and export the next half second.
+
+| Picture | Mean absolute difference from the uncompressed bars, RGB code values |
+| --- | ---: |
+| Buffer at 0.4 s | 0.031 |
+| First frame of the exported clip | 0.039 |
+| Preview, bilinear alone | 1.231 |
+| Preview, full horizontal chroma interpolation with left-sited samples | 0.052 |
+
+Convert the raw frame and both decoded files with the limited-range
+BT.709 coefficients from `video.rs` and chroma positions from
+`convert.wgsl`. For the preview, compare the helper's RGB bytes with
+the same raw frame reduced by the four bilinear taps in `present.wgsl`.
+This models the live picture in NumPy. Using the same FFmpeg scaler for
+the reference would hide its rounding error. Average each channel in
+complete 16×16 blocks (leave out the bottom eight rows at 1080), then
+average the absolute differences over blocks and channels.
+
+Both probes printed `sample_aspect_ratio=9:10|color_range=tv|color_space=bt709|color_transfer=bt709|color_primaries=bt709`.
+The preview was byte-identical with range and matrix set explicitly.
+The helper reads those from the tagged movie. The RGB pipe has no tags.
+Nightport sets the display shape through the preview dimensions.
+
+Run in Bash from the repository root on a Mac. The bundled helper
+(8.1.4) does the seek, scale and export with the arguments from
+`src/app/rewind/media.rs`. Stop the preview pipe after one frame.
+Use a full FFmpeg and ffprobe (9.0.2 here) for the pattern, tags and raw
+decodes, and Python 3 with NumPy for the comparison.
+
+```bash
+set -eu
+scripts/build-ffmpeg.sh
+helper="$PWD/target/media/ffmpeg"
+cd "$(mktemp -d "$PWD/target/rewind-colour.XXXXXX")"
+export NIGHTPORT_DATA_DIR="$PWD"
+
+ffmpeg -v error -f lavfi -i smptehdbars=s=1920x1080:r=30 -frames:v 1 -pix_fmt yuv420p -f rawvideo feed.yuv
+ffmpeg -v error -stream_loop -1 -f rawvideo -pixel_format yuv420p -video_size 1920x1080 -framerate 30 -i feed.yuv \
+    -frames:v 30 -vf setsar=9/10,setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709 \
+    -c:v libx264 -threads 2 -bf 0 -crf 18 buffer.mp4
+
+rewind_frame() {
+    "$helper" -noaccurate_seek -nostdin -v error -ss 0.4 -i buffer.mp4 -an \
+        -vf "tpad=stop_mode=clone:stop=-1,fps=30:start_time=0,scale=1280:800:flags=$1" \
+        -pix_fmt rgb24 -frames:v 1 -f rawvideo pipe:1
+}
+flags=bilinear+full_chroma_int:in_h_chr_pos=0
+rewind_frame bilinear > old.rgb
+rewind_frame "$flags" > preview.rgb
+rewind_frame "${flags}:in_range=tv:in_color_matrix=bt709" > explicit.rgb
+cmp preview.rgb explicit.rgb
+
+"$helper" -nostdin -v error -ss 0.4 -i buffer.mp4 -y -t 0.5 -map 0:v:0 -map '0:a:0?' \
+    -c:v libx264 -preset veryfast -crf 18 -c:a aac -b:a 192k -movflags +faststart clip.mp4
+for f in buffer.mp4 clip.mp4; do
+    echo "$f"
+    ffprobe -v error -select_streams v:0 -show_entries \
+        stream=sample_aspect_ratio,color_range,color_space,color_transfer,color_primaries -of compact=p=0 "$f"
+done
+ffmpeg -v error -ss 0.4 -i buffer.mp4 -frames:v 1 -pix_fmt yuv420p -f rawvideo buffer.yuv
+ffmpeg -v error -i clip.mp4 -frames:v 1 -pix_fmt yuv420p -f rawvideo clip.yuv
+
+python3 - <<'PY'
+import numpy as np
+
+def sample(image, x, y):
+    def linear(a, pos):
+        pos = pos.clip(0, len(a)-1)
+        i = pos.astype(int)
+        f = (pos-i)[:, None, None]
+        return (1-f)*a[i] + f*a[(i+1).clip(max=len(a)-1)]
+    rows = linear(image, y)
+    return linear(rows.swapaxes(0, 1), x).swapaxes(0, 1)
+
+def rgb(path):
+    raw = np.fromfile(path, 'u1').astype(float)
+    y = (raw[:1920*1080].reshape(1080, 1920)-16)/219
+    uv = (raw[1920*1080:].reshape(2, 540, 960).transpose(1, 2, 0)-128)/224
+    u, v = sample(uv, np.arange(1920)/2, np.arange(1080)/2-0.25).transpose(2, 0, 1)
+    r, b = y+1.5748*v, y+1.8556*u
+    g = (y-0.2126*r-0.0722*b)/0.7152
+    return (255*np.stack([r, g, b], axis=2)).clip(0, 255).round()
+
+def blocks(image):
+    h, w, _ = image.shape
+    return image[:h//16*16].reshape(h//16, 16, w//16, 16, 3).mean(axis=(1, 3))
+
+feed = rgb('feed.yuv')
+for path in ['buffer.yuv', 'clip.yuv']:
+    print(path, abs(blocks(rgb(path))-blocks(feed)).mean())
+preview = sum(sample(feed, (np.arange(1280)+x)*1920/1280-0.5, (np.arange(800)+y)*1080/800-0.5)
+              for x in (0.25, 0.75) for y in (0.25, 0.75))/4
+for path in ['old.rgb', 'preview.rgb']:
+    actual = np.fromfile(path, 'u1').reshape(800, 1280, 3)
+    print(path, abs(blocks(actual)-blocks(preview.round())).mean())
+PY
+```
+
+The card check is still open on both platforms. Hold the source still,
+take a snapshot in an uncompressed mode and save the same picture
+through Live rewind.
+Keep the pinned `buffer.mp4` before leaving review. Probe it and the
+export as above, and compare the preview and decoded clip with the
+snapshot at matching sizes. Check the live window alongside the preview.
+The bars do not exercise the card, hardware encoder or display.
