@@ -352,7 +352,7 @@ picture.
                      the card's compressed modes on Windows
     src/video.rs     GPU upload, colour conversion, presentation, stills
     src/shaders/     convert.wgsl (YUV to RGB), present.wgsl (scale and effects)
-    src/audio.rs     low-latency passthrough
+    src/audio.rs     low-latency passthrough and clip playback during Live rewind
     src/encoder.rs   the Mac's hardware encoder, and the copying of its output to the files
     src/record/      recording: mod.rs (codec, bitrate, where pauses cut, microphone mix),
                      macos.rs (AVAssetWriter, the replay buffer's writers), windows/ (mod.rs
@@ -368,6 +368,8 @@ picture.
                      shortcuts_panel.rs, menu/ (the menu bar), displays/ (the fullscreen
                      display), test_script.rs (what a test run's flags ask for, and
                      when), test_hook.rs (carries it out)
+    src/app/rewind/mod.rs    Live rewind controls, timeline and clip selection
+    src/app/rewind/media.rs  FFmpeg helper, picture and sound decoding, clip export
     src/power/       keeps the display awake while live
     src/folder/      the system folder chooser
     src/updates/     the check for a newer version
