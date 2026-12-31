@@ -222,7 +222,13 @@ impl App {
                 panel_frame(alpha).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        let gear = tool(ui, icon::GEAR_SIX, Tip::new("Settings", &[","]), self.settings_open, TEAL);
+                        let gear = tool(
+                            ui,
+                            icon::GEAR_SIX,
+                            Tip::new("Settings", &[","]).unless(self.settings_open),
+                            self.settings_open,
+                            TEAL,
+                        );
                         // The notice itself is in Settings.
                         if matches!(self.update_status(), Some(crate::updates::Status::Available(_))) {
                             ui.painter().circle_filled(gear.rect.right_top() + vec2(-9.0, 9.0), 3.5, TEAL);
@@ -230,29 +236,30 @@ impl App {
                         if gear.clicked() {
                             self.toggle_settings();
                         }
-                        ui.add_enabled_ui(live, |ui| {
-                            let on = self.settings.audio_on;
-                            let glyph = if on { icon::SPEAKER_HIGH } else { icon::SPEAKER_SLASH };
-                            let resp = tool(
-                                ui,
-                                glyph,
-                                Tip::new("Volume", &["A"])
-                                    .more(&[(icon::ARROW_UP, "Louder"), (icon::ARROW_DOWN, "Quieter")]),
-                                on,
-                                TEAL,
+                        // Open to use without a picture too: a microphone is best checked before the game.
+                        let on = self.settings.audio_on;
+                        let glyph = if on { icon::SPEAKER_HIGH } else { icon::SPEAKER_SLASH };
+                        let mut tip = Tip::new("Volume", &["V"]).unless(self.mixer_open);
+                        let mute = if on { "Mute" } else { "Unmute" };
+                        let keys = [("A", mute), (icon::ARROW_UP, "Louder"), (icon::ARROW_DOWN, "Quieter")];
+                        if live {
+                            tip = tip.more(&keys);
+                        }
+                        let resp = tool(ui, glyph, tip, self.mixer_open || (on && live), TEAL);
+                        self.mixer_x = resp.rect.center().x;
+                        if on && live {
+                            // Thin level meter under the icon: proof that sound is arriving.
+                            let r = resp.rect;
+                            let track = Rect::from_min_size(
+                                egui::pos2(r.left() + 8.0, r.bottom() - 5.0),
+                                vec2(r.width() - 16.0, 2.0),
                             );
-                            if on && live {
-                                // Thin level meter under the icon: proof that sound is arriving.
-                                let r = resp.rect;
-                                let track = Rect::from_min_size(
-                                    egui::pos2(r.left() + 8.0, r.bottom() - 5.0),
-                                    vec2(r.width() - 16.0, 2.0),
-                                );
-                                level_bar(ui.painter(), track, self.level);
-                            }
-                            if resp.clicked() {
-                                self.settings.audio_on = !on;
-                            }
+                            level_bar(ui.painter(), track, self.level);
+                        }
+                        if resp.clicked() {
+                            self.toggle_mixer();
+                        }
+                        ui.add_enabled_ui(live, |ui| {
                             if tool(
                                 ui,
                                 icon::FLIP_HORIZONTAL,
@@ -364,7 +371,7 @@ impl App {
     /// way for the settings panel. Leaving it alone keeps the check off.
     pub(super) fn update_question(&mut self, ctx: &egui::Context, alpha: f32) {
         let can_update = self.updater.is_some() || self.test_ask;
-        if !can_update || self.settings_open || !self.settings.ask_about_updates() {
+        if !can_update || self.settings_open || self.mixer_open || !self.settings.ask_about_updates() {
             return;
         }
         let mut answer = None;

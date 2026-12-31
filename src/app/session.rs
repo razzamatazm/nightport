@@ -63,7 +63,7 @@ impl App {
 
     /// Open or close the microphone: for the replay buffer, which mixes it
     /// in for as long as it runs, or else for the level meter in the
-    /// settings panel. A recording that mixes the microphone in holds it
+    /// mixer and the settings panel. A recording that mixes the microphone in holds it
     /// open whatever else happens, until the file has its last sound.
     fn sync_mic(&mut self) {
         let recording = self.recorder.elapsed().is_some();
@@ -75,9 +75,7 @@ impl App {
         // The buffer takes the microphone up between recordings, not part
         // way through one that began without it.
         let for_replay = self
-            .settings
-            .mic_device
-            .clone()
+            .mic_id()
             .filter(|_| self.replay_set.as_ref().is_some_and(|replay| replay.with_audio))
             .filter(|_| self.replay_has_mic || !recording);
         if let Some(id) = for_replay {
@@ -113,8 +111,8 @@ impl App {
             self.mic = None;
             self.mic_for = None;
         }
-        let metered = self.settings_open && self.mic_permission() == Permission::Granted;
-        let wanted = self.settings.mic_device.clone().filter(|_| metered);
+        let metered = (self.settings_open || self.mixer_open) && self.mic_permission() == Permission::Granted;
+        let wanted = self.mic_id().filter(|_| metered);
         if wanted == self.mic_for {
             return;
         }
@@ -165,6 +163,21 @@ impl App {
         // Only a capture card's own sound is followed. A webcam picked as
         // the picture would otherwise bring its microphone with it.
         self.devices.audio.input_of(self.main_device().filter(|d| d.is_card())?)
+    }
+
+    /// The microphone of the inset's camera.
+    pub(super) fn webcam_mic(&self) -> Option<&AudioDevice> {
+        self.devices.audio.mic_of(self.pip_device()?)
+    }
+
+    /// Id of the microphone to open. `None` when it is off, or is the
+    /// webcam's and there is none.
+    pub(super) fn mic_id(&self) -> Option<String> {
+        let chosen = self.settings.mic_device.as_ref()?;
+        if chosen == settings::WEBCAM_MIC {
+            return self.webcam_mic().map(|d| d.id.clone());
+        }
+        Some(chosen.clone())
     }
 
     pub(super) fn desired_main(&self) -> Option<StartRequest> {
@@ -285,7 +298,8 @@ impl App {
         self.sync_mic();
         self.recorder.set_levels(self.settings.levels);
         self.recorder.set_inset(self.inset_spec());
-        self.mic_gain.store(self.settings.mic_gain.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        let mic_gain = if self.settings.mic_on { self.settings.mic_gain } else { 0.0 };
+        self.mic_gain.store(mic_gain.to_bits(), std::sync::atomic::Ordering::Relaxed);
         if let Some(reason) = self.recorder.take_failure() {
             self.notify(format!("Recording stopped: {reason}"), None, true);
         }

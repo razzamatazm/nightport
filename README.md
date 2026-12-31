@@ -23,13 +23,14 @@ press `Enter` to start capture or `,` to pick your card in Settings.
 | --- | --- |
 | `Enter` | Start or stop live capture |
 | `F` or double-click | Toggle full screen |
-| `Esc` | Close Settings or leave full screen |
+| `Esc` | Close Settings or the mixer, or leave full screen |
 | `,` | Open or close Settings |
 | `R` or `Space` | Start or stop recording |
 | `K` | Pause or resume recording while the game stays live |
 | `S` | Take a screenshot |
 | `B` | Save the entire instant replay |
 | `1` / `2` / `3` / `4` | Save the last 15 / 30 / 60 / 120 seconds |
+| `V` | Open or close the mixer: game volume and microphone level |
 | `A` | Mute or unmute game audio |
 | `↑` / `↓` | Raise or lower the volume |
 | `P` | Show or hide your webcam inset |

@@ -21,6 +21,7 @@ use tip::Tip;
 
 mod displays;
 mod menu;
+mod mixer;
 mod overlay;
 mod saving;
 mod session;
@@ -190,7 +191,7 @@ pub struct App {
     mic_gain: Arc<std::sync::atomic::AtomicU32>,
     /// Microphone access, cached like `permission`.
     mic_access: std::cell::Cell<(Permission, Instant)>,
-    /// Access was asked for from the settings panel; once is enough.
+    /// Access was asked for from the mixer or the settings panel; once is enough.
     mic_asked: bool,
     events_tx: Sender<Event>,
     events_rx: Receiver<Event>,
@@ -206,6 +207,9 @@ pub struct App {
     /// The window as the system sees it, for moving it between displays.
     place: Option<displays::WindowPlace>,
     settings_open: bool,
+    mixer_open: bool,
+    /// Middle of the toolbar's speaker, which the mixer opens over.
+    mixer_x: f32,
     fullscreen: bool,
     last_activity: Instant,
     render_delay_ms: f32,
@@ -323,6 +327,8 @@ impl App {
             test_ask: false,
             place: displays::WindowPlace::new(cc),
             settings_open: false,
+            mixer_open: false,
+            mixer_x: 0.0,
             fullscreen: false,
             last_activity: Instant::now(),
             render_delay_ms: 0.0,
@@ -440,6 +446,7 @@ impl App {
 
     fn toggle_settings(&mut self) {
         self.settings_open = !self.settings_open;
+        self.mixer_open = false;
     }
 
     fn toggle_stats(&mut self) {
@@ -600,7 +607,7 @@ impl App {
             Some(mic) => self.mic_level = mic.take_peak().max(self.mic_level * 0.85),
             None => self.mic_level = 0.0,
         }
-        if self.settings_open && self.mic.is_some() {
+        if (self.settings_open || self.mixer_open) && self.mic.is_some() {
             // Keeps the meter moving on the idle screen, where nothing else repaints.
             ctx.request_repaint_after(Duration::from_millis(33));
         }
@@ -633,10 +640,13 @@ impl App {
         if pressed(Key::Comma) {
             self.toggle_settings();
         }
+        if pressed(Key::V) {
+            self.toggle_mixer();
+        }
         let covered = egui::Popup::is_any_open(ctx) || ctx.memory(|m| m.top_modal_layer().is_some());
         if pressed(Key::Escape) && !covered {
-            if self.settings_open {
-                self.settings_open = false;
+            if self.settings_open || self.mixer_open {
+                (self.settings_open, self.mixer_open) = (false, false);
             } else if self.fullscreen {
                 self.toggle_fullscreen(ctx);
             }
@@ -723,6 +733,10 @@ impl eframe::App for App {
             self.toggle_fullscreen(&ctx);
         }
 
+        if stage.clicked() {
+            self.mixer_open = false;
+        }
+
         let state = self.main.state();
         let live = self.main_src.size().is_some() && self.main_active.is_some();
 
@@ -755,8 +769,11 @@ impl eframe::App for App {
             self.last_activity = Instant::now();
         }
         let idle_for = self.last_activity.elapsed();
-        let show =
-            !live || self.settings_open || egui::Popup::is_any_open(&ctx) || idle_for < Duration::from_millis(2500);
+        let show = !live
+            || self.settings_open
+            || self.mixer_open
+            || egui::Popup::is_any_open(&ctx)
+            || idle_for < Duration::from_millis(2500);
         let alpha = ctx.animate_bool_with_time(egui::Id::unique("chrome"), show, 0.18);
         if live && show {
             ctx.request_repaint_after(Duration::from_millis(2600).saturating_sub(idle_for));
@@ -774,6 +791,9 @@ impl eframe::App for App {
         }
         if self.settings_open {
             self.settings_window(&ctx);
+        }
+        if self.mixer_open {
+            self.mixer(&ctx);
         }
         self.toast_ui(&ctx);
         #[cfg(windows)]

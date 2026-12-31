@@ -5,8 +5,7 @@ use egui::{vec2, Align2, FontId, RichText, Sense};
 use std::path::{Path, PathBuf};
 
 use super::{fps_label, level_bar, panel_frame, App, Folder, CORAL, FG, MAX_INSET_ZOOM, MUTED, PANEL_2, TEAL};
-use crate::audio::meter_position;
-use crate::capture::{self, Permission};
+use crate::audio::{meter_position, AudioDevice};
 use crate::settings::{self, Aspect, Codec, InsetShape, LevelsMode, Quality};
 use crate::updates::{self, Status};
 use crate::video::Scaling;
@@ -22,20 +21,8 @@ impl App {
         let update = self.update_status();
         let (mut check_update, mut get_update) = (false, false);
         // What the meter row under the microphone picker has to say.
-        let mic_access = self.mic_permission();
-        if self.settings.mic_device.is_some() && mic_access == Permission::NotDetermined && !self.mic_asked {
-            self.mic_asked = true;
-            self.ask_for_audio();
-        }
-        let mic_note = match mic_access {
-            Permission::Denied => Some(format!(
-                "Microphone access is off. Allow {} under\n{}.",
-                capture::ACCESS_NAME,
-                capture::MICROPHONE_SETTINGS
-            )),
-            Permission::NotDetermined => Some("Waiting for microphone access.".to_string()),
-            Permission::Granted => self.mic_error.clone(),
-        };
+        let mic_note = self.mic_problem();
+        let webcam_mic = self.webcam_mic().map(|d| d.name.clone());
         let mic_level = meter_position(self.mic_level);
         // What the replay buffer costs in memory at the mode in use.
         let replay_size = {
@@ -203,20 +190,12 @@ impl App {
                 });
 
                 row(ui, "Microphone", |ui| {
-                    let current = match &s.mic_device {
-                        None => "Off".to_string(),
-                        Some(id) => audio.inputs.iter().find(|d| &d.id == id).map(|d| d.name.clone()).unwrap_or("Disconnected".into()),
-                    };
-                    combo(ui, "mic", &current, |ui| {
-                        ui.selectable_value(&mut s.mic_device, None, "Off");
-                        for d in &audio.inputs {
-                            ui.selectable_value(&mut s.mic_device, Some(d.id.clone()), &d.name);
-                        }
-                    });
+                    mic_picker(ui, "mic", 260.0, &mut s.mic_device, &audio.inputs, webcam_mic.as_deref());
                 });
                 if s.mic_device.is_some() {
                     row(ui, "", |ui| match &mic_note {
                         Some(note) => drop(ui.label(RichText::new(note).size(11.5).color(CORAL))),
+                        None if !s.mic_on => drop(ui.label(RichText::new("Muted in the mixer (V).").size(11.5).color(CORAL))),
                         None => {
                             // The level after the gain below, as a recording would get it.
                             let (track, _) = ui.allocate_exact_size(vec2(260.0, 6.0), Sense::hover());
@@ -455,6 +434,33 @@ fn row(ui: &mut egui::Ui, label: &str, content: impl FnOnce(&mut egui::Ui)) {
         let (rect, _) = ui.allocate_exact_size(vec2(96.0, 22.0), Sense::hover());
         ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, label, FontId::proportional(13.0), FG);
         content(ui);
+    });
+}
+
+/// Choice of microphone. The webcam's own is offered when it has one, and
+/// follows the inset to another camera. `webcam` is that microphone's name.
+pub(super) fn mic_picker(
+    ui: &mut egui::Ui,
+    id: &str,
+    width: f32,
+    chosen: &mut Option<String>,
+    inputs: &[AudioDevice],
+    webcam: Option<&str>,
+) {
+    let follow = webcam.map_or("Webcam's mic".to_string(), |name| format!("Webcam's mic ({name})"));
+    let current = match chosen.as_deref() {
+        None => "No mic".to_string(),
+        Some(settings::WEBCAM_MIC) => follow.clone(),
+        Some(id) => inputs.iter().find(|d| d.id == id).map_or("Disconnected".into(), |d| d.name.clone()),
+    };
+    egui::ComboBox::from_id_salt(id).selected_text(current).width(width).truncate().show_ui(ui, |ui| {
+        ui.selectable_value(chosen, None, "No mic");
+        if webcam.is_some() || chosen.as_deref() == Some(settings::WEBCAM_MIC) {
+            ui.selectable_value(chosen, Some(settings::WEBCAM_MIC.to_string()), follow);
+        }
+        for d in inputs {
+            ui.selectable_value(chosen, Some(d.id.clone()), &d.name);
+        }
     });
 }
 

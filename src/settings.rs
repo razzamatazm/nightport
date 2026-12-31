@@ -141,6 +141,9 @@ impl InsetShape {
     }
 }
 
+/// `Settings::mic_device` for the microphone of whichever camera the inset uses.
+pub const WEBCAM_MIC: &str = "webcam";
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -161,9 +164,11 @@ pub struct Settings {
     pub audio_output: Option<String>,
     pub audio_on: bool,
     pub volume: f32,
-    /// Microphone mixed into recordings. `None` is off.
+    /// Microphone mixed into recordings. `None` is off, `WEBCAM_MIC` the inset camera's own.
     pub mic_device: Option<String>,
     pub mic_gain: f32,
+    /// Off mutes the microphone and leaves its level where it was.
+    pub mic_on: bool,
     pub codec: Codec,
     pub quality: Quality,
     /// Instant replay: keep the last `replay_seconds` of the session
@@ -228,6 +233,7 @@ impl Default for Settings {
             volume: 1.0,
             mic_device: None,
             mic_gain: 1.0,
+            mic_on: true,
             codec: Codec::Auto,
             quality: Quality::Standard,
             replay_on: false,

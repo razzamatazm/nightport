@@ -15,11 +15,25 @@ pub(super) struct Tip<'a> {
     note: Option<&'a str>,
     /// Or as further keys, each with what it does.
     more: &'a [(&'a str, &'a str)],
+    /// Second line on a greyed-out icon: what it waits for.
+    disabled: &'a str,
+    hidden: bool,
 }
 
 impl<'a> Tip<'a> {
     pub fn new(name: &'a str, keys: &'a [&'a str]) -> Self {
-        Self { name, keys, note: None, more: &[] }
+        Self { name, keys, note: None, more: &[], disabled: "Needs a live picture", hidden: false }
+    }
+
+    pub fn disabled(mut self, disabled: &'a str) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// No tooltip while the panel it would cover is open.
+    pub fn unless(mut self, hidden: bool) -> Self {
+        self.hidden = hidden;
+        self
     }
 
     pub fn note(mut self, note: &'a str) -> Self {
@@ -35,6 +49,9 @@ impl<'a> Tip<'a> {
     /// Shows the tooltip while the pointer rests on `resp`. `opacity` is that
     /// of the bar the icon sits in, so the two fade out together.
     pub fn show(&self, resp: &egui::Response, opacity: f32) {
+        if self.hidden {
+            return;
+        }
         let enabled = resp.enabled();
         // A greyed-out icon is faded further than its bar. Its tooltip is not.
         let faded = if enabled { 1.0 } else { resp.ctx.global_style().visuals.disabled_alpha() };
@@ -55,7 +72,7 @@ impl<'a> Tip<'a> {
                         keycap(ui, key);
                     }
                 });
-                let note = if enabled { self.note } else { Some("Needs a live picture") };
+                let note = if enabled { self.note } else { Some(self.disabled) };
                 if let Some(note) = note {
                     ui.label(RichText::new(note).size(11.5).color(MUTED));
                 } else if !self.more.is_empty() {

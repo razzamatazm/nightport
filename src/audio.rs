@@ -44,6 +44,24 @@ impl AudioDevices {
         // A card can have a line input too, so the name still counts among its own.
         named(&together, &video.name).or_else(|| together.first().copied()).or_else(|| named(&unknown, &video.name))
     }
+
+    /// The microphone that belongs to a webcam. On a Mac the built-in camera's
+    /// is the built-in microphone, which shares nothing with it but the case.
+    pub fn mic_of(&self, webcam: &VideoDevice) -> Option<&AudioDevice> {
+        let maker_of = maker(&webcam.name);
+        let mut unknown = self.inputs.iter().filter(|d| d.unit.is_none() || webcam.unit.is_none());
+        let built_in = webcam.name.starts_with("FaceTime");
+        self.input_of(webcam)
+            .or_else(|| unknown.find(|d| !maker_of.is_empty() && maker(&d.name) == maker_of))
+            .or_else(|| self.inputs.iter().find(|d| built_in && d.id == "BuiltInMicrophoneDevice"))
+    }
+}
+
+/// A name without the words that only say which half of a device it is, so
+/// that "Camo Camera" and "Camo Microphone" come out the same.
+fn maker(name: &str) -> String {
+    let part = |w: &&str| !["camera", "webcam", "cam", "microphone", "mic", "audio"].contains(w);
+    name.to_lowercase().split_whitespace().filter(part).collect::<Vec<_>>().join(" ")
 }
 
 /// The input called `name`, or whose name holds it or is held in it.
@@ -767,5 +785,27 @@ mod tests {
         assert_eq!(sound_of("ShadowCast 3", None, inputs()).unwrap(), "HD (ShadowCast 3)");
         assert_eq!(sound_of("ShadowCast 3", Some("card"), inputs()).unwrap(), "HD (ShadowCast 3)");
         assert_eq!(sound_of("USB Video", None, inputs()), None);
+    }
+
+    #[test]
+    fn a_webcam_has_its_own_microphone() {
+        let mut inputs = vec![
+            input("BlackHole 2ch", None),
+            input("MacBook Pro Microphone", None),
+            input("Camo Microphone", None),
+            input("USB Audio", Some("headset")),
+        ];
+        inputs[1].id = "BuiltInMicrophoneDevice".into();
+        let devices = AudioDevices { inputs, ..Default::default() };
+        let mic = |name: &str, unit: Option<&str>| {
+            let webcam =
+                VideoDevice { id: "v".into(), name: name.into(), unit: unit.map(String::from), modes: Vec::new() };
+            devices.mic_of(&webcam).map(|d| d.name.clone())
+        };
+        assert_eq!(mic("Camo Camera", None).unwrap(), "Camo Microphone");
+        assert_eq!(mic("FaceTime HD Camera", None).unwrap(), "MacBook Pro Microphone");
+        assert_eq!(mic("Webcam", None), None);
+        // Known to be another device's, whatever the names say.
+        assert_eq!(mic("USB Camera", Some("webcam")), None);
     }
 }

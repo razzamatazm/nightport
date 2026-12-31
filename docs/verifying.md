@@ -48,6 +48,7 @@ printed as `saved PATH`, and each notice the window shows as `notice: TEXT`.
 | `--replay-save AT[:LAST][,...]` | Save a replay AT seconds into the run, through the same call as the keys, the toolbar button and the menu: the last LAST seconds (as the 1 to 4 keys), or the whole buffer when LAST is left out (as B). The run lengthens to fit, and with `--rec` the recording sits at the end of it. |
 | `--rec-dir PATH`, `--shot-dir PATH` | The two folder settings. Ignored, as in any test run, unless `--use-folders` is given. |
 | `--use-folders` | Let the folder settings take effect, to test them. The test directory then stands in for the default folders, so a fallback still lands in scratch space. Only pass scratch paths. |
+| `--mixer` | Mixer open. With `--idle` and `--mic NAME` it meters the microphone. |
 | `--settings`, `--stats`, `--idle` | Settings panel open, stats overlay on, do not start capture. |
 | `--settings-scroll N` | Scroll the settings panel down N points, to see its lower sections. |
 | `--update-found VERSION` | Show the notice of a newer version. Test runs never look for one. |

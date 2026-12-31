@@ -69,6 +69,7 @@ impl App {
             self.settings = crate::settings::Settings::default();
         }
         self.settings_open = has("--settings");
+        self.mixer_open = has("--mixer");
         self.test_scroll = crate::selftest::arg("--settings-scroll").and_then(|n| n.parse().ok());
         self.test_update = crate::selftest::arg("--update-found");
         self.test_ask = has("--update-ask");
@@ -161,7 +162,7 @@ impl App {
         // should close the microphone with it.
         self.test_mic_peak = self.test_mic_peak.max(self.mic_level);
         if has("--settings-close") && left < Duration::from_millis(1000) {
-            self.settings_open = false;
+            (self.settings_open, self.mixer_open) = (false, false);
         }
 
         if std::env::args().any(|a| a == "--rec") {

@@ -103,7 +103,11 @@ impl App {
             let fps = req.map(|r| r.fps).unwrap_or(60.0);
             let mut source = None;
             let mut problem = None;
-            if let Some(id) = self.settings.mic_device.clone() {
+            let mic = self.mic_id();
+            if mic.is_none() && self.settings.mic_device.is_some() {
+                problem = Some("the webcam has none".to_string());
+            }
+            if let Some(id) = mic {
                 if !with_audio {
                     problem = Some("the capture device has no sound to mix it into".to_string());
                 } else if self.replay_has_mic && self.mic_for.as_ref() == Some(&id) && self.mic.is_some() {
@@ -113,7 +117,7 @@ impl App {
                 } else {
                     match audio::open_mic(&id, self.mic_gain.clone()) {
                         Ok((mic, s)) => {
-                            // Replaces the one the settings panel's meter may have open.
+                            // Replaces the one a level meter may have open.
                             self.mic = Some(mic);
                             self.mic_for = Some(id);
                             self.mic_error = None;

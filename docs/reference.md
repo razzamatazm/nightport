@@ -94,10 +94,14 @@ for [winget](https://github.com/microsoft/winget-pkgs) in `target/winget`.
   video bitrate: Standard (15 Mbps at 1080p60, 40 Mbps at 4K60), High at 1.5
   times that, Compact at 0.6 times. The webcam inset is drawn into the
   recording where it sits on screen, and a microphone can be mixed over the
-  game sound (Settings, Audio, Microphone). While the settings panel is open
-  a meter under the picker shows the microphone's level after its gain, so
+  game sound (the mixer, or Settings, Audio, Microphone). "Webcam's mic"
+  is the microphone of whichever camera the inset uses, and stays in use
+  with the inset hidden. While the mixer or the settings panel is open
+  a meter shows the microphone's level after its gain, so
   a silent one is caught before recording; the microphone is closed again
-  when the panel closes. Effects, picture adjustments and mirror are not
+  when the panel closes. The mixer's game fader and mute act on the
+  speakers alone, and its mic fader and mute on recordings and replays
+  alone, also while one is running. Effects, picture adjustments and mirror are not
   baked into recordings. Screenshots include everything.
 - A recording can be paused and resumed (K, or the button beside Record).
   Only the file waits: the picture and the sound stay live. The paused
@@ -302,7 +306,7 @@ where a clip's sound goes against its picture.
     src/inset/       the webcam inset as drawn into recordings
     src/app/         the UI: mod.rs (window, frame loop, hotkeys), session.rs (devices and
                      engines), saving.rs (screenshots, recordings), overlay.rs (bars, inset,
-                     stats), settings_panel.rs, menu/ (the menu bar), displays/ (the
+                     stats), tip.rs (tooltips), mixer.rs, settings_panel.rs, menu/ (the menu bar), displays/ (the
                      fullscreen display), test_hook.rs
     src/power/       keeps the display awake while live
     src/folder/      the system folder chooser
