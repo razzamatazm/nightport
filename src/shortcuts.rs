@@ -152,8 +152,13 @@ impl Action {
     ///
     /// Where they differ, it is meant:
     /// - Record while the last file is being saved, and saving a replay while
-    ///   the buffer is off, are greyed in the menus. The keys and the toolbar
-    ///   answer with a notice. See `Available::Explains`.
+    ///   the buffer is off, are greyed in the menus. The keys answer with a
+    ///   notice, and so does the toolbar's Record. See `Available::Explains`.
+    ///   On the Mac a chord with Cmd belongs to the menu, so while its item
+    ///   is greyed it does nothing.
+    /// - A screenshot before the first picture, and a replay while the last
+    ///   one is being saved, count as available everywhere, though all they
+    ///   do is say why not: both waits are over in a moment.
     /// - The toolbar leaves out Pause unless something is being recorded and
     ///   the replay button while the buffer is off, to stay short. A menu
     ///   keeps its items in place and greys them.
