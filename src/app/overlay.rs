@@ -228,7 +228,28 @@ impl App {
             });
     }
 
+    /// One of the dock's buttons: lit or greyed as its action stands, which a
+    /// click runs.
+    fn dock_button(
+        &mut self,
+        ui: &mut egui::Ui,
+        app: &AppState,
+        action: Action,
+        glyph: &str,
+        tint: Color32,
+        tip: Tip,
+    ) -> egui::Response {
+        let now = action.now(app);
+        let enabled = now.available != Available::No;
+        let resp = ui.add_enabled_ui(enabled, |ui| tool(ui, glyph, tip, now.on, tint)).inner;
+        if resp.clicked() {
+            self.run(action, ui.ctx());
+        }
+        resp
+    }
+
     pub(super) fn dock(&mut self, ctx: &egui::Context, live: bool, alpha: f32) {
+        let app = self.action_state();
         egui::Area::new(egui::Id::unique("dock"))
             .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -16.0))
             .order(egui::Order::Foreground)
@@ -237,33 +258,22 @@ impl App {
                 panel_frame(alpha).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        let gear = tool(
-                            ui,
-                            icon::GEAR_SIX,
-                            self.tip("Settings", Action::Settings).unless(self.settings_open),
-                            self.settings_open,
-                            TEAL,
-                        );
+                        let tip = self.tip(Action::Settings, &app).unless(app.settings_open);
+                        let gear = self.dock_button(ui, &app, Action::Settings, icon::GEAR_SIX, TEAL, tip);
                         // The notice itself is in Settings.
                         if matches!(self.update_status(), Some(crate::updates::Status::Available(_))) {
                             ui.painter().circle_filled(gear.rect.right_top() + vec2(-9.0, 9.0), 3.5, TEAL);
                         }
-                        if gear.clicked() {
-                            self.toggle_settings();
-                        }
                         // Open to use without a picture too: a microphone is best checked before the game.
-                        let on = self.settings.audio_on;
-                        let glyph = if on { icon::SPEAKER_HIGH } else { icon::SPEAKER_SLASH };
-                        let mut tip = self.tip("Volume", Action::Mixer).unless(self.mixer_open);
-                        let mute = if on { "Mute" } else { "Unmute" };
-                        let keys =
-                            [(Action::Mute, mute), (Action::VolumeUp, "Louder"), (Action::VolumeDown, "Quieter")];
-                        if live {
-                            tip = tip.more(self.tip_keys(&keys));
-                        }
-                        let resp = tool(ui, glyph, tip, self.mixer_open || (on && live), TEAL);
+                        let heard = live && !app.muted;
+                        let glyph = if app.muted { icon::SPEAKER_SLASH } else { icon::SPEAKER_HIGH };
+                        let sound = [Action::Mute, Action::VolumeUp, Action::VolumeDown].map(|a| (a, a.now(&app)));
+                        let usable = sound.iter().filter(|(_, now)| now.available == Available::Yes);
+                        let keys: Vec<_> = usable.map(|(action, now)| (*action, now.name)).collect();
+                        let tip = self.tip(Action::Mixer, &app).unless(app.mixer_open).more(self.tip_keys(&keys));
+                        let resp = tool(ui, glyph, tip, app.mixer_open || heard, TEAL);
                         self.mixer_x = resp.rect.center().x;
-                        if on && live {
+                        if heard {
                             // Thin level meter under the icon: proof that sound is arriving.
                             let r = resp.rect;
                             let track = Rect::from_min_size(
@@ -273,115 +283,48 @@ impl App {
                             level_bar(ui.painter(), track, self.level);
                         }
                         if resp.clicked() {
-                            self.toggle_mixer();
+                            self.run(Action::Mixer, ctx);
                         }
-                        ui.add_enabled_ui(live, |ui| {
-                            if tool(
-                                ui,
-                                icon::FLIP_HORIZONTAL,
-                                self.tip("Mirror", Action::Mirror).note("Flip image horizontally"),
-                                self.settings.mirror,
-                                TEAL,
-                            )
-                            .clicked()
-                            {
-                                self.settings.mirror = !self.settings.mirror;
-                            }
-                            if tool(
-                                ui,
-                                icon::SPARKLE,
-                                self.tip("Sharpen", Action::Sharpen),
-                                self.settings.effect == Effect::Sharpen,
-                                TEAL,
-                            )
-                            .clicked()
-                            {
-                                self.set_effect(Effect::Sharpen);
-                            }
-                            if tool(
-                                ui,
-                                icon::TELEVISION_SIMPLE,
-                                self.tip("CRT Filter", Action::Crt),
-                                self.settings.effect == Effect::Crt,
-                                TEAL,
-                            )
-                            .clicked()
-                            {
-                                self.set_effect(Effect::Crt);
-                            }
-                            ui.add_space(6.0);
-                            if tool(ui, icon::CAMERA, self.tip("Screenshot", Action::Screenshot), false, TEAL).clicked()
-                            {
-                                self.take_screenshot(ctx);
-                            }
-                            let recording = self.recorder.elapsed().is_some();
-                            let (glyph, name) = if recording {
-                                (icon::STOP_CIRCLE, "Stop recording")
-                            } else {
-                                (icon::RECORD, "Record")
-                            };
-                            if tool(ui, glyph, self.tip(name, Action::Record), recording, CORAL).clicked() {
-                                self.toggle_recording(ctx);
-                            }
-                            if self.settings.replay_on {
-                                let tip = self.tip("Save replay", Action::SaveReplay(None)).more(self.tip_keys(&[
-                                    (Action::SaveReplay(Some(15)), "Last 15 s"),
-                                    (Action::SaveReplay(Some(30)), "30 s"),
-                                    (Action::SaveReplay(Some(60)), "60 s"),
-                                    (Action::SaveReplay(Some(120)), "120 s"),
-                                ]));
-                                let saving = self.recorder.replay_saving();
-                                if tool(ui, icon::CLOCK_COUNTER_CLOCKWISE, tip, saving, TEAL).clicked() {
-                                    self.save_replay(None, ctx);
-                                }
-                            }
-                            if recording {
-                                let paused = self.recorder.paused();
-                                let (glyph, name) = if paused {
-                                    (icon::PLAY, "Resume recording")
-                                } else {
-                                    (icon::PAUSE, "Pause recording")
-                                };
-                                if tool(ui, glyph, self.tip(name, Action::Pause), paused, CORAL).clicked() {
-                                    self.toggle_pause();
-                                }
-                            }
-                            ui.add_space(6.0);
-                            if tool(
-                                ui,
-                                icon::PICTURE_IN_PICTURE,
-                                self.tip("Webcam inset", Action::Inset),
-                                self.settings.pip_on,
-                                TEAL,
-                            )
-                            .clicked()
-                            {
-                                self.settings.pip_on = !self.settings.pip_on;
-                            }
-                            if tool(
-                                ui,
-                                icon::CHART_LINE,
-                                self.tip("Signal info", Action::Stats),
-                                self.settings.show_stats,
-                                TEAL,
-                            )
-                            .clicked()
-                            {
-                                self.toggle_stats();
-                            }
-                            let (glyph, name) = if self.fullscreen {
-                                (icon::CORNERS_IN, "Leave fullscreen")
-                            } else {
-                                (icon::CORNERS_OUT, "Fullscreen")
-                            };
-                            if tool(ui, glyph, self.tip(name, Action::Fullscreen), self.fullscreen, TEAL).clicked() {
-                                self.toggle_fullscreen(ctx);
-                            }
-                        });
-                        let tip = self.tip("Keyboard shortcuts", Action::Shortcuts);
-                        if tool(ui, icon::KEYBOARD, tip, self.shortcuts_open, TEAL).clicked() {
-                            self.toggle_shortcuts();
+
+                        let tip = self.tip(Action::Mirror, &app).note("Flip image horizontally");
+                        self.dock_button(ui, &app, Action::Mirror, icon::FLIP_HORIZONTAL, TEAL, tip);
+                        let tip = self.tip(Action::Sharpen, &app);
+                        self.dock_button(ui, &app, Action::Sharpen, icon::SPARKLE, TEAL, tip);
+                        let tip = self.tip(Action::Crt, &app);
+                        self.dock_button(ui, &app, Action::Crt, icon::TELEVISION_SIMPLE, TEAL, tip);
+                        ui.add_space(6.0);
+
+                        let tip = self.tip(Action::Screenshot, &app);
+                        self.dock_button(ui, &app, Action::Screenshot, icon::CAMERA, TEAL, tip);
+                        let glyph = if app.recording { icon::STOP_CIRCLE } else { icon::RECORD };
+                        let tip = self.tip(Action::Record, &app);
+                        self.dock_button(ui, &app, Action::Record, glyph, CORAL, tip);
+                        if app.replay_on {
+                            let tip = self.tip(Action::SaveReplay(None), &app).more(self.tip_keys(&[
+                                (Action::SaveReplay(Some(15)), "Last 15 s"),
+                                (Action::SaveReplay(Some(30)), "30 s"),
+                                (Action::SaveReplay(Some(60)), "60 s"),
+                                (Action::SaveReplay(Some(120)), "120 s"),
+                            ]));
+                            let glyph = icon::CLOCK_COUNTER_CLOCKWISE;
+                            self.dock_button(ui, &app, Action::SaveReplay(None), glyph, TEAL, tip);
                         }
+                        if app.recording {
+                            let glyph = if app.paused { icon::PLAY } else { icon::PAUSE };
+                            let tip = self.tip(Action::Pause, &app);
+                            self.dock_button(ui, &app, Action::Pause, glyph, CORAL, tip);
+                        }
+                        ui.add_space(6.0);
+
+                        let tip = self.tip(Action::Inset, &app);
+                        self.dock_button(ui, &app, Action::Inset, icon::PICTURE_IN_PICTURE, TEAL, tip);
+                        let tip = self.tip(Action::Stats, &app);
+                        self.dock_button(ui, &app, Action::Stats, icon::CHART_LINE, TEAL, tip);
+                        let glyph = if app.fullscreen { icon::CORNERS_IN } else { icon::CORNERS_OUT };
+                        let tip = self.tip(Action::Fullscreen, &app);
+                        self.dock_button(ui, &app, Action::Fullscreen, glyph, TEAL, tip);
+                        let tip = self.tip(Action::Shortcuts, &app);
+                        self.dock_button(ui, &app, Action::Shortcuts, icon::KEYBOARD, TEAL, tip);
                     });
                 });
             });

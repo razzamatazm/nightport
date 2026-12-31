@@ -10,7 +10,7 @@ use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuDelegate,
 
 use egui::Key;
 
-use super::{Command, State};
+use super::{look, Command, Look, State};
 use crate::app::displays;
 use crate::shortcuts::{Action, Chord, Shortcuts};
 use objc2_foundation::{ns_string, NSDictionary, NSNumber, NSString, NSUserDefaults};
@@ -186,15 +186,8 @@ pub struct MenuBar {
     target: Retained<Target>,
     rx: Receiver<Command>,
     updates: Retained<NSMenuItem>,
-    screenshot: Retained<NSMenuItem>,
-    record: Retained<NSMenuItem>,
-    pause: Retained<NSMenuItem>,
-    replay: Retained<NSMenuItem>,
-    fullscreen: Retained<NSMenuItem>,
     displays: Retained<NSMenu>,
-    stats: Retained<NSMenuItem>,
-    on_top: Retained<NSMenuItem>,
-    /// Every item that can have a shortcut.
+    /// Every item that stands for an action, all of which can have a shortcut.
     keyed: Vec<(Action, Retained<NSMenuItem>)>,
     shown: Option<State>,
 }
@@ -260,12 +253,10 @@ impl MenuBar {
             menu.addItem(&item);
             item
         };
-        // One that can have a shortcut, which `sync` gives it.
+        // One for an action. `sync` gives it its title and its shortcut.
         let mut keyed = Vec::new();
-        let mut doing = |menu: &NSMenu, action: Action, title: &str| {
-            let item = own(menu, Command::Do(action), title, "");
-            keyed.push((action, item.clone()));
-            item
+        let mut doing = |menu: &NSMenu, action: Action| {
+            keyed.push((action, own(menu, Command::Do(action), "", "")));
         };
         // A standard item: sent up the responder chain to the window or the application.
         let standard = |menu: &NSMenu, title: &str, action: Sel, key: &str, mods: NSEventModifierFlags| {
@@ -279,7 +270,7 @@ impl MenuBar {
         standard(&app_menu, &format!("About {APP_NAME}"), sel!(orderFrontStandardAboutPanel:), "", CMD);
         let updates = own(&app_menu, Command::CheckForUpdates, "Check for Updates…", "");
         separator(mtm, &app_menu);
-        doing(&app_menu, Action::Settings, "Settings…");
+        doing(&app_menu, Action::Settings);
         separator(mtm, &app_menu);
         standard(&app_menu, &format!("Hide {APP_NAME}"), sel!(hide:), "h", CMD);
         standard(&app_menu, "Hide Others", sel!(hideOtherApplications:), "h", CMD | NSEventModifierFlags::Option);
@@ -291,17 +282,17 @@ impl MenuBar {
 
         let file = menu(mtm, &bar, "File");
         file.setAutoenablesItems(false);
-        let screenshot = doing(&file, Action::Screenshot, "Take Screenshot");
-        let record = doing(&file, Action::Record, "Start Recording");
-        let pause = doing(&file, Action::Pause, "Pause Recording");
-        let replay = doing(&file, Action::SaveReplay(None), "Save Replay");
-        doing(&file, Action::ShowRecordings, "Show Recordings in Finder");
+        doing(&file, Action::Screenshot);
+        doing(&file, Action::Record);
+        doing(&file, Action::Pause);
+        doing(&file, Action::SaveReplay(None));
+        doing(&file, Action::ShowRecordings);
         separator(mtm, &file);
         standard(&file, "Close Window", sel!(performClose:), "w", CMD);
 
         let view = menu(mtm, &bar, "View");
         view.setAutoenablesItems(false);
-        let fullscreen = doing(&view, Action::Fullscreen, "Enter Full Screen");
+        doing(&view, Action::Fullscreen);
         let displays = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("Full Screen On"));
         displays.setAutoenablesItems(false);
         displays.setDelegate(Some(ProtocolObject::from_ref(&*target)));
@@ -309,15 +300,15 @@ impl MenuBar {
         holder.setSubmenu(Some(&displays));
         view.addItem(&holder);
         separator(mtm, &view);
-        let stats = doing(&view, Action::Stats, "Stats Overlay");
-        let on_top = doing(&view, Action::AlwaysOnTop, "Always on Top");
+        doing(&view, Action::Stats);
+        doing(&view, Action::AlwaysOnTop);
 
         let window = menu(mtm, &bar, "Window");
         standard(&window, "Minimize", sel!(performMiniaturize:), "m", CMD);
         standard(&window, "Zoom", sel!(performZoom:), "", CMD);
 
         let help = menu(mtm, &bar, "Help");
-        doing(&help, Action::Shortcuts, "Keyboard Shortcuts");
+        doing(&help, Action::Shortcuts);
 
         // The system adds its own "Enter Full Screen" to a View menu unless
         // told not to. Ours goes to the chosen display; that one would not.
@@ -334,21 +325,7 @@ impl MenuBar {
         app.setWindowsMenu(Some(&window));
         app.setHelpMenu(Some(&help));
 
-        let mut this = Self {
-            target,
-            rx,
-            updates,
-            screenshot,
-            record,
-            pause,
-            replay,
-            fullscreen,
-            displays,
-            stats,
-            on_top,
-            keyed,
-            shown: None,
-        };
+        let mut this = Self { target, rx, updates, displays, keyed, shown: None };
         this.sync(&State::default());
         this
     }
@@ -364,25 +341,12 @@ impl MenuBar {
             return;
         }
         self.updates.setHidden(!state.can_update);
-        self.screenshot.setEnabled(state.session);
-        self.record.setEnabled(state.can_record);
-        self.record.setTitle(if state.recording {
-            ns_string!("Stop Recording")
-        } else {
-            ns_string!("Start Recording")
-        });
-        self.pause.setEnabled(state.recording);
-        self.pause.setTitle(if state.paused { ns_string!("Resume Recording") } else { ns_string!("Pause Recording") });
-        self.replay.setEnabled(state.can_replay);
-        self.fullscreen.setTitle(if state.fullscreen {
-            ns_string!("Exit Full Screen")
-        } else {
-            ns_string!("Enter Full Screen")
-        });
         self.target.ivars().chosen_display.replace(state.fullscreen_display.clone());
-        check(&self.stats, state.stats);
-        check(&self.on_top, state.always_on_top);
         for (action, item) in &self.keyed {
+            let Look { title, enabled, checked } = look(*action, &state.app);
+            item.setTitle(&NSString::from_str(&title));
+            item.setEnabled(enabled);
+            check(item, checked);
             // The menu gets a key before the window does, so while the
             // panel waits for one no item has any.
             let chord = if state.listening { None } else { menu_chord(&state.shortcuts, *action) };
@@ -406,7 +370,7 @@ impl MenuBar {
         out
     }
 
-    /// Choose an item as a click would, by path ("View>Stats Overlay"; the
+    /// Choose an item as a click would, by path ("View>Stats"; the
     /// application menu is "App"). For `--menu-click`.
     pub fn click(&self, path: &str) -> Result<(), String> {
         let bar = NSApplication::sharedApplication(self.mtm()).mainMenu().ok_or("no menu bar")?;

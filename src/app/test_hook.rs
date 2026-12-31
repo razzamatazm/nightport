@@ -257,7 +257,7 @@ impl App {
             self.save_replay(*last, ctx);
         }
 
-        // `--menu-click "View>Stats Overlay"` chooses menu items as a click
+        // `--menu-click "View>Stats"` chooses menu items as a click
         // would, one every 1.5 s from the first second on. `--window-info`
         // prints where the window is before each, and before the picture.
         let info = std::env::args().any(|a| a == "--window-info");

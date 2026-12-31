@@ -59,7 +59,7 @@ printed as `saved PATH`, and each notice the window shows as `notice: TEXT`.
 | `--hover X,Y` | Rest the pointer at that point of the window, in points from the top left, two seconds before the picture. For tooltips. Keep the real mouse off the window: it takes over. |
 | `--crt`, `--sharpen` | Effect. |
 | `--menu-dump` | Print the menu bar as built: every title, shortcut, check mark and disabled item. |
-| `--menu-click PATH` | Choose a menu item as a click would, for example `"View>Stats Overlay"`. The application menu is `App`. Repeatable; they run 1.5 s apart from the first second, and the run lengthens to fit them. |
+| `--menu-click PATH` | Choose a menu item as a click would, for example `"View>Stats"`. The application menu is `App`. Repeatable; they run 1.5 s apart from the first second, and the run lengthens to fit them. |
 | `--window-info` | Print the window's size, position, display and level before each menu click and before the picture is saved. |
 | `--keep-settings` | Load and save settings as a normal launch does, to test what a relaunch remembers. Use with `NIGHTPORT_DATA_DIR`. The flags above that set a setting still apply. |
 
@@ -130,7 +130,7 @@ the capture clock, and whether a recording went on the buffer's encoder or
 one of its own. On the Mac it should say the buffer's.
 
 In the window, `--replay-on` with `--replay-save` exercises the same call
-the keys make, and `--menu-click "File>Save Replay"` the menu item:
+the keys make, and `--menu-click "File>Save the Whole Replay"` the menu item:
 
     target/release/nightport --ui-shot /tmp/x.png --4k --replay-on --replay-length 60 \
         --rec --rec-seconds 10 --replay-save 125:all,128:15,131:30,134:120

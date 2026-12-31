@@ -109,7 +109,7 @@ for [winget](https://github.com/microsoft/winget-pkgs) in `target/winget`.
   straight through with sound and picture still together.
 - Instant replay (Settings, Recording, off by default) keeps the last 15,
   30, 60 or 120 seconds of the session encoded in memory. B, the toolbar
-  button or File, Save Replay writes the whole buffer to
+  button or File, Save the Whole Replay writes the whole buffer to
   `Nightport Replay <date>.mp4` beside the recordings; 1, 2, 3 and 4
   write the last 15, 30, 60 and 120 seconds. A clip holds what a recording
   would: the same size, frame rate, codec, quality, levels, inset and
@@ -243,7 +243,7 @@ settings file holds only what was changed, under `shortcuts`.
 | Cmd-S | Take a screenshot |
 | Cmd-R | Start or stop recording |
 | Cmd-K | Pause or resume the recording |
-| Cmd-I | Stats overlay |
+| Cmd-I | Stats |
 | Cmd-/ | Keyboard shortcuts |
 | Cmd-W, Cmd-Q | Close the window and quit, finishing any recording first |
 
@@ -324,7 +324,7 @@ where a clip's sound goes against its picture.
     src/folder/      the system folder chooser
     src/updates/     the check for a newer version
     src/settings.rs  persisted settings
-    src/shortcuts.rs every action a shortcut can do, its default keys, and the user's changes
+    src/shortcuts.rs every action: whether it is available now, its name, its keys, and the user's changes
     src/selftest.rs  the diagnostics above
     src/latency.rs   the loopback latency test
 
