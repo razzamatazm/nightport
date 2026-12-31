@@ -103,7 +103,7 @@ impl App {
             let fps = req.map(|r| r.fps).unwrap_or(60.0);
             let mut source = None;
             let mut problem = None;
-            let mic = self.mic_id();
+            let mic = self.choice().mic;
             if mic.is_none() && self.settings.mic_device.is_some() {
                 problem = Some("the webcam has none".to_string());
             }

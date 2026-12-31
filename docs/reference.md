@@ -314,8 +314,9 @@ where a clip's sound goes against its picture.
                      AAC, mp4.rs the file)
     src/replay/      instant replay: the buffer in memory and saving from it
     src/inset/       the webcam inset as drawn into recordings
-    src/app/         the UI: mod.rs (window, frame loop, hotkeys), session.rs (devices and
-                     engines), saving.rs (screenshots, recordings), overlay.rs (bars, inset,
+    src/app/         the UI: mod.rs (window, frame loop, hotkeys), choice.rs (which device,
+                     mode and sound should run), session.rs (keeps the engines in step with
+                     that), saving.rs (screenshots, recordings), overlay.rs (bars, inset,
                      stats), tip.rs (tooltips), mixer.rs, settings_panel.rs, shortcuts_panel.rs,
                      menu/ (the menu bar), displays/ (the
                      fullscreen display), test_hook.rs

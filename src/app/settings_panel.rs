@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use super::{fps_label, level_bar, panel_frame, App, Folder, CORAL, FG, MAX_INSET_ZOOM, MUTED, PANEL_2, TEAL};
 use crate::audio::{meter_position, AudioDevice};
+use crate::capture::VideoMode;
 use crate::settings::{self, Aspect, Codec, InsetShape, LevelsMode, Quality};
 use crate::shortcuts::Action;
 use crate::updates::{self, Status};
@@ -13,7 +14,10 @@ use crate::video::Scaling;
 
 impl App {
     pub(super) fn settings_window(&mut self, ctx: &egui::Context) {
-        let device = self.main_device().cloned();
+        let picture = self.choice().picture;
+        let mode = picture.map(|p| (p.width, p.height, p.fps));
+        let signal = picture.and_then(|p| p.mode).map(VideoMode::signal);
+        let device = picture.map(|p| p.device.clone());
         let videos = self.devices.video.clone();
         let audio = self.devices.audio.clone();
         let recording = self.recorder.elapsed().is_some();
@@ -28,13 +32,12 @@ impl App {
             Some(key) => format!("Muted in the mixer ({key})."),
             None => "Muted in the mixer.".to_string(),
         };
-        let webcam_mic = self.webcam_mic().map(|d| d.name.clone());
+        let webcam_mic = self.choice().webcam_mic.map(|d| d.name.clone());
         let mic_level = meter_position(self.mic_level);
         // What the replay buffer costs in memory at the mode in use.
         let replay_size = {
-            let mode = self.main_active.as_ref().map(|req| (req.mode.width, req.mode.height, req.fps));
-            let (w, h, fps) =
-                mode.or_else(|| device.as_ref().map(|d| self.resolved_mode(d))).unwrap_or((1920, 1080, 60.0));
+            let running = self.main_active.as_ref().map(|req| (req.mode.width, req.mode.height, req.fps));
+            let (w, h, fps) = running.or(mode).unwrap_or((1920, 1080, 60.0));
             let bytes = crate::record::replay_bytes(
                 w as usize,
                 h as usize,
@@ -84,21 +87,9 @@ impl App {
                         }
                     });
                 });
-                if let Some(dev) = &device {
+                if let (Some(dev), Some((w, h, fps))) = (&device, mode) {
                     let resolutions = dev.resolutions();
-                    let (w, h) = if resolutions.contains(&(s.width, s.height)) {
-                        (s.width, s.height)
-                    } else if resolutions.contains(&(1920, 1080)) {
-                        (1920, 1080)
-                    } else {
-                        resolutions.first().copied().unwrap_or((1920, 1080))
-                    };
                     let rates = dev.frame_rates(w, h);
-                    let fps = if rates.iter().any(|r| (r - s.fps).abs() < 0.01) {
-                        s.fps
-                    } else {
-                        rates.first().copied().unwrap_or(60.0)
-                    };
                     row(ui, "Resolution", |ui| {
                         combo(ui, "resolution", &format!("{w}×{h}"), |ui| {
                             for (rw, rh) in &resolutions {
@@ -125,12 +116,10 @@ impl App {
                     if signals.len() > 1 {
                         row(ui, "Signal", |ui| {
                             let best = format!("Best ({})", signals[0].label());
-                            let current = s
-                                .format
-                                .as_ref()
-                                .and_then(|key| signals.iter().find(|sig| &sig.key() == key))
-                                .map(|sig| sig.label())
-                                .unwrap_or_else(|| best.clone());
+                            // The one asked for, unless this mode does not have it.
+                            let current = signal
+                                .filter(|sig| s.format.as_ref() == Some(&sig.key()))
+                                .map_or(best.clone(), |sig| sig.label());
                             combo(ui, "format", &current, |ui| {
                                 ui.selectable_value(&mut s.format, None, best);
                                 for sig in &signals {

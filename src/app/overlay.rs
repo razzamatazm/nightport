@@ -5,7 +5,7 @@ use super::*;
 impl App {
     pub(super) fn idle_screen(&mut self, ui: &mut egui::Ui, full: Rect, state: &CaptureState) {
         ui.painter().rect_filled(full, 0.0, BG);
-        let device = self.main_device().cloned();
+        let picture = self.choice().picture;
         let permission = self.camera_permission();
         let mut start = false;
         let mut area =
@@ -18,7 +18,7 @@ impl App {
             }
             ui.label(RichText::new("NIGHTPORT").size(13.0).color(MUTED).extra_letter_spacing(3.0));
             ui.add_space(10.0);
-            let (headline, detail) = match (&device, state, permission) {
+            let (headline, detail) = match (&picture, state, permission) {
                 (_, _, Permission::Denied) => (
                     "Camera access is off".to_string(),
                     format!("Allow {} under {}, then relaunch.", capture::ACCESS_NAME, capture::CAMERA_SETTINGS),
@@ -34,11 +34,11 @@ impl App {
                     "Plug one in, or pick another device in Settings.".to_string(),
                 ),
                 (None, _, _) => ("No capture device found".to_string(), "Plug in a capture card to begin.".to_string()),
-                (Some(d), _, _) if self.want_running => (format!("Connecting to {}…", d.name), String::new()),
-                (Some(d), _, _) => {
-                    let (w, h, fps) = self.resolved_mode(d);
-                    (d.name.clone(), format!("Ready at {} · {} fps", short_res(w, h), fps_label(fps)))
-                }
+                (Some(p), _, _) if self.want_running => (format!("Connecting to {}…", p.device.name), String::new()),
+                (Some(p), _, _) => (
+                    p.device.name.clone(),
+                    format!("Ready at {} · {} fps", short_res(p.width, p.height), fps_label(p.fps)),
+                ),
             };
             // Settings leaves room for the name above it.
             if self.settings_open {
@@ -50,7 +50,7 @@ impl App {
                 ui.label(RichText::new(detail).size(14.0).color(MUTED));
             }
             ui.add_space(22.0);
-            if device.is_some() && !self.want_running && permission != Permission::Denied {
+            if picture.is_some() && !self.want_running && permission != Permission::Denied {
                 let button = egui::Button::new(
                     RichText::new(format!("{}  Start", icon::PLAY)).size(16.0).color(Color32::BLACK).strong(),
                 )
@@ -197,7 +197,7 @@ impl App {
                         }
                         ui.label(RichText::new(label).size(12.0).strong().color(FG));
                         if let CaptureState::Running(n) = state {
-                            let name = self.main_device().map(|d| d.name.clone()).unwrap_or_default();
+                            let name = self.choice().picture.map(|p| p.device.name.clone()).unwrap_or_default();
                             let measured = self.main.slot.measured_fps();
                             let fps = if measured > 1.0 { measured } else { n.fps };
                             ui.label(

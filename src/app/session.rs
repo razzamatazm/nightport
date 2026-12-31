@@ -1,5 +1,6 @@
-//! Which devices are in use, and keeping the capture engines in step with that.
+//! Keeping the capture engines in step with what should run (`Choice`).
 
+use super::choice::Choice;
 use super::*;
 
 impl App {
@@ -75,7 +76,8 @@ impl App {
         // The buffer takes the microphone up between recordings, not part
         // way through one that began without it.
         let for_replay = self
-            .mic_id()
+            .choice()
+            .mic
             .filter(|_| self.replay_set.as_ref().is_some_and(|replay| replay.with_audio))
             .filter(|_| self.replay_has_mic || !recording);
         if let Some(id) = for_replay {
@@ -112,7 +114,7 @@ impl App {
             self.mic_for = None;
         }
         let metered = (self.settings_open || self.mixer_open) && self.mic_permission() == Permission::Granted;
-        let wanted = self.mic_id().filter(|_| metered);
+        let wanted = self.choice().mic.filter(|_| metered);
         if wanted == self.mic_for {
             return;
         }
@@ -128,96 +130,10 @@ impl App {
         self.mic_for = wanted;
     }
 
-    // -- device resolution ---------------------------------------------------
-
-    /// The capture device in use, if it is connected.
-    pub(super) fn main_device(&self) -> Option<&VideoDevice> {
-        main_of(&self.devices.video, self.settings.video_device.as_deref())
-    }
-
-    /// Resolution and rate to ask this device for.
-    pub(super) fn resolved_mode(&self, dev: &VideoDevice) -> (u32, u32, f64) {
-        let s = &self.settings;
-        let resolutions = dev.resolutions();
-        let (w, h) = if resolutions.contains(&(s.width, s.height)) {
-            (s.width, s.height)
-        } else if resolutions.contains(&(1920, 1080)) {
-            (1920, 1080)
-        } else {
-            resolutions.first().copied().unwrap_or((1920, 1080))
-        };
-        let rates = dev.frame_rates(w, h);
-        let fps =
-            if rates.iter().any(|r| (r - s.fps).abs() < 0.01) { s.fps } else { rates.first().copied().unwrap_or(60.0) };
-        (w, h, fps)
-    }
-
-    /// Audio input to monitor. Follows the capture device unless the user
-    /// chose one. Never falls back to a microphone: that would feed the
-    /// room back through the speakers.
-    pub(super) fn audio_input(&self) -> Option<&AudioDevice> {
-        let inputs = &self.devices.audio.inputs;
-        if let Some(id) = &self.settings.audio_input {
-            return inputs.iter().find(|d| &d.id == id);
-        }
-        // Only a capture card's own sound is followed. A webcam picked as
-        // the picture would otherwise bring its microphone with it.
-        self.devices.audio.input_of(self.main_device().filter(|d| d.is_card())?)
-    }
-
-    /// The microphone of the inset's camera.
-    pub(super) fn webcam_mic(&self) -> Option<&AudioDevice> {
-        self.devices.audio.mic_of(self.pip_device()?)
-    }
-
-    /// Id of the microphone to open. `None` when it is off, or is the
-    /// webcam's and there is none.
-    pub(super) fn mic_id(&self) -> Option<String> {
-        let chosen = self.settings.mic_device.as_ref()?;
-        if chosen == settings::WEBCAM_MIC {
-            return self.webcam_mic().map(|d| d.id.clone());
-        }
-        Some(chosen.clone())
-    }
-
-    pub(super) fn desired_main(&self) -> Option<StartRequest> {
-        if !self.want_running || self.camera_permission() != Permission::Granted {
-            return None;
-        }
-        let dev = self.main_device()?;
-        let (w, h, fps) = self.resolved_mode(dev);
-        let mode = dev.pick_mode(w, h, fps, self.settings.format.as_deref())?;
-        Some(StartRequest {
-            device_id: dev.id.clone(),
-            fps: fps.min(mode.max_fps),
-            mode: mode.clone(),
-            audio_device_id: self.audio_input().map(|a| a.id.clone()),
-        })
-    }
-
-    pub(super) fn pip_device(&self) -> Option<&VideoDevice> {
-        let main_id = self.main_device().map(|d| d.id.as_str());
-        let others = || self.devices.video.iter().filter(move |d| Some(d.id.as_str()) != main_id);
-        if let Some(id) = &self.settings.pip_device {
-            if let Some(d) = others().find(|d| &d.id == id) {
-                return Some(d);
-            }
-        }
-        others().find(|d| !is_virtual(&d.name) && !d.is_card()).or_else(|| others().next())
-    }
-
-    pub(super) fn desired_pip(&self) -> Option<StartRequest> {
-        if !self.settings.pip_on || self.main_active.is_none() {
-            return None;
-        }
-        let dev = self.pip_device()?;
-        let mode = dev.pick_mode(1280, 720, 30.0, None)?;
-        Some(StartRequest {
-            device_id: dev.id.clone(),
-            fps: mode.max_fps.min(30.0),
-            mode: mode.clone(),
-            audio_device_id: None,
-        })
+    /// What should run now, and what the panels show of it.
+    pub(super) fn choice(&self) -> Choice<'_> {
+        let waiting = self.main_retry.is_some_and(|at| Instant::now() < at);
+        Choice::new(&self.settings, &self.devices, self.camera_permission(), self.want_running && !waiting)
     }
 
     // -- engines -------------------------------------------------------------
@@ -231,10 +147,10 @@ impl App {
             self.notify(format!("Capture stopped: {reason}"), None, true);
             self.main_retry = Some(Instant::now() + Duration::from_secs(2));
         }
-        let waiting = self.main_retry.is_some_and(|at| Instant::now() < at);
-        let desired = if waiting { None } else { self.desired_main() };
-        if desired != self.main_active {
-            match &desired {
+        let Choice { main, pip, sound, .. } = self.choice();
+        let sound = sound.map(|input| input.id.clone());
+        if main != self.main_active {
+            match &main {
                 Some(req) => self.main.start(req.clone()),
                 None => {
                     self.main.stop();
@@ -242,17 +158,16 @@ impl App {
                     self.frame_info = None;
                 }
             }
-            self.main_active = desired;
+            self.main_active = main;
         }
 
-        let desired = self.desired_pip();
-        if desired != self.pip_active {
-            match &desired {
+        if pip != self.pip_active {
+            match &pip {
                 Some(req) => self.pip.start(req.clone()),
                 None => self.pip.stop(),
             }
             self.pip_src.clear();
-            self.pip_active = desired;
+            self.pip_active = pip;
         }
 
         // Audio follows the picture: on once frames are flowing.
@@ -261,7 +176,7 @@ impl App {
             self.awake = running.then(crate::power::Awake::hold);
         }
         let key = if running {
-            self.audio_input().map(|input| {
+            sound.map(|input| {
                 // A chosen output that is unplugged drops out of the list,
                 // which falls back to the default; it is taken up again
                 // when the list shows it once more.
@@ -271,7 +186,7 @@ impl App {
                 // The default's id comes from the device watcher's list.
                 // Asking the system here would cost a call every frame.
                 let default_output = if chosen_output.is_none() { audio.default_output.clone() } else { None };
-                MonitorKey { input: input.id.clone(), chosen_output, default_output }
+                MonitorKey { input, chosen_output, default_output }
             })
         } else {
             None
@@ -336,46 +251,5 @@ impl App {
     pub(super) fn end_session(&mut self) {
         self.stop_recording();
         self.want_running = false;
-    }
-}
-
-/// The device to show, of those connected. One the user chose is waited for
-/// when unplugged. With no choice only a capture card will do: a webcam is
-/// never turned on unless the user picked it.
-fn main_of<'a>(connected: &'a [VideoDevice], chosen: Option<&str>) -> Option<&'a VideoDevice> {
-    if let Some(id) = chosen {
-        return connected.iter().find(|d| d.id == id);
-    }
-    connected
-        .iter()
-        .find(|d| {
-            let n = d.name.to_lowercase();
-            n.contains("shadowcast") || n.contains("genki")
-        })
-        .or_else(|| connected.iter().find(|d| d.is_card()))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{main_of, VideoDevice};
-
-    fn connected(names: &[&str]) -> Vec<VideoDevice> {
-        names
-            .iter()
-            .map(|n| VideoDevice { id: format!("id of {n}"), name: n.to_string(), unit: None, modes: Vec::new() })
-            .collect()
-    }
-
-    #[test]
-    fn a_webcam_is_only_used_when_chosen() {
-        let name = |d: Option<&VideoDevice>| d.map(|d| d.name.clone());
-        let webcams = connected(&["FaceTime HD Camera", "Camo Camera"]);
-        assert_eq!(name(main_of(&webcams, None)), None);
-        assert_eq!(name(main_of(&webcams, Some("id of Camo Camera"))).as_deref(), Some("Camo Camera"));
-
-        let with_card = connected(&["FaceTime HD Camera", "Cam Link 4K"]);
-        assert_eq!(name(main_of(&with_card, None)).as_deref(), Some("Cam Link 4K"));
-        // A chosen card that is unplugged is waited for, not replaced.
-        assert_eq!(name(main_of(&webcams, Some("id of Cam Link 4K"))), None);
     }
 }
