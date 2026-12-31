@@ -26,6 +26,8 @@ use crate::settings::{Codec, Quality};
 mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::*;
+#[cfg(any(windows, test))]
+mod shown;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

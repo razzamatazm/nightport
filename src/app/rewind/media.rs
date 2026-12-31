@@ -110,12 +110,18 @@ fn remove_abandoned_scratch(dir: &Path) -> io::Result<()> {
         }
         let marker = entry.path();
         let scratch = marker.with_extension("mp4");
-        let unclaimed = |meta: fs::Metadata| {
-            meta.is_file() && meta.modified().is_ok_and(|at| at.elapsed().is_ok_and(|age| age > UNCLAIMED))
-        };
+        // Only a plain file is a marker of ours. A folder or a link by
+        // that name says nothing about the MP4, and opening a pipe would
+        // hold the export here past its quit deadline.
+        let Ok(found) = marker.symlink_metadata() else { continue };
+        if !found.is_file() {
+            continue;
+        }
+        let unclaimed =
+            |meta: fs::Metadata| meta.modified().is_ok_and(|at| at.elapsed().is_ok_and(|age| age > UNCLAIMED));
         // An export locks its marker before it makes the MP4. Until the
         // MP4 is there, taking the lock here could make that export fail.
-        if !scratch.exists() && !marker.symlink_metadata().is_ok_and(unclaimed) {
+        if !scratch.exists() && !unclaimed(found) {
             continue;
         }
         let Ok(lock) = File::open(&marker) else { continue };
@@ -514,7 +520,9 @@ mod tests {
                 )
             })
             .unwrap();
-        let movie = rewind.pending.as_ref().unwrap().recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        let pending = rewind.pending.as_ref().expect("no review is being prepared");
+        let prepared = pending.recv_timeout(Duration::from_secs(5)).expect("the review was not ready in time");
+        let movie = prepared.expect("the review could not be prepared");
         assert_eq!(fs::read(movie.source()).unwrap(), b"replay");
         assert_eq!(fs::read(&movie.executable).unwrap(), b"first");
         assert_eq!(rewind.helper.executable().unwrap(), movie.executable);
@@ -574,10 +582,12 @@ mod tests {
 
     #[cfg(unix)]
     impl StandIn {
-        /// A movie whose helper is `script`, and where that will say it started.
-        fn movie(helper: &Helper, script: &str) -> (Movie, PathBuf) {
+        /// A movie whose helper runs `first`, says it started and then
+        /// stops for good, and where it will say so.
+        fn movie(helper: &Helper, first: &str) -> (Movie, PathBuf) {
             use std::os::unix::fs::PermissionsExt;
-            let executable = helper.extract(format!("#!/bin/sh\n{script}").as_bytes()).unwrap();
+            let script = format!("#!/bin/sh\n{first}echo $$ > \"$0.pid\"\nkill -STOP $$\n");
+            let executable = helper.extract(script.as_bytes()).unwrap();
             fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
             let started = executable.with_extension("exe.pid");
             let dir = temporary("nightport-rewind-").unwrap();
@@ -628,9 +638,9 @@ mod tests {
         // Stuck holding the pipe open, and stuck after closing it: the
         // read has ended by then, and the wait for the exit must not
         // keep quit from the child.
-        for script in ["echo $$ > \"$0.pid\"\nkill -STOP $$\n", "exec >&-\necho $$ > \"$0.pid\"\nkill -STOP $$\n"] {
+        for first in ["", "exec >&-\n"] {
             let helper = Arc::new(Helper::default());
-            let (movie, started) = StandIn::movie(&helper, script);
+            let (movie, started) = StandIn::movie(&helper, first);
             let replay = movie.dir.path().to_owned();
             let (job, sound) = SoundJob::start(Arc::new(movie));
             let rewind = Rewind { sound_jobs: vec![job], helper, ..Default::default() };
@@ -648,8 +658,7 @@ mod tests {
         let root = temporary("nightport-test-").unwrap();
         let helper = Arc::new(Helper::default());
         // Write to FFmpeg's last argument, then stop indefinitely, without a grandchild.
-        let script = "for output do :; done\nprintf partial > \"$output\"\necho $$ > \"$0.pid\"\nkill -STOP $$\n";
-        let (movie, started) = StandIn::movie(&helper, script);
+        let (movie, started) = StandIn::movie(&helper, "for output do :; done\nprintf partial > \"$output\"\n");
         let replay = movie.dir.path().to_owned();
         let helper_dir = movie.executable.parent().unwrap().to_owned();
         let (clip, claim) = saving::movie(root.path(), "clip").unwrap();
@@ -702,6 +711,54 @@ mod tests {
         assert!(other.is_file());
         assert!(starting.1.is_file());
         assert!(!unclaimed.1.exists());
+    }
+
+    /// An MP4 with an export's name in `dir`, and where its marker would be.
+    fn scratch_without_a_marker(dir: &Path, token: &str) -> (PathBuf, PathBuf) {
+        let mp4 = dir.join(format!("{EXPORT_PREFIX}{token}.mp4"));
+        fs::write(&mp4, b"somebody's movie").unwrap();
+        (mp4.clone(), mp4.with_extension("lock"))
+    }
+
+    #[test]
+    fn a_marker_that_is_not_a_plain_file_claims_no_mp4() {
+        let dir = temporary("nightport-test-").unwrap();
+        let (beside_folder, folder) = scratch_without_a_marker(dir.path(), "cccccccccccc");
+        fs::create_dir(folder).unwrap();
+        let mut kept = vec![beside_folder];
+        #[cfg(unix)]
+        {
+            // The link's target is an old plain file nobody holds a lock
+            // on: all that a real marker left by a crash would be.
+            let target = dir.path().join("target");
+            File::create_new(&target).unwrap().set_modified(std::time::SystemTime::now() - 2 * UNCLAIMED).unwrap();
+            let (beside_link, link) = scratch_without_a_marker(dir.path(), "dddddddddddd");
+            std::os::unix::fs::symlink(&target, link).unwrap();
+            kept.push(beside_link);
+        }
+        remove_abandoned_scratch(dir.path()).unwrap();
+        // Both are looked at before failing, so the message names each one lost.
+        kept.retain(|mp4| !mp4.is_file());
+        assert!(kept.is_empty(), "swept {kept:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_named_like_a_marker_does_not_hold_the_sweep() {
+        let dir = temporary("nightport-test-").unwrap();
+        let (mp4, pipe) = scratch_without_a_marker(dir.path(), "eeeeeeeeeeee");
+        assert!(Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        let (finished, swept) = channel();
+        let swept_dir = dir.path().to_owned();
+        let sweep = std::thread::spawn(move || finished.send(remove_abandoned_scratch(&swept_dir)));
+        let result = swept.recv_timeout(Duration::from_secs(2));
+        if result.is_err() {
+            // Opening the pipe waits for a writer. Be one, so the thread can end.
+            drop(fs::OpenOptions::new().write(true).open(&pipe));
+        }
+        sweep.join().unwrap().unwrap();
+        result.expect("the sweep waited on the pipe").unwrap();
+        assert_eq!(fs::read(mp4).unwrap(), b"somebody's movie");
     }
 
     #[cfg(target_os = "macos")]
