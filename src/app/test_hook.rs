@@ -77,7 +77,7 @@ impl App {
             match ALL.iter().find(|s| s.label == label) {
                 Some(spec) => {
                     let old = self.settings.shortcuts.chords(spec.action).first().copied();
-                    self.listening = Some(Listening { action: spec.action, old });
+                    self.listening = Some(Listening { action: spec.action, old, lost: None });
                 }
                 None => say!("no shortcut is called {label}"),
             }

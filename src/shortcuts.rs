@@ -197,8 +197,9 @@ impl Chord {
         self.ctrl || self.alt || self.cmd || is_function(self.key)
     }
 
-    /// Why this chord cannot be given to an action, if it cannot.
-    pub fn refused(self) -> Option<String> {
+    /// Whether this chord is kept from the user: it belongs to the window,
+    /// the system or the clipboard, closes panels or moves between controls.
+    pub fn reserved(self) -> bool {
         let main = if MAC { self.cmd && !self.ctrl } else { self.ctrl };
         let plain = main && !self.alt && !self.shift;
         let system = if MAC {
@@ -208,13 +209,7 @@ impl Chord {
         };
         let clipboard = matches!(self.key, Key::Copy | Key::Cut | Key::Paste)
             || (plain && matches!(self.key, Key::C | Key::X | Key::V));
-        match self.key {
-            Key::Escape => Some("Esc always closes panels and leaves full screen.".into()),
-            Key::Tab => Some("Tab moves between controls.".into()),
-            _ if system => Some(format!("{} belongs to the window and the system.", self.label())),
-            _ if clipboard => Some("The copy, cut and paste keys cannot be used.".into()),
-            _ => None,
-        }
+        matches!(self.key, Key::Escape | Key::Tab) || system || clipboard
     }
 }
 
@@ -272,7 +267,7 @@ impl Shortcuts {
 
     fn chosen(&self, id: &str) -> Option<Vec<Chord>> {
         let stored = self.0.get(id)?;
-        Some(stored.iter().filter_map(|c| Chord::parse(c)).filter(|c| c.refused().is_none()).collect())
+        Some(stored.iter().filter_map(|c| Chord::parse(c)).filter(|c| !c.reserved()).collect())
     }
 
     /// What pressing `chord` does. A bare key works with Shift held too,
@@ -306,6 +301,17 @@ impl Shortcuts {
         }
         self.set(action, &chords);
         from
+    }
+
+    /// Put one of `action`'s chords at `index` among them: the first ones
+    /// are what tooltips and hints show.
+    pub fn place(&mut self, action: Action, chord: Chord, index: usize) {
+        let mut chords = self.chords(action);
+        if let Some(from) = chords.iter().position(|c| *c == chord) {
+            chords.remove(from);
+            chords.insert(index.min(chords.len()), chord);
+            self.set(action, &chords);
+        }
     }
 
     pub fn remove(&mut self, action: Action, chord: Chord) {
@@ -360,7 +366,7 @@ pub fn pressed(events: &[Event]) -> Vec<(Chord, bool)> {
 pub enum Heard {
     Cancel,
     Chord(Chord),
-    Refused(String),
+    Refused(Chord),
 }
 
 /// The first press in `events` that answers the panel, with every key press
@@ -374,10 +380,10 @@ pub fn listen(events: &mut Vec<Event>) -> Option<Heard> {
             Event::Paste(_) => Chord::new(Key::Paste, Modifiers::NONE),
             event => pressed(std::slice::from_ref(event)).into_iter().find(|(_, repeat)| !repeat)?.0,
         };
-        Some(match chord.refused() {
+        Some(match chord {
             _ if chord == Chord::new(Key::Escape, Modifiers::NONE) => Heard::Cancel,
-            Some(why) => Heard::Refused(why),
-            None => Heard::Chord(chord),
+            _ if chord.reserved() => Heard::Refused(chord),
+            _ => Heard::Chord(chord),
         })
     });
     events.retain(|e| {
@@ -406,7 +412,7 @@ mod tests {
             assert_eq!(ALL.iter().filter(|s| s.id == spec.id).count(), 1, "{}", spec.id);
             for chord in spec.action.defaults() {
                 assert_eq!(none.action(chord), Some(spec.action), "{chord:?} is given out twice");
-                assert_eq!(chord.refused(), None);
+                assert!(!chord.reserved());
             }
         }
         for seconds in crate::replay::LENGTHS {
@@ -454,6 +460,20 @@ mod tests {
         s.assign(Action::Record, Some(chord("Space")), chord("Space"));
         s.assign(Action::Record, None, chord("Space"));
         assert_eq!(s.chords(Action::Record), [chord("Space"), chord("Mod+R")]);
+    }
+
+    #[test]
+    fn a_new_shortcut_can_take_the_place_of_a_lost_one() {
+        let mut s = Shortcuts::default();
+        s.assign(Action::Mute, None, chord("R"));
+        s.assign(Action::Record, None, chord("J"));
+        s.place(Action::Record, chord("J"), 0);
+        assert_eq!(s.chords(Action::Record), [chord("J"), chord("Space"), chord("Mod+R")]);
+        s.place(Action::Record, chord("J"), 9);
+        assert_eq!(s.chords(Action::Record), [chord("Space"), chord("Mod+R"), chord("J")]);
+        // Not one of its own: nothing happens.
+        s.place(Action::Record, chord("R"), 0);
+        assert_eq!(s.action(chord("R")), Some(Action::Mute));
     }
 
     #[test]
