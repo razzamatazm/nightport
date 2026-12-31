@@ -185,7 +185,12 @@ impl App {
                 });
 
                 row(ui, "Microphone", |ui| {
-                    mic_picker(ui, "mic", 260.0, &mut s.mic_device, &audio.inputs, webcam_mic.as_deref());
+                    // A recording keeps the microphone it began with.
+                    ui.add_enabled_ui(!recording, |ui| {
+                        mic_picker(ui, "mic", 260.0, &mut s.mic_device, &audio.inputs, webcam_mic.as_deref());
+                    })
+                    .response
+                    .on_disabled_hover_text("Locked while recording");
                 });
                 if s.mic_device.is_some() {
                     row(ui, "", |ui| match &mic_note {
