@@ -179,13 +179,16 @@ impl Movie {
         }
     }
 
-    pub fn sound(&self) -> Vec<u8> {
+    pub fn sound(&self) -> audio::Pcm {
+        // Raw PCM has no timestamps. Pad a late first packet back to the
+        // first keyframe so sample zero is the start of the picture.
+        let filter = format!("aresample={}:async=1:first_pts=0", audio::PLAYBACK_RATE);
         self.input(0.)
-            .args(["-vn", "-ac", "2", "-ar", "48000", "-f", "s16le", "pipe:1"])
+            .args(["-vn", "-af", &filter, "-ac", "2", "-f", "s16le", "pipe:1"])
             .output()
             .ok()
             .filter(|o| o.status.success())
-            .map(|o| o.stdout)
+            .map(|o| decode_stereo(&o.stdout))
             .unwrap_or_default()
     }
 
@@ -212,6 +215,10 @@ impl Movie {
         }
         Ok(Decoder { process: process.clone(), pipe, next: frame })
     }
+}
+
+fn decode_stereo(bytes: &[u8]) -> audio::Pcm {
+    bytes.chunks_exact(4).map(|s| [i16::from_le_bytes([s[0], s[1]]), i16::from_le_bytes([s[2], s[3]])]).collect()
 }
 
 #[derive(Default)]
@@ -437,6 +444,10 @@ mod tests {
     }
 
     fn generated_movie(video: u32, seconds: u32) -> Arc<Movie> {
+        with_sound(video, seconds, "0", "anullsrc=r=48000:cl=stereo")
+    }
+
+    fn with_sound(video: u32, seconds: u32, delay: &str, audio: &str) -> Arc<Movie> {
         let dir = temporary("nightport-rewind-").unwrap();
         let movie = Arc::new(Movie {
             executable: std::env::var_os("NIGHTPORT_TEST_FFMPEG").map_or_else(|| "ffmpeg".into(), PathBuf::from),
@@ -454,10 +465,12 @@ mod tests {
                 "lavfi",
                 "-i",
                 &format!("testsrc2=size=160x90:rate=30:duration={video}"),
+                "-itsoffset",
+                delay,
                 "-f",
                 "lavfi",
                 "-i",
-                "anullsrc=r=48000:cl=stereo",
+                audio,
                 "-t",
                 &seconds.to_string(),
                 "-threads",
@@ -472,6 +485,24 @@ mod tests {
             .unwrap()
             .success());
         movie
+    }
+
+    #[test]
+    fn one_second_of_stereo_pcm_has_one_frame_per_sample_pair() {
+        let pcm = decode_stereo(&[0, 128, 255, 127].repeat(48_000));
+        assert_eq!(pcm.len(), audio::PLAYBACK_RATE);
+        assert!(pcm.iter().all(|&pair| pair == [i16::MIN, i16::MAX]));
+    }
+
+    #[test]
+    #[ignore = "needs local FFmpeg with libx264 and AAC"]
+    fn preview_keeps_the_gap_before_the_first_audio_packet() {
+        // Leave 500 ms before the first AAC packet, plus 1024 frames of
+        // encoder delay before the tone. Allow for MP4 timestamp rounding.
+        let movie = with_sound(2, 2, "0.521333333", "sine=frequency=1000:sample_rate=48000:duration=1.024");
+        let pcm = movie.sound();
+        let tone = pcm.iter().position(|pair| pair[0].unsigned_abs() > 1000).unwrap();
+        assert!(tone.abs_diff(audio::PLAYBACK_RATE / 2 + 1024) < audio::PLAYBACK_RATE / 1000, "tone at {tone}");
     }
 
     fn picture(frames: &mut Pictures, frame: u64) -> egui::ColorImage {
@@ -532,7 +563,7 @@ mod tests {
     #[ignore = "needs local FFmpeg with libx264 and ffprobe"]
     fn seek_decode_and_export_with_sound() {
         let movie = generated_movie(24, 24);
-        assert!(movie.sound().len() >= 24 * 48000 * 4);
+        assert!(movie.sound().len() >= 24 * audio::PLAYBACK_RATE);
         let mut frames = Pictures::new(movie.clone(), egui::Context::default());
         for frame in [0, 1, 530, 27, 719] {
             let before = frames.process.lock().starts;

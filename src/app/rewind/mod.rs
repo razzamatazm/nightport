@@ -40,7 +40,7 @@ struct Player {
     movie: Arc<Movie>,
     pictures: Pictures,
     texture: Option<egui::TextureHandle>,
-    sound: Receiver<Vec<u8>>,
+    sound: Receiver<audio::Pcm>,
     timeline: Timeline,
     last: Instant,
     drag: Option<Handle>,
@@ -164,11 +164,12 @@ impl App {
     pub(super) fn leave_rewind(&mut self) {
         if self.rewind.active() {
             self.rewind.pending = None;
-            *self.audio_shared.playback.lock() = None;
+            self.audio_shared.playback().stop();
             self.rewind.player = None;
         }
     }
     pub(super) fn poll_rewind(&mut self, ctx: &egui::Context) {
+        self.audio_shared.playback().reclaim();
         let Some(rx) = &self.rewind.pending else { return };
         let Ok(result) = rx.try_recv() else { return };
         self.rewind.pending = None;
@@ -181,7 +182,9 @@ impl App {
                 self.rewind.audio_jobs.push(std::thread::spawn(move || {
                     let _ = tx.send(source.sound());
                 }));
-                *self.audio_shared.playback.lock() = Some(Default::default());
+                let playback = self.audio_shared.playback();
+                playback.follow(0., 0.);
+                playback.load(Vec::new());
                 self.rewind.player = Some(Player {
                     timeline: Timeline::new(movie.seconds, movie.fps),
                     pictures: Pictures::new(movie.clone(), ctx.clone()),
@@ -426,14 +429,10 @@ impl App {
                 Color32::WHITE,
             );
         }
-        if let Some(sound) = self.audio_shared.playback.lock().as_mut() {
-            if let Ok(pcm) = p.sound.try_recv() {
-                sound.pcm = pcm
-            }
-            if (sound.seconds - t.pos).abs() > 0.065 || !t.playing {
-                sound.seconds = t.pos
-            }
-            sound.speed = if t.playing && p.texture.is_some() { t.rate } else { 0. };
+        let playback = self.audio_shared.playback();
+        playback.follow(t.pos, if t.playing && p.texture.is_some() { t.rate } else { 0. });
+        if let Ok(pcm) = p.sound.try_recv() {
+            playback.load(pcm);
         }
         if t.playing {
             ctx.request_repaint();

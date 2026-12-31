@@ -6,7 +6,7 @@
 //! rate by a fraction of a percent to hold the buffer at a fixed depth.
 //! That keeps latency constant for hours instead of drifting or clicking.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -108,28 +108,120 @@ fn find_in(mut devices: cpal::Devices, id: &str) -> Option<cpal::Device> {
     devices.find(|d| d.id().is_ok_and(|i| i.id() == id))
 }
 
-/// Values shared between the UI and the audio callbacks.
+pub const PLAYBACK_RATE: usize = 48_000;
+pub type Pcm = Vec<[i16; 2]>;
+
+/// Rewind controls for the monitor. A missing clip means live sound.
+/// An empty one keeps it muted while the decoder is still working.
 #[derive(Default)]
 pub struct Playback {
-    pub pcm: Vec<u8>,
-    pub seconds: f64,
-    pub speed: f64,
+    target: AtomicU64,
+    current: AtomicPtr<Pcm>,
+    readers: AtomicUsize,
+    pending: AtomicBool,
+    // Only the UI takes this lock. Keep ownership here even when the last
+    // callback using a replaced clip finishes on the audio thread.
+    clips: parking_lot::Mutex<Vec<Arc<Pcm>>>,
 }
 
 impl Playback {
-    fn next(&mut self, rate: f64) -> [f32; 2] {
-        if self.speed == 0. {
-            return [0.; 2];
+    pub fn load(&self, pcm: Pcm) {
+        self.publish(Some(Arc::new(pcm)));
+    }
+
+    pub fn stop(&self) {
+        self.publish(None);
+    }
+
+    fn publish(&self, pcm: Option<Arc<Pcm>>) {
+        let mut clips = self.clips.lock();
+        let ptr = pcm.as_ref().map_or(std::ptr::null_mut(), |p| Arc::as_ptr(p).cast_mut());
+        clips.extend(pcm);
+        self.current.store(ptr, Ordering::SeqCst);
+        self.collect(&mut clips);
+    }
+
+    /// Retry from the UI after a load or stop overlapped an output buffer.
+    pub fn reclaim(&self) {
+        if self.pending.load(Ordering::Relaxed) {
+            self.collect(&mut self.clips.lock());
         }
-        let i = (self.seconds * 48000.) as usize * 4;
-        self.seconds += self.speed / rate;
-        let Some(pair) = self.pcm.get(i..i + 4) else { return [0.; 2] };
-        [i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32768., i16::from_le_bytes([pair[2], pair[3]]) as f32 / 32768.]
+    }
+
+    fn collect(&self, clips: &mut Vec<Arc<Pcm>>) {
+        let busy = self.readers.load(Ordering::SeqCst) != 0;
+        if !busy {
+            let current = self.current.load(Ordering::SeqCst);
+            clips.retain(|pcm| std::ptr::eq(Arc::as_ptr(pcm), current));
+        }
+        self.pending.store(busy, Ordering::Relaxed);
+    }
+
+    pub fn follow(&self, seconds: f64, speed: f64) {
+        // One snapshot, even when a seek and a speed change coincide.
+        let frame = (seconds * PLAYBACK_RATE as f64).round() as u32;
+        self.target.store((u64::from(frame) << 32) | u64::from((speed as f32).to_bits()), Ordering::Relaxed);
+    }
+
+    fn buffer<'a>(&'a self, cursor: &'a mut Cursor, rate: f64) -> PlaybackBuffer<'a> {
+        self.readers.fetch_add(1, Ordering::SeqCst);
+        let pcm = self.current.load(Ordering::SeqCst);
+        let target = self.target.load(Ordering::Relaxed);
+        let speed = f32::from_bits(target as u32) as f64;
+        // Correct drift only on fresh UI updates. Between them the output
+        // clock must keep advancing, even if the UI stalls.
+        if pcm.is_null() {
+            cursor.last = None;
+        } else if cursor.last != Some(target) {
+            let frame = (target >> 32) as f64;
+            if cursor.last.is_none() || speed == 0. || (cursor.frame - frame).abs() > 0.065 * PLAYBACK_RATE as f64 {
+                cursor.frame = frame;
+            }
+            cursor.last = Some(target);
+        }
+        PlaybackBuffer { readers: &self.readers, pcm, step: speed * PLAYBACK_RATE as f64 / rate, cursor }
     }
 }
 
+/// Only the output callback advances the playhead between UI updates.
+#[derive(Default)]
+struct Cursor {
+    last: Option<u64>,
+    frame: f64,
+}
+
+struct PlaybackBuffer<'a> {
+    readers: &'a AtomicUsize,
+    pcm: *const Pcm,
+    step: f64,
+    cursor: &'a mut Cursor,
+}
+
+impl Drop for PlaybackBuffer<'_> {
+    fn drop(&mut self) {
+        self.readers.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl PlaybackBuffer<'_> {
+    fn next(&mut self) -> Option<[f32; 2]> {
+        // SAFETY: Only immutable clips in 'clips' are published. In the
+        // SeqCst order a reader seeing the old pointer registered before
+        // its replacement, hence before collect checks readers. Drop
+        // unregisters it only after the last use of the borrowed samples.
+        let pcm = unsafe { self.pcm.as_ref() }?;
+        if self.step == 0. {
+            return Some([0.; 2]);
+        }
+        let i = self.cursor.frame as usize;
+        self.cursor.frame += self.step;
+        Some(pcm.get(i).map_or([0.; 2], |frame| frame.map(|s| s as f32 / 32768.)))
+    }
+}
+
+/// Values shared between the UI and the audio callbacks.
 pub struct Shared {
-    pub playback: parking_lot::Mutex<Option<Playback>>,
+    playback: Playback,
     volume: AtomicU32,
     muted: AtomicBool,
     peak: AtomicU32,
@@ -147,6 +239,9 @@ impl Shared {
             buffered_us: AtomicU32::new(0),
             underruns: AtomicU32::new(0),
         })
+    }
+    pub fn playback(&self) -> &Playback {
+        &self.playback
     }
     pub fn set_volume(&self, v: f32) {
         self.volume.store(v.to_bits(), Ordering::Relaxed);
@@ -276,21 +371,18 @@ impl Monitor {
         let target = (DEVICE_BUFFER as f64 * 1.5 + DEVICE_BUFFER as f64 * in_rate / out_rate * 0.5).max(192.0);
         let mut resampler = Resampler::new(consumer, in_rate / out_rate, target, out_rate);
         let out_shared = shared.clone();
+        let mut cursor = Cursor::default();
         let mut gain = 0f32;
         let output_cb = move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-            let mut playback = out_shared.playback.try_lock();
             let want = out_shared.gain();
             let frames = data.len() / out_ch;
             resampler.begin(frames);
+            let mut playback = out_shared.playback.buffer(&mut cursor, out_rate);
             for frame in data.chunks_exact_mut(out_ch) {
                 gain += (want - gain) * 0.002;
                 // Always drain live audio, even while reviewing a clip.
                 let live = resampler.next();
-                let [l, r] = match playback.as_deref_mut() {
-                    Some(Some(p)) => p.next(out_rate),
-                    Some(None) => live,
-                    None => [0.; 2],
-                };
+                let [l, r] = playback.next().unwrap_or(live);
                 if out_ch == 1 {
                     frame[0] = (l + r) * 0.5 * gain;
                 } else {
@@ -646,6 +738,92 @@ impl Resampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_advances_at_each_speed_across_buffers_and_stops_at_the_end() {
+        let playback = Playback::default();
+        playback.load((1..=8).map(|n| [n, -n]).collect());
+        for speed in [0.25, 0.5, 1., 2.] {
+            let mut cursor = Cursor::default();
+            playback.follow(0., speed);
+            for i in 0..36 {
+                let mut buffer = playback.buffer(&mut cursor, PLAYBACK_RATE as f64);
+                let frame = (i as f64 * speed) as usize;
+                let value = if frame < 8 { (frame + 1) as f32 / 32768. } else { 0. };
+                assert_eq!(buffer.next(), Some([value, -value]));
+            }
+            assert_eq!(cursor.frame, 36. * speed);
+        }
+    }
+
+    #[test]
+    fn review_mutes_live_sound_even_while_paused_or_waiting_for_pcm() {
+        let playback = Playback::default();
+        let mut cursor = Cursor::default();
+        playback.load(Vec::new());
+        playback.follow(0., 1.);
+        assert_eq!(playback.buffer(&mut cursor, 24_000.).next(), Some([0.; 2]));
+        playback.follow(0., 0.);
+        playback.load(vec![[16384; 2]; 4]);
+        assert_eq!(playback.buffer(&mut cursor, 24_000.).next(), Some([0.; 2]));
+        assert_eq!(cursor.frame, 0.);
+        playback.follow(0., 1.);
+        assert_eq!(playback.buffer(&mut cursor, 24_000.).next(), Some([0.5; 2]));
+        assert_eq!(cursor.frame, 2.);
+        playback.stop();
+        assert_eq!(playback.buffer(&mut cursor, 24_000.).next(), None);
+    }
+
+    #[test]
+    fn loading_and_seeking_during_output_never_waits_or_drops_pcm_on_the_callback() {
+        use std::sync::mpsc::channel;
+
+        let playback = Playback::default();
+        playback.load(vec![[8192; 2]; BLOCK]);
+        playback.follow(0., 1.);
+        let first = Arc::downgrade(&playback.clips.lock()[0]);
+        let (started, wait_for_start) = channel();
+        let (resume, wait_for_resume) = channel();
+        let (done, wait_for_output) = channel();
+        let timeout = Duration::from_secs(3);
+        std::thread::scope(|scope| {
+            let sound = &playback;
+            scope.spawn(move || {
+                let mut cursor = Cursor::default();
+                {
+                    let mut buffer = sound.buffer(&mut cursor, PLAYBACK_RATE as f64);
+                    assert_eq!(buffer.next(), Some([0.25; 2]));
+                    started.send(()).unwrap();
+                    wait_for_resume.recv_timeout(timeout).unwrap();
+                    for _ in 1..BLOCK {
+                        assert_eq!(buffer.next(), Some([0.25; 2]));
+                    }
+                }
+                {
+                    let mut buffer = sound.buffer(&mut cursor, PLAYBACK_RATE as f64);
+                    for _ in 0..BLOCK {
+                        assert_eq!(buffer.next(), Some([0.5; 2]));
+                    }
+                }
+                done.send(()).unwrap();
+            });
+            wait_for_start.recv_timeout(timeout).unwrap();
+            let mut next = vec![[0; 2]; PLAYBACK_RATE];
+            next[PLAYBACK_RATE / 2..].fill([16384; 2]);
+            playback.load(next);
+            playback.follow(0.5, 2.);
+            playback.reclaim();
+            assert_eq!(first.strong_count(), 1);
+            // Keep the UI lock held through the rest of this buffer and
+            // the entire next one. The audio thread must finish anyway.
+            let _held = playback.clips.lock();
+            resume.send(()).unwrap();
+            wait_for_output.recv_timeout(timeout).unwrap();
+        });
+        assert_eq!(first.strong_count(), 1);
+        playback.reclaim();
+        assert_eq!(first.strong_count(), 0);
+    }
 
     #[test]
     fn only_terminal_stream_errors_require_reopening() {

@@ -199,8 +199,11 @@ are display-only. The usual webcam inset and microphone settings still
 apply to the buffered movie.
 
 Review uses the included FFmpeg helper. The preview scales to at most 1280 pixels
-wide and steps at the capture mode’s nominal frame rate. Playback uses
-the monitor output and changes pitch with speed. Save re-encodes the
+wide and steps at the capture mode’s nominal frame rate. During review
+the monitor mutes live game sound and plays only the replay. Pausing
+the replay silences the monitor. Recordings keep their live sound.
+
+Playback changes pitch with speed. Save re-encodes the
 selected interval at source resolution with libx264 and AAC so the
 start can fall between keyframes. Allow space for the snapshot and the
 output file. The ordinary B and number-key saves still copy the original
