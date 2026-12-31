@@ -61,6 +61,32 @@ impl Rewind {
         }
     }
 
+    /// Start a review of a copy of the buffer. `write` is the replay
+    /// writer: it fills the path it is given and then calls back, on its
+    /// own thread, where the helper is made ready too.
+    fn prepare(
+        &mut self,
+        fps: f64,
+        size: [usize; 2],
+        ctx: egui::Context,
+        write: impl FnOnce(PathBuf, Copied) -> Result<(), &'static str>,
+    ) -> Result<(), Refused> {
+        let dir = media::temporary("nightport-rewind-").map_err(Refused::NoFolder)?;
+        let source = dir.path().join(media::SOURCE);
+        let helper = self.helper.clone();
+        let (tx, rx) = channel();
+        let copied: Copied = Box::new(move |result| {
+            let _ = tx.send(result.and_then(|(_, seconds)| {
+                let executable = helper.executable()?;
+                Ok(Arc::new(Movie { dir, duration_secs: seconds, fps, size, executable }))
+            }));
+            ctx.request_repaint();
+        });
+        write(source, copied).map_err(Refused::Writer)?;
+        self.pending = Some(rx);
+        Ok(())
+    }
+
     pub fn finish(mut self, stop_recording: impl FnOnce(), audio: &audio::Shared, limit: Duration) {
         stop_recording();
         if let Some(export) = &self.export {
@@ -77,6 +103,18 @@ impl Rewind {
             let _ = job.worker.join();
         }
     }
+}
+
+/// What the replay writer calls with the copy's path and length.
+type Copied = Box<dyn FnOnce(Result<(PathBuf, f64), String>) + Send>;
+
+/// Why a review did not start.
+#[derive(Debug)]
+enum Refused {
+    /// The temporary folder could not be made.
+    NoFolder(std::io::Error),
+    /// The replay writer is busy or has nothing yet.
+    Writer(&'static str),
 }
 
 #[derive(Clone, Copy)]
@@ -96,38 +134,23 @@ struct Player {
     last_tick: Instant,
     drag: Option<Handle>,
 }
-/// The playback speeds, in the order the speed button steps through them.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Rate {
-    Normal,
-    Double,
-    Quarter,
-    Half,
-}
+/// The playback speeds and their labels, in the order the speed button
+/// steps through them.
+const RATES: [(f64, &str); 4] = [(1., "1×"), (2., "2×"), (0.25, "¼×"), (0.5, "½×")];
+
+/// One of `RATES`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Rate(usize);
+
 impl Rate {
     fn factor(self) -> f64 {
-        match self {
-            Self::Normal => 1.,
-            Self::Double => 2.,
-            Self::Quarter => 0.25,
-            Self::Half => 0.5,
-        }
+        RATES[self.0].0
     }
     fn label(self) -> &'static str {
-        match self {
-            Self::Normal => "1×",
-            Self::Double => "2×",
-            Self::Quarter => "¼×",
-            Self::Half => "½×",
-        }
+        RATES[self.0].1
     }
     fn next(self) -> Self {
-        match self {
-            Self::Normal => Self::Double,
-            Self::Double => Self::Quarter,
-            Self::Quarter => Self::Half,
-            Self::Half => Self::Normal,
-        }
+        Self((self.0 + 1) % RATES.len())
     }
 }
 
@@ -153,7 +176,7 @@ impl Timeline {
             end: None,
             playing: false,
             preview_until: None,
-            rate: Rate::Normal,
+            rate: Rate::default(),
         }
     }
     fn range(&self) -> (f64, f64) {
@@ -244,25 +267,12 @@ impl App {
         let width = w.min(1280) as usize;
         let size = [width, ((width as f64 / aspect).round() as usize).clamp(1, 1440)];
         let fps = opts.fps.clamp(1., 240.);
-        let dir = match media::temporary("nightport-rewind-") {
-            Ok(d) => d,
-            Err(e) => {
-                self.notify(e.to_string(), None, true);
-                return;
-            }
-        };
-        let helper = self.rewind.helper.clone();
-        let (tx, rx) = channel();
-        let ctx = ctx.clone();
-        match self.recorder.save_replay(None, dir.path().join(media::SOURCE), move |result| {
-            let _ = tx.send(result.and_then(|(_, seconds)| {
-                let executable = helper.executable()?;
-                Ok(Arc::new(Movie { dir, duration_secs: seconds, fps, size, executable }))
-            }));
-            ctx.request_repaint();
-        }) {
-            Ok(()) => self.rewind.pending = Some(rx),
-            Err(e) => self.notify(e, None, false),
+        let prepared =
+            self.rewind.prepare(fps, size, ctx.clone(), |path, done| self.recorder.save_replay(None, path, done));
+        match prepared {
+            Ok(()) => {}
+            Err(Refused::NoFolder(e)) => self.notify(e.to_string(), None, true),
+            Err(Refused::Writer(e)) => self.notify(e, None, false),
         }
     }
     pub(super) fn leave_rewind(&mut self) {
@@ -643,7 +653,7 @@ mod tests {
 
     #[test]
     fn the_speed_button_steps_through_every_rate_and_back() {
-        let rates: Vec<_> = std::iter::successors(Some(Rate::Normal), |r| Some(r.next())).take(5).collect();
+        let rates: Vec<_> = std::iter::successors(Some(Rate::default()), |r| Some(r.next())).take(5).collect();
         assert_eq!(rates.iter().map(|r| r.label()).collect::<Vec<_>>(), ["1×", "2×", "¼×", "½×", "1×"]);
         assert_eq!(rates.iter().map(|r| r.factor()).collect::<Vec<_>>(), [1., 2., 0.25, 0.5, 1.]);
     }
@@ -671,7 +681,8 @@ mod tests {
         assert_eq!(t.range(), (23., 87.));
         t.apply(ReviewCommand::Preview);
         assert_eq!(t.pos, 23.);
-        t.rate = Rate::Half;
+        t.rate = Rate(3);
+        assert_eq!(t.rate.factor(), 0.5);
         t.advance(64.);
         assert_eq!(t.pos, 55.);
         t.advance(66.);

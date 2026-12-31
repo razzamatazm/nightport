@@ -10,7 +10,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
@@ -313,6 +313,18 @@ pub(super) struct Buffer {
     tape: Arc<Tape>,
 }
 
+/// A replay buffer's tape starting or stopping, as the UI is told of it.
+enum TapeNews {
+    Opened(Arc<Tape>),
+    Closed(Arc<Tape>),
+}
+
+/// The running buffer's tape as the UI last heard, and its news since.
+struct ShownTape {
+    news: Receiver<TapeNews>,
+    tape: Option<Arc<Tape>>,
+}
+
 pub struct Recorder {
     /// Frames the current recording has been given, and has been too busy for.
     pub written: AtomicU32,
@@ -334,9 +346,11 @@ pub struct Recorder {
     /// Buffers for prepared frames. Only the capture's thread takes this.
     pictures: Mutex<picture::Pool>,
     pub(super) replay: Mutex<Replay>,
-    /// The running buffer's tape again, where the UI reads it without
-    /// waiting on the capture's thread. Set wherever `replay.buffer` is.
-    replay_tape: Mutex<Option<Arc<Tape>>>,
+    /// The running buffer's tape again, for the UI. The capture's thread
+    /// only sends news of it and never takes `replay_tape`, so it cannot
+    /// wait there on the UI.
+    replay_news: Sender<TapeNews>,
+    replay_tape: Mutex<ShownTape>,
     /// The same counts for the replay buffer.
     pub replay_frames: AtomicU32,
     pub replay_skipped: AtomicU32,
@@ -362,11 +376,7 @@ impl Recorder {
     /// comes through here.
     fn close_later(&self, buffer: Option<Buffer>) {
         if let Some(buffer) = buffer {
-            let mut shown = self.replay_tape.lock();
-            if shown.as_ref().is_some_and(|tape| Arc::ptr_eq(tape, &buffer.tape)) {
-                *shown = None;
-            }
-            drop(shown);
+            let _ = self.replay_news.send(TapeNews::Closed(buffer.tape.clone()));
             self.later(move || {
                 buffer.stream.close();
                 buffer.tape.close();
@@ -375,6 +385,7 @@ impl Recorder {
     }
 
     pub fn new() -> Arc<Self> {
+        let (replay_news, news) = channel();
         let recorder = Arc::new(Self {
             written: AtomicU32::new(0),
             skipped: AtomicU32::new(0),
@@ -391,7 +402,8 @@ impl Recorder {
             heard: Mutex::new(0.0),
             pictures: Mutex::default(),
             replay: Mutex::default(),
-            replay_tape: Mutex::default(),
+            replay_news,
+            replay_tape: Mutex::new(ShownTape { news, tape: None }),
             replay_frames: AtomicU32::new(0),
             replay_skipped: AtomicU32::new(0),
             replay_yielded: AtomicU32::new(0),
@@ -448,7 +460,22 @@ impl Recorder {
 
     /// How much the replay buffer holds, while it runs.
     pub fn replay_held(&self) -> Option<Held> {
-        self.replay_tape.lock().as_ref().map(|tape| tape.held())
+        let tape = {
+            let mut shown = self.replay_tape.lock();
+            while let Ok(news) = shown.news.try_recv() {
+                match news {
+                    TapeNews::Opened(tape) => shown.tape = Some(tape),
+                    // A buffer can be closed after the next one opened.
+                    TapeNews::Closed(tape) => {
+                        if shown.tape.as_ref().is_some_and(|shown| Arc::ptr_eq(shown, &tape)) {
+                            shown.tape = None;
+                        }
+                    }
+                }
+            }
+            shown.tape.clone()
+        };
+        tape.map(|tape| tape.held())
     }
 
     /// True until the replay save and its completion callback have finished.
@@ -682,7 +709,7 @@ impl Recorder {
                 self.replay_frames.store(0, Ordering::Relaxed);
                 self.replay_skipped.store(0, Ordering::Relaxed);
                 self.replay_yielded.store(0, Ordering::Relaxed);
-                *self.replay_tape.lock() = Some(tape.clone());
+                let _ = self.replay_news.send(TapeNews::Opened(tape.clone()));
                 replay.buffer = Some(Buffer { stream, tape });
             }
             Err(e) => self.lose_replay(replay, e),

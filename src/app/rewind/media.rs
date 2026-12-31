@@ -29,14 +29,25 @@ static EMBEDDED: Option<&[u8]> = None;
 
 // Shared by all reviews in the window. The replay-save worker prepares the
 // portable helper, and the directory goes away with the app, not on Esc.
-#[derive(Default)]
 pub(super) struct Helper {
+    embedded: Option<&'static [u8]>,
     extracted: Mutex<Option<TempDir>>,
 }
 
+impl Default for Helper {
+    fn default() -> Self {
+        Self { embedded: EMBEDDED, extracted: Mutex::default() }
+    }
+}
+
 impl Helper {
+    #[cfg(test)]
+    fn embedding(bytes: &'static [u8]) -> Self {
+        Self { embedded: Some(bytes), extracted: Mutex::default() }
+    }
+
     pub fn executable(&self) -> Result<PathBuf, String> {
-        if let Some(bytes) = EMBEDDED {
+        if let Some(bytes) = self.embedded {
             return self.extract(bytes).map_err(|e| format!("Could not prepare the bundled FFmpeg: {e}"));
         }
         let app = std::env::current_exe().map_err(|e| format!("Could not locate Nightport: {e}"))?;
@@ -98,20 +109,23 @@ fn remove_abandoned_scratch(dir: &Path) -> io::Result<()> {
             continue;
         }
         let marker = entry.path();
-        let Ok(meta) = marker.symlink_metadata() else { continue };
-        if !meta.is_file() {
+        let scratch = marker.with_extension("mp4");
+        let unclaimed = |meta: fs::Metadata| {
+            meta.is_file() && meta.modified().is_ok_and(|at| at.elapsed().is_ok_and(|age| age > UNCLAIMED))
+        };
+        // An export locks its marker before it makes the MP4. Until the
+        // MP4 is there, taking the lock here could make that export fail.
+        if !scratch.exists() && !marker.symlink_metadata().is_ok_and(unclaimed) {
             continue;
         }
         let Ok(lock) = File::open(&marker) else { continue };
         if lock.try_lock().is_err() {
             continue;
         }
-        let scratch = marker.with_extension("mp4");
         let orphaned = match fs::remove_file(scratch) {
             Ok(()) => true,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                meta.modified().is_ok_and(|at| at.elapsed().is_ok_and(|age| age > UNCLAIMED))
-            }
+            // The name may have gone to a new export since the look above.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => lock.metadata().is_ok_and(unclaimed),
             Err(_) => false,
         };
         if orphaned {
@@ -209,7 +223,8 @@ impl Movie {
         // A kill closes the pipe, so this read ends either way.
         let mut bytes = Vec::new();
         let read = pipe.read_to_end(&mut bytes);
-        let finished = process.lock().child.take().and_then(|mut child| child.wait().ok());
+        drop(pipe);
+        let finished = Process::reap(process);
         if read.is_ok() && finished.is_some_and(|status| status.success()) {
             decode_stereo(&bytes)
         } else {
@@ -314,6 +329,24 @@ impl Process {
     pub fn stop(&mut self) {
         self.stopped = true;
         self.kill();
+    }
+    /// Wait for the child to exit. It stays where `stop` can reach it,
+    /// and the lock is let go between looks: a child can close its
+    /// output and still never exit.
+    fn reap(process: &Mutex<Self>) -> Option<std::process::ExitStatus> {
+        loop {
+            {
+                let mut active = process.lock();
+                match active.child.as_mut()?.try_wait() {
+                    Ok(None) => {}
+                    exited => {
+                        active.child = None;
+                        return exited.ok().flatten();
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -465,37 +498,31 @@ mod tests {
             fs::create_dir(&elsewhere).unwrap();
             settings::rerun_test_in_child(&data, Some(&elsewhere));
             assert_eq!(fs::read_dir(data).unwrap().count(), 0, "the review left files behind");
-            assert_eq!(fs::read_dir(elsewhere).unwrap().count(), 0, "the review wrote to the temporary folder");
             return;
         }
-        // What opening Live rewind does short of the buffer and the window:
-        // the replay writer fills the copy, then its callback readies the helper.
+        // Opening Live rewind as the app does, with a stand-in for the
+        // buffer: the replay writer fills the copy and readies the helper.
         let root = settings::data_dir().unwrap();
         let recorder = Recorder::new();
-        let helper = Helper::default();
-        let dir = temporary("nightport-rewind-").unwrap();
-        let source = dir.path().join(SOURCE);
-        let (prepared, movie) = channel();
-        let extract = |bytes: &[u8]| helper.extract(bytes).unwrap();
-        let executable = extract(b"first");
-        let ready = executable.clone();
-        recorder
-            .write_replay(
-                source,
-                |path| fs::write(path, b"replay").map(|()| 1.).map_err(|e| e.to_string()),
-                move |result| {
-                    let seconds = result.unwrap().1;
-                    let movie = Movie { dir, duration_secs: seconds, fps: 30., size: [160, 90], executable: ready };
-                    prepared.send(movie).unwrap();
-                },
-            )
+        let mut rewind = Rewind { helper: Arc::new(Helper::embedding(b"first")), ..Default::default() };
+        rewind
+            .prepare(30., [160, 90], egui::Context::default(), |path, done| {
+                recorder.write_replay(
+                    path,
+                    |path| fs::write(path, b"replay").map(|()| 1.).map_err(|e| e.to_string()),
+                    done,
+                )
+            })
             .unwrap();
-        let movie = movie.recv_timeout(Duration::from_secs(5)).unwrap();
+        let movie = rewind.pending.as_ref().unwrap().recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
         assert_eq!(fs::read(movie.source()).unwrap(), b"replay");
-        assert!(movie.source().starts_with(&root));
-        assert!(movie.executable.starts_with(&root));
-        assert_eq!(extract(b"second"), executable);
-        assert_eq!(fs::read(&executable).unwrap(), b"first");
+        assert_eq!(fs::read(&movie.executable).unwrap(), b"first");
+        assert_eq!(rewind.helper.executable().unwrap(), movie.executable);
+        // Looked at while the review holds its files, so one written and removed again would show.
+        let mut held: Vec<_> = fs::read_dir(&root).unwrap().map(|entry| entry.unwrap().path()).collect();
+        held.sort();
+        assert_eq!(held, [movie.executable.parent().unwrap(), movie.dir.path()]);
+        assert_eq!(fs::read_dir(std::env::temp_dir()).unwrap().count(), 0, "the review wrote to the temporary folder");
     }
 
     #[test]
@@ -538,80 +565,93 @@ mod tests {
         assert!(!helper_dir.exists());
     }
 
-    /// The process id a stand-in helper wrote once it was running.
+    /// A shell script standing in for FFmpeg, once it is running. It
+    /// writes its process id beside itself and then never finishes.
     #[cfg(unix)]
-    fn started(pid_file: &Path) -> String {
-        let start = Instant::now();
-        loop {
-            if let Ok(pid) = fs::read_to_string(pid_file) {
-                if !pid.trim().is_empty() {
-                    return pid.trim().to_owned();
+    struct StandIn {
+        pid: String,
+    }
+
+    #[cfg(unix)]
+    impl StandIn {
+        /// A movie whose helper is `script`, and where that will say it started.
+        fn movie(helper: &Helper, script: &str) -> (Movie, PathBuf) {
+            use std::os::unix::fs::PermissionsExt;
+            let executable = helper.extract(format!("#!/bin/sh\n{script}").as_bytes()).unwrap();
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+            let started = executable.with_extension("exe.pid");
+            let dir = temporary("nightport-rewind-").unwrap();
+            let movie = Movie { dir, executable, duration_secs: 1., fps: 30., size: [16, 16] };
+            File::create_new(movie.source()).unwrap();
+            (movie, started)
+        }
+
+        fn started(pid_file: &Path) -> Self {
+            let start = Instant::now();
+            loop {
+                if let Ok(pid) = fs::read_to_string(pid_file) {
+                    if !pid.trim().is_empty() {
+                        return Self { pid: pid.trim().to_owned() };
+                    }
                 }
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(5));
             }
-            assert!(start.elapsed() < Duration::from_secs(5));
-            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        fn signal(&self, signal: &str) -> bool {
+            Command::new("kill").args([signal, &self.pid]).output().unwrap().status.success()
+        }
+
+        /// Quit, and how long the wait after stopping the recording took.
+        /// Quit has to return by itself and leave no child behind.
+        fn quit(&self, rewind: Rewind, limit: Duration) -> Duration {
+            let (finished, exit) = channel();
+            let worker = std::thread::spawn(move || {
+                let mut stopped = None;
+                rewind.finish(|| stopped = Some(Instant::now()), &audio::Shared::new(1.), limit);
+                finished.send(stopped.unwrap().elapsed()).unwrap();
+            });
+            let Ok(wait) = exit.recv_timeout(Duration::from_secs(2)) else {
+                self.signal("-KILL");
+                panic!("quit blocked on the helper");
+            };
+            worker.join().unwrap();
+            assert!(!self.signal("-0"), "child was not reaped");
+            wait
         }
     }
 
     #[cfg(unix)]
     #[test]
     fn quit_ends_a_stuck_sound_decode_without_waiting_for_it() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = temporary("nightport-rewind-").unwrap();
-        let replay = dir.path().to_owned();
-        let helper = Arc::new(Helper::default());
-        // Hold the pipe open and never write to it.
-        let executable = helper.extract(b"#!/bin/sh\necho $$ > \"$0.pid\"\nkill -STOP $$\n").unwrap();
-        let pid_file = executable.with_extension("exe.pid");
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
-        let movie = Arc::new(Movie { dir, executable, duration_secs: 1., fps: 30., size: [16, 16] });
-        File::create_new(movie.source()).unwrap();
-        let (job, sound) = SoundJob::start(movie);
-        let rewind = Rewind { sound_jobs: vec![job], helper, ..Default::default() };
-        let pid = started(&pid_file);
-        let signal = |sig: &str| Command::new("kill").args([sig, &pid]).output().unwrap().status.success();
-        let (finished, exit) = channel();
-        let worker = std::thread::spawn(move || {
+        // Stuck holding the pipe open, and stuck after closing it: the
+        // read has ended by then, and the wait for the exit must not
+        // keep quit from the child.
+        for script in ["echo $$ > \"$0.pid\"\nkill -STOP $$\n", "exec >&-\necho $$ > \"$0.pid\"\nkill -STOP $$\n"] {
+            let helper = Arc::new(Helper::default());
+            let (movie, started) = StandIn::movie(&helper, script);
+            let replay = movie.dir.path().to_owned();
+            let (job, sound) = SoundJob::start(Arc::new(movie));
+            let rewind = Rewind { sound_jobs: vec![job], helper, ..Default::default() };
             // The export's limit is not the sound's: nothing is left to play it.
-            rewind.finish(|| {}, &audio::Shared::new(1.), Duration::from_secs(60));
-            finished.send(()).unwrap();
-        });
-        if exit.recv_timeout(Duration::from_secs(2)).is_err() {
-            signal("-KILL");
-            panic!("quit blocked on the sound decode");
+            let wait = StandIn::started(&started).quit(rewind, Duration::from_secs(60));
+            assert!(wait < Duration::from_millis(500), "quit took {wait:?}");
+            assert!(sound.recv().unwrap().is_empty());
+            assert!(!replay.exists());
         }
-        worker.join().unwrap();
-        assert!(!signal("-0"), "child was not reaped");
-        assert!(sound.recv().unwrap().is_empty());
-        assert!(!replay.exists());
     }
 
     #[cfg(unix)]
     #[test]
     fn quit_stops_recording_before_timing_out_a_stuck_export() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = temporary("nightport-test-").unwrap();
-        let dir = temporary("nightport-rewind-").unwrap();
-        let replay = dir.path().to_owned();
         let helper = Arc::new(Helper::default());
         // Write to FFmpeg's last argument, then stop indefinitely, without a grandchild.
-        let executable = helper
-            .extract(
-                br#"#!/bin/sh
-for output do :; done
-printf partial > "$output"
-echo $$ > "$0.pid"
-kill -STOP $$
-"#,
-            )
-            .unwrap();
-        let helper_dir = executable.parent().unwrap().to_owned();
-        let pid_file = executable.with_extension("exe.pid");
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
-        let movie = Movie { dir, executable, duration_secs: 1., fps: 30., size: [16, 16] };
-        File::create_new(movie.source()).unwrap();
+        let script = "for output do :; done\nprintf partial > \"$output\"\necho $$ > \"$0.pid\"\nkill -STOP $$\n";
+        let (movie, started) = StandIn::movie(&helper, script);
+        let replay = movie.dir.path().to_owned();
+        let helper_dir = movie.executable.parent().unwrap().to_owned();
         let (clip, claim) = saving::movie(root.path(), "clip").unwrap();
         let (result, exported) = channel();
         let export = Export::start(move |quit| {
@@ -619,25 +659,13 @@ kill -STOP $$
             drop(claim);
         });
         let rewind = Rewind { export: Some(export), helper, ..Default::default() };
-        let pid = started(&pid_file);
-        let signal = |sig: &str| Command::new("kill").args([sig, &pid]).output().unwrap().status.success();
+        let child = StandIn::started(&started);
         let scratch: Vec<_> =
             fs::read_dir(root.path()).unwrap().flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
         let limit = Duration::from_millis(100);
-        let (finished, exit) = channel();
-        let worker = std::thread::spawn(move || {
-            let mut stopped = None;
-            rewind.finish(|| stopped = Some(Instant::now()), &audio::Shared::new(1.), limit);
-            finished.send(stopped.unwrap().elapsed()).unwrap();
-        });
-        let Ok(wait) = exit.recv_timeout(Duration::from_secs(2)) else {
-            signal("-KILL");
-            panic!("quit blocked on the export");
-        };
-        worker.join().unwrap();
+        let wait = child.quit(rewind, limit);
         assert!(wait >= limit, "recording ran into the export wait");
         assert!(wait < limit + Duration::from_millis(500), "quit took {wait:?}");
-        assert!(!signal("-0"), "child was not reaped");
         assert_eq!(exported.recv().unwrap().unwrap_err(), "Clip export timed out");
         assert_eq!(scratch.len(), 2);
         assert!(scratch.contains(&scratch[0].with_extension("lock")));
