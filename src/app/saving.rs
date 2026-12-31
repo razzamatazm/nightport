@@ -1,7 +1,7 @@
 //! Screenshots and recordings.
 
 use std::fs::{self, File};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::Path;
 
 use super::*;
@@ -30,25 +30,139 @@ fn reserve<T>(
 /// AVAssetWriter needs a path that does not yet exist. Claim a neighbouring
 /// name until the writer is done, even if it takes a while to see a frame.
 /// Only the marker belongs to this guard, never the movie.
-pub(super) struct MovieClaim(PathBuf);
+pub(super) struct MovieClaim {
+    marker: PathBuf,
+    owner: Option<File>,
+}
+
+const OWNER: &str = "nightport.owner";
+const SIGNATURE: &[u8] = b"Nightport movie reservation\n";
+
+impl MovieClaim {
+    fn new(marker: PathBuf) -> io::Result<Self> {
+        fs::create_dir(&marker)?;
+        let mut claim = Self { marker, owner: None };
+        #[cfg(windows)]
+        hide_marker(&claim.marker)?;
+        let owner = claim.owner.insert(File::create_new(claim.marker.join(OWNER))?);
+        // Publish the signature only under lock. A sweep that opens the
+        // file before us sees an incomplete reservation and passes it by.
+        owner.lock()?;
+        owner.write_all(SIGNATURE)?;
+        Ok(claim)
+    }
+}
 
 impl Drop for MovieClaim {
     fn drop(&mut self) {
-        let _ = fs::remove_dir(&self.0);
+        if let Some(owner) = self.owner.take() {
+            // Unlink while still locked. Windows can defer deletion until close.
+            if fs::remove_file(self.marker.join(OWNER)).is_err() {
+                return;
+            }
+            drop(owner);
+        }
+        let _ = fs::remove_dir(&self.marker);
+    }
+}
+
+#[cfg(windows)]
+const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+
+#[cfg(windows)]
+fn hide_marker(marker: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetFileAttributesW(path: *const u16, attributes: u32) -> i32;
+    }
+    let path: Vec<_> = marker.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: path is a live, nul-terminated UTF-16 string for the duration of the call.
+    if unsafe { SetFileAttributesW(path.as_ptr(), FILE_ATTRIBUTE_HIDDEN) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn abandoned(marker: PathBuf) -> Option<MovieClaim> {
+    let path = marker.join(OWNER);
+    // An empty marker could belong to an older Nightport or a save just starting.
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() != SIGNATURE.len() as u64 {
+        return None;
+    }
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Allow unlink, but never hold a second handle across another
+        // owner's removal and reuse of the same name.
+        const FILE_SHARE_DELETE: u32 = 4;
+        options.share_mode(FILE_SHARE_DELETE);
+    }
+    lock_abandoned(marker, options.open(path).ok()?)
+}
+
+fn lock_abandoned(marker: PathBuf, mut owner: File) -> Option<MovieClaim> {
+    owner.try_lock().ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // We may have opened the previous owner's file just before it
+        // was unlinked and only acquired its lock after the name was reused.
+        let held = owner.metadata().ok()?;
+        let current = marker.join(OWNER).symlink_metadata().ok()?;
+        if (held.dev(), held.ino()) != (current.dev(), current.ino()) {
+            return None;
+        }
+    }
+    let mut bytes = [0; SIGNATURE.len()];
+    owner.read_exact(&mut bytes).ok()?;
+    if bytes != SIGNATURE {
+        return None;
+    }
+    Some(MovieClaim { marker, owner: Some(owner) })
+}
+
+fn remove_abandoned(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_str().is_some_and(|s| s.starts_with(".Nightport ") && s.ends_with(".mp4.lock"))
+            && entry.file_type().is_ok_and(|t| t.is_dir())
+        {
+            drop(abandoned(entry.path()));
+        }
+    }
+}
+
+fn sweep_once(dir: &Path) {
+    static USED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    let mut used = USED.lock();
+    if used.iter().any(|path| path == dir) {
+        return;
+    }
+    // A large recordings folder must never hold up the recorder.
+    let folder = dir.to_owned();
+    if std::thread::Builder::new().spawn(move || remove_abandoned(&folder)).is_ok() {
+        used.push(dir.to_owned());
     }
 }
 
 pub(super) fn movie(dir: &Path, stem: &str) -> io::Result<(PathBuf, MovieClaim)> {
-    reserve(dir, stem, "mp4", |path| {
+    let output = reserve(dir, stem, "mp4", |path| {
         let marker = path.with_file_name(format!(".{}.lock", path.file_name().unwrap().to_string_lossy()));
-        fs::create_dir(&marker)?;
-        let claim = MovieClaim(marker);
+        let claim = MovieClaim::new(marker)?;
         match path.symlink_metadata() {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(claim),
             Err(e) => Err(e),
             Ok(_) => Err(ErrorKind::AlreadyExists.into()),
         }
-    })
+    })?;
+    sweep_once(dir);
+    Ok(output)
 }
 
 fn reserve_png(dir: &Path, stem: &str) -> io::Result<(PathBuf, File)> {
@@ -329,6 +443,90 @@ mod tests {
         }
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 4);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn first_save_clears_a_crashed_save_marker_but_keeps_the_movie_and_live_claims() {
+        const STEM: &str = "Nightport Clip 2026-01-01 at 12.00.00";
+        if std::env::var_os("NIGHTPORT_TEST_SAVE_CHILD").is_some() {
+            let dir = settings::data_dir().unwrap();
+            remove_abandoned(&dir);
+            let (path, claim) = movie(&dir, STEM).unwrap();
+            assert_eq!(path, dir.join(format!("{STEM} (2).mp4")));
+            fs::write(path, b"partial movie").unwrap();
+            // Exit without running Drop. Only the OS releases this lock.
+            std::mem::forget(claim);
+            return;
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let live = MovieClaim::new(dir.join(format!(".{STEM}.mp4.lock"))).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap(), "--test-threads=4"])
+            .env("NIGHTPORT_TEST_SAVE_CHILD", "1")
+            .env("NIGHTPORT_DATA_DIR", dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let stale = dir.join(format!(".{STEM} (2).mp4.lock"));
+        assert!(stale.is_dir());
+        let (_, _claim) = movie(dir, "Nightport Replay 2026-01-01 at 12.00.00").unwrap();
+        let start = Instant::now();
+        while stale.exists() {
+            assert!(start.elapsed() < Duration::from_secs(5), "stale claim survived first use");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(live.marker.join(OWNER).is_file());
+        assert_eq!(fs::read(dir.join(format!("{STEM} (2).mp4"))).unwrap(), b"partial movie");
+    }
+
+    #[test]
+    fn cleanup_leaves_unpublished_and_unrecognised_markers_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let marker = dir.join(".Nightport 2026-01-01 at 12.00.00.mp4.lock");
+        fs::create_dir(&marker).unwrap();
+        remove_abandoned(dir);
+        assert!(marker.is_dir());
+        let path = marker.join(OWNER);
+        let mut file = File::create_new(&path).unwrap();
+        remove_abandoned(dir);
+        assert!(path.is_file());
+        file.lock().unwrap();
+        file.write_all(SIGNATURE).unwrap();
+        remove_abandoned(dir);
+        assert!(path.is_file());
+        drop(file);
+        let other = dir.join(".other.mp4.lock");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join(OWNER), SIGNATURE).unwrap();
+        fs::write(&path, [0; SIGNATURE.len()]).unwrap();
+        remove_abandoned(dir);
+        assert!(other.join(OWNER).is_file());
+        assert!(path.is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delayed_cleanup_cannot_remove_a_reused_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let marker = root.path().join(".Nightport 2026-01-01 at 12.00.00.mp4.lock");
+        let first = MovieClaim::new(marker.clone()).unwrap();
+        let delayed = File::open(marker.join(OWNER)).unwrap();
+        drop(first);
+        let _second = MovieClaim::new(marker.clone()).unwrap();
+        assert!(lock_abandoned(marker.clone(), delayed).is_none());
+        assert!(marker.join(OWNER).is_file());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_save_marker_is_hidden_in_explorer() {
+        use std::os::windows::fs::MetadataExt;
+        let root = tempfile::tempdir().unwrap();
+        let (_, claim) = movie(root.path(), "Nightport 2026-01-01 at 12.00.00").unwrap();
+        assert_ne!(claim.marker.metadata().unwrap().file_attributes() & FILE_ATTRIBUTE_HIDDEN, 0);
     }
 
     #[test]
