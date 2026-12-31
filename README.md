@@ -26,7 +26,7 @@ every shortcut. Click one there to change it. These are the defaults:
 | --- | --- |
 | `Enter` | Start or stop live capture |
 | `F` or double-click | Toggle full screen |
-| `Esc` | Close Settings or the mixer, or leave full screen |
+| `Esc` | Close the open panel, as a click outside it does, or leave full screen |
 | `,` | Open or close Settings |
 | `R` or `Space` | Start or stop recording |
 | `K` | Pause or resume recording while the game stays live |
