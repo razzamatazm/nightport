@@ -51,6 +51,9 @@ impl App {
         if let Some(name) = script.mic.as_ref().map(|name| name.to_lowercase()) {
             self.settings.mic_device =
                 self.devices.audio.inputs.iter().find(|d| d.name.to_lowercase().contains(&name)).map(|d| d.id.clone());
+            if self.settings.mic_device.is_none() {
+                say!("no microphone has {name} in its name");
+            }
         }
         self.saved = self.settings.clone();
         let steps = Steps::new(&script);
@@ -190,6 +193,9 @@ impl App {
         };
         if test.script.menu_dump {
             say!("{}", self.menu.dump().trim_end());
+        }
+        if test.script.record && test.rec_began.is_none() {
+            say!("nothing was recorded: no picture came");
         }
         if self.settings.replay_on {
             let held = self.recorder.replay_held().unwrap_or_default();

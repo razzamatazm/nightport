@@ -44,7 +44,7 @@ pub struct Script {
     pub(super) mic_meter: bool,
     pub(super) window_info: bool,
     pub(super) menu_dump: bool,
-    record: bool,
+    pub(super) record: bool,
     rec_leave: bool,
     rec_seconds: Duration,
     /// When to save a replay, and how many of its last seconds, or all.
@@ -135,11 +135,18 @@ impl Script {
         run.keep_settings = args.iter().any(|a| a == "--keep-settings");
         if run.keep_settings {
             run.settings = load();
+            // `--use-folders` would write to these. Only folders named on
+            // the command line are for tests.
+            (run.settings.recordings_dir, run.settings.screenshots_dir) = (None, None);
         }
         let mut sets = Vec::new();
         let mut args = args.iter();
         while let Some(flag) = args.next() {
-            let mut value = || args.next().cloned().ok_or(format!("{flag} needs a value"));
+            let mut value = || {
+                // The next flag is not this one's value.
+                let next = args.next().filter(|value| !value.starts_with("--"));
+                next.cloned().ok_or(format!("{flag} needs a value"))
+            };
             macro_rules! read {
                 ($read:expr) => {{
                     let text = value()?;
@@ -295,6 +302,19 @@ mod tests {
     }
 
     #[test]
+    fn a_remembered_folder_is_not_kept() {
+        let args = |line: &str| line.split(' ').map(String::from).collect::<Vec<_>>();
+        let load = || Settings {
+            recordings_dir: Some("/Users/someone/Movies".into()),
+            screenshots_dir: Some("/Users/someone/Pictures".into()),
+            ..Settings::default()
+        };
+        let line = "--ui-shot x.png --keep-settings --use-folders --set recordings_dir=/tmp/scratch";
+        let s = Script::parse(&args(line), load).unwrap().unwrap().settings;
+        assert_eq!((s.recordings_dir, s.screenshots_dir), (Some("/tmp/scratch".into()), None));
+    }
+
+    #[test]
     fn settings_are_set_in_order_over_what_the_other_flags_set() {
         let s = script("--set fps=30 --4k --circle --set volume=0.5 --set volume=0.75").settings;
         assert_eq!((s.width, s.height, s.fps, s.volume), (3840, 2160, 30.0, 0.75));
@@ -315,6 +335,9 @@ mod tests {
             ("--set volume=loud", "--set volume=loud: invalid type: string \"loud\", expected f32"),
             ("--set volume", "--set volume: write it as NAME=VALUE"),
             ("--set", "--set needs a value"),
+            // The next flag is not a value.
+            ("--mic --rec", "--mic needs a value"),
+            ("--menu-click --menu-dump", "--menu-click needs a value"),
             // One that is gone, and several passed as one word.
             ("--h264", "no test flag is called --h264"),
             ("--rec-seconds ten", "--rec-seconds cannot be ten"),
@@ -407,6 +430,24 @@ mod tests {
                 (20_000, Step::SaveReplay(None)),
                 (125_000, Step::SaveReplay(Some(15))),
                 (128_000, Step::Picture),
+            ]
+        );
+    }
+
+    #[test]
+    fn menu_clicks_move_a_recording_and_not_a_replay_save() {
+        let click = |path: &str| Step::MenuClick(path.into());
+        assert_eq!(
+            times("--rec --rec-seconds 3.8 --replay-save 5:15 --menu-click A --menu-click B --menu-click C"),
+            [
+                (5500, Step::Record),
+                (8800, Step::Screenshot),
+                (9300, Step::StopRecording),
+                (5000, Step::SaveReplay(Some(15))),
+                (1000, click("A")),
+                (2500, click("B")),
+                (4000, click("C")),
+                (10_000, Step::Picture),
             ]
         );
     }

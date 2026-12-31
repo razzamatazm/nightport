@@ -54,7 +54,7 @@ printed as `saved PATH`, and each notice the window shows as `notice: TEXT`.
 | `--menu-dump` | Print the menu bar as built: every title, shortcut, check mark and disabled item. |
 | `--menu-click PATH` | Choose a menu item as a click would, for example `"View>Stats"`. The application menu is `App`. Repeatable; they run 1.5 s apart from the first second, and the run lengthens to fit them. |
 | `--window-info` | Print the window's size, position, display and level before each menu click and before the picture is saved. |
-| `--keep-settings` | Load and save settings as a normal launch does, to test what a relaunch remembers. Use with `NIGHTPORT_DATA_DIR`. `--set` and the other flags that set something still apply, and are saved. |
+| `--keep-settings` | Load and save settings as a normal launch does, to test what a relaunch remembers. Use with `NIGHTPORT_DATA_DIR`. `--set` and the other flags that set something still apply, and are saved. The two folder settings are not kept, so that `--use-folders` only writes where the command says. |
 
 `--set` takes the name a setting has in `settings.json` (the fields of
 `Settings` in `src/settings.rs`) and its value as written there:
@@ -78,13 +78,15 @@ A new setting can be set this way as soon as it is saved. The ones used most:
 | `codec=h264`, `codec=hevc` | Force the recording codec. |
 | `quality=compact`, `quality=high` | The Quality setting. |
 | `replay_on=true` | Instant replay. The run prints what the buffer took, skipped and holds at the end. |
-| `replay_seconds=N` | Its Length setting. |
+| `replay_seconds=N` | Its Length setting: 15, 30, 60 or 120. Others go to one of these. |
 | `recordings_dir=PATH`, `screenshots_dir=PATH` | The two folder settings. Ignored, as in any test run, unless `--use-folders` is given. |
 
 `--set` is applied after the other flags, in the order given, except that
 `--mic` picks its microphone last. An unknown setting or flag, or a value
-that cannot be used, is reported before the window opens, and the run ends
-with exit code 2.
+of the wrong kind, is reported before the window opens, and the run ends
+with exit code 2. A run goes on without a microphone when none has the
+name `--mic` gives, and without a recording when no picture comes for
+`--rec`, and says so.
 
 Mouse input cannot be driven this way, `--press` does not test the system's
 own handling of a key, and the saved picture is
