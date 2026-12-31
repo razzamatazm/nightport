@@ -103,11 +103,11 @@ impl Changing {
                 panel_frame(1.0).inner_margin(egui::Margin::same(16)).show(ui, |ui| {
                     let scroll = egui::ScrollArea::vertical().max_height(max_height).min_scrolled_height(max_height);
                     scroll.show(ui, |ui| {
-                        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                        ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
                         ui.set_width(if wide { 2.0 * COLUMN + GAP } else { COLUMN });
                         ui.label(RichText::new("Keyboard shortcuts").size(15.0).strong().color(FG));
-                        let mut groups = |ui: &mut egui::Ui, groups: [Group; 2]| {
-                            for group in groups {
+                        let mut groups = |ui: &mut egui::Ui, groups: &[Group]| {
+                            for &group in groups {
                                 section(ui, group.title());
                                 for spec in ALL.iter().filter(|s| s.group == group) {
                                     let waits = self.listening.filter(|l| l.action == spec.action);
@@ -119,19 +119,20 @@ impl Changing {
                                 }
                             }
                         };
-                        let (left, right) = ([Group::General, Group::Recording], [Group::Picture, Group::Sound]);
+                        let (left, right) =
+                            ([Group::General, Group::Recording, Group::Sound], [Group::Picture, Group::Review]);
                         if wide {
                             ui.spacing_mut().item_spacing.x = GAP;
                             ui.columns_const(|[a, b]| {
                                 for ui in [&mut *a, &mut *b] {
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                 }
-                                groups(a, left);
-                                groups(b, right);
+                                groups(a, &left);
+                                groups(b, &right);
                             });
                         } else {
-                            groups(ui, left);
-                            groups(ui, right);
+                            groups(ui, &left);
+                            groups(ui, &right);
                         }
 
                         ui.add_space(8.0);
@@ -187,11 +188,10 @@ fn give(shortcuts: &mut Shortcuts, lost: &mut Vec<Lost>, listening: Listening, c
     let source = place_of(chord);
     let target = old.or(filled).and_then(place_of);
 
-    let from = shortcuts.assign(action, old, chord);
-    let taken = from.map(|from| {
+    for from in shortcuts.assign(action, old, chord) {
         let index = row(&before, lost, from).iter().position(|(c, _)| *c == chord).unwrap_or(0);
-        Lost { action: from, chord, index }
-    });
+        lost.push(Lost { action: from, chord, index });
+    }
     if let Some(place) = target.or(source).filter(|p| places[*p].1) {
         let index = places[..place].iter().filter(|(c, is_lost)| !is_lost && *c != chord).count();
         shortcuts.place(action, chord, index);
@@ -204,7 +204,6 @@ fn give(shortcuts: &mut Shortcuts, lost: &mut Vec<Lost>, listening: Listening, c
             close_gap(lost, action, if stays { target } else { source });
         }
     }
-    lost.extend(taken);
     drop_returned(shortcuts, lost);
 }
 
@@ -267,7 +266,10 @@ fn shortcut_row(
             let text = RichText::new(chord.label()).size(12.5);
             if *is_lost {
                 let button = egui::Button::new(text.color(CORAL).strikethrough()).stroke(Stroke::new(1.0, CORAL));
-                let now = shortcuts.action(*chord).map_or("something else", |a| a.spec().label);
+                let now = shortcuts
+                    .action(*chord, false)
+                    .or_else(|| shortcuts.action(*chord, true))
+                    .map_or("something else", |a| a.spec().label);
                 let tip = format!("Now does “{now}”. Click to choose another.");
                 if ui.add(button).on_hover_text(tip).clicked() {
                     click = Some(Click::Listen(Listening { action, old: None, lost: Some(*chord) }));
@@ -308,7 +310,7 @@ mod tests {
 
     /// Recording's row, lost places in brackets. By default "R Space Mod+R".
     fn recording(s: &Shortcuts, lost: &[Lost]) -> String {
-        let name = |c: Chord| ["R", "Space", "Mod+R", "J", "G"].into_iter().find(|n| chord(n) == c).unwrap();
+        let name = |c: Chord| ["R", "Space", "Mod+R", "J", "G", "H"].into_iter().find(|n| chord(n) == c).unwrap();
         let place = |(c, is_lost)| if is_lost { format!("[{}]", name(c)) } else { name(c).to_string() };
         row(s, lost, Action::Record).into_iter().map(place).collect::<Vec<_>>().join(" ")
     }
@@ -337,12 +339,12 @@ mod tests {
         press(&mut changing, &mut s, &["J"]);
         assert!(!changing.listening());
         assert_eq!(recording(&s, &changing.lost), "J Space Mod+R");
-        assert_eq!((s.action(chord("J")), s.action(chord("R"))), (Some(Action::Record), None));
+        assert_eq!((s.action(chord("J"), false), s.action(chord("R"), false)), (Some(Action::Record), None));
         // By one the action has already: the old one goes all the same.
         changing.listen(change(Action::Record, "J"));
         press(&mut changing, &mut s, &["Space"]);
         assert_eq!(recording(&s, &changing.lost), "Space Mod+R");
-        assert_eq!(s.action(chord("J")), None);
+        assert_eq!(s.action(chord("J"), false), Some(Action::Rewind));
         // By itself.
         changing.listen(change(Action::Record, "Space"));
         press(&mut changing, &mut s, &["Space"]);
@@ -361,7 +363,7 @@ mod tests {
             changing.listen(change(Action::Mute, "A"));
             press(&mut changing, &mut s, &["R"]);
             assert_eq!(s.chords(Action::Mute), [chord("R")]);
-            assert_eq!(s.action(chord("A")), None);
+            assert_eq!(s.action(chord("A"), false), None);
             assert_eq!(recording(&s, &changing.lost), "[R] Space Mod+R");
             (s, changing)
         };
@@ -370,7 +372,7 @@ mod tests {
         changing.listen(fill(Action::Record, "R"));
         press(&mut changing, &mut s, &["G"]);
         assert_eq!(recording(&s, &changing.lost), "G Space Mod+R");
-        assert_eq!(s.action(chord("R")), Some(Action::Mute));
+        assert_eq!(s.action(chord("R"), false), Some(Action::Mute));
         // It is taken back.
         let (mut s, mut changing) = taken();
         changing.listen(fill(Action::Record, "R"));
@@ -439,7 +441,7 @@ mod tests {
         changing.listen(fill(Action::Record, "Space"));
         press(&mut changing, &mut s, &["Escape"]);
         assert_eq!(recording(&s, &changing.lost), "R [Space] Mod+R");
-        assert_eq!(s.action(chord("Space")), Some(Action::Mute));
+        assert_eq!(s.action(chord("Space"), false), Some(Action::Mute));
     }
 
     #[test]
@@ -449,11 +451,13 @@ mod tests {
             give(&mut s, &mut lost, add(Action::Mute), chord(first));
             give(&mut s, &mut lost, add(Action::Mirror), chord(second));
             assert_eq!(recording(&s, &lost), "[R] [Space] Mod+R");
-            give(&mut s, &mut lost, fill(Action::Record, "Space"), chord("J"));
-            assert_eq!(recording(&s, &lost), "[R] J Mod+R");
-            give(&mut s, &mut lost, fill(Action::Record, "R"), chord("G"));
-            assert_eq!(recording(&s, &lost), "G J Mod+R");
-            assert!(lost.is_empty());
+            give(&mut s, &mut lost, fill(Action::Record, "Space"), chord("G"));
+            assert_eq!(recording(&s, &lost), "[R] G Mod+R");
+            give(&mut s, &mut lost, fill(Action::Record, "R"), chord("H"));
+            assert_eq!(recording(&s, &lost), "H G Mod+R");
+            // Space also left the review player's row.
+            assert_eq!(lost.len(), 1);
+            assert_eq!(lost[0].action, Action::Review(shortcuts::Command::TogglePlay));
         }
     }
 

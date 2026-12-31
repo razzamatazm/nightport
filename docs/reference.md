@@ -190,11 +190,12 @@ picture shows with bars at the sides; nothing is cropped.
 
 ## Live rewind
 
-Press Left or J to pin a copy of the current replay buffer. The ordinary
-replay writer creates an MP4 in a temporary directory. The deck scrubs
-that copy while the live feed continues to the recorder and the movable
-monitor. The monitor and deck are display-only. The usual webcam inset
-and microphone settings still apply to the buffered movie.
+Press Left or J, or choose File → Live Rewind, to pin a copy of the
+current replay buffer. The ordinary replay writer creates an MP4 in a
+temporary directory. The deck scrubs that copy while the live feed
+continues to the recorder and the movable monitor. The monitor and deck
+are display-only. The usual webcam inset and microphone settings still
+apply to the buffered movie.
 
 Review uses the included FFmpeg helper. The preview scales to at most 1280 pixels
 wide and steps at the capture mode’s nominal frame rate. Playback uses
@@ -202,7 +203,8 @@ the monitor output and changes pitch with speed. Save re-encodes the
 selected interval at source resolution with libx264 and AAC so the
 start can fall between keyframes. Allow space for the snapshot and the
 output file. The ordinary B and number-key saves still copy the original
-compressed frames directly.
+compressed frames directly. They share the replay writer with Live rewind,
+so a save requested while it writes the review copy is refused.
 
 ## Instant replay
 
@@ -256,17 +258,23 @@ picture under the frame, double-click to reset the framing. Settings, Webcam
 inset, Outline switches between wide, square and circle. Recordings and
 screenshots carry the inset exactly as framed.
 
-The menu bar carries the same actions, with these shortcuts. A bare key
-pressed with Cmd held does nothing unless it is listed here.
-
-Every shortcut can be changed in the shortcuts panel (`?`, the toolbar's
-keyboard button, Help in the menu, or Settings, General): click one and press
-the new keys, or + to add another, up to three for an action. Keys that
+Open the shortcuts panel with `?`, the toolbar's keyboard button, Help
+in the menu, or Settings, General. Click a shortcut and press the new
+keys, or click + to add another, up to three for an action. Keys that
 already did something else move to the new action. Their old place is outlined
 in red until it is given new keys or the panel closes. Cmd-Q, Cmd-W, Cmd-H,
 Cmd-M, Tab, Esc and the copy, cut and paste keys cannot be given out. On the
 Mac a menu item shows the first of its shortcuts that has Cmd in it. The
 settings file holds only what was changed, under `shortcuts`.
+
+The **While reviewing** group applies when Live rewind is open and no
+panel or menu covers it. Some defaults do two jobs. For example, Space
+controls recording during live play and playback during review. Changing
+one row leaves the other alone. Giving Space to a third action moves it
+from both rows. Esc closes a panel first, then leaves review, then exits
+full screen.
+
+The Mac menu bar uses these shortcuts by default.
 
 | Shortcut | Action |
 | --- | --- |

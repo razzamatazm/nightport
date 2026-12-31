@@ -55,21 +55,29 @@ while you play, even when recording is paused.
 
 ## Live rewind
 
-With instant replay on, press **←** or click the rewind button. Nightport
-opens a paused copy of the buffer ten seconds before its end. The game
-keeps running in the small live view. Drag it, close it with **×**, or
-press **L** to hide or restore it. This view and the controls stay out of
-recordings. Press **Esc** to return to live play.
+With instant replay on, press **←** or **J**, click the rewind button,
+or choose **File → Live Rewind**. Nightport opens a paused copy of the
+buffer ten seconds before its end. The game keeps running in the small
+live view. Drag it, close it with **×**, or press **L** to hide or
+restore it. This view and the controls stay out of recordings. Press
+**Esc** to return to live play.
 
-- Drag the timeline or use **← / →** to jump ten seconds. **Space** plays
-  or pauses. **, / .** step one frame. Click the speed to cycle through
-  1×, 2×, ¼× and ½×.
+These are the default review keys. Change them under **While reviewing**
+in the **?** panel.
+
+- Drag the timeline, press **←** or **J** to go back ten seconds, or
+  press **→** to go forward ten seconds. **Space** plays or pauses.
+  **, / .** step one frame. Click the speed to cycle through 1×, 2×,
+  ¼× and ½×.
 - Press **I** at the start of a clip and **O** at the end, or drag the
   gold handles. **V** previews your selection and **X** clears it.
   Click **Save** to export the selection to your recordings folder.
   The default is up to 15 seconds ending at the playhead.
-- The timeline stays fixed while you review it. **R**, **S**, **B** and
-  **1–4** still act on live capture.
+- The timeline stays fixed while you review it. Recording (**R**) and
+  screenshots (**S**) still use live capture. Replay saves (**B** and
+  **1–4**) use the rolling buffer. Nightport refuses these saves while
+  it writes the review copy. If you see “Still saving the last replay”,
+  try again when “Preparing replay…” disappears.
 
 Nightport downloads include FFmpeg. Live rewind makes a temporary MP4
 while you review footage and removes it after review and export finish.
