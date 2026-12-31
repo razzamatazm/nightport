@@ -7,6 +7,8 @@ cd "$(dirname "$0")/.."
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 # The Microsoft Store's build, which leaves out the check for updates.
-cargo clippy --all-targets --no-default-features -- -D warnings
+cargo clippy --all-targets --no-default-features --features bundle -- -D warnings
+# Compile the portable Windows helper without updates or a real FFmpeg build.
+NIGHTPORT_FFMPEG="$PWD/Cargo.toml" cargo clippy --all-targets --no-default-features --features embed-ffmpeg -- -D warnings
 cargo test --quiet
 echo "native checks passed"

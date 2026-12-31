@@ -14,7 +14,7 @@
 
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -179,31 +179,25 @@ pub fn save(ring: &Ring, upto: f64, last: f64, frame: f64, path: &Path) -> Resul
         clip.fragments[0].from
     );
 
-    static COUNT: AtomicU32 = AtomicU32::new(0);
-    let count = COUNT.fetch_add(1, Ordering::Relaxed);
-    let scratch =
-        |what: &str| std::env::temp_dir().join(format!("nightport-replay-{}-{count}-{what}.mp4", std::process::id()));
-    let (picture, sound) = (scratch("picture"), clip.sound.as_ref().map(|_| scratch("sound")));
-    let spilled = spill(&clip.header, &clip.fragments, &picture).and_then(|()| match (&clip.sound, &sound) {
-        (Some((header, fragments)), Some(sound)) => spill(header, fragments, sound),
-        _ => Ok(()),
-    });
-    let result = spilled.and_then(|()| copy_samples(&picture, sound.as_deref(), path, &clip, frame));
-    let _ = std::fs::remove_file(&picture);
-    if let Some(sound) = &sound {
-        let _ = std::fs::remove_file(sound);
-    }
-    result
+    let picture = spill(&clip.header, &clip.fragments)?;
+    let sound = clip.sound.as_ref().map(|(header, fragments)| spill(header, fragments)).transpose()?;
+    copy_samples(&picture, sound.as_deref(), path, &clip, frame)
 }
 
 /// Write one writer's fragments out as they are: a fragmented MP4.
-fn spill(header: &[u8], fragments: &[Fragment], path: &Path) -> Result<(), String> {
-    let mut file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+fn spill(header: &[u8], fragments: &[Fragment]) -> Result<tempfile::TempPath, String> {
+    let root = crate::settings::data_dir().unwrap_or_else(std::env::temp_dir);
+    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let mut file = tempfile::Builder::new()
+        .prefix("nightport-replay-")
+        .suffix(".mp4")
+        .tempfile_in(root)
+        .map_err(|e| e.to_string())?;
     file.write_all(header).map_err(|e| e.to_string())?;
     for fragment in fragments {
         file.write_all(&fragment.data).map_err(|e| e.to_string())?;
     }
-    Ok(())
+    Ok(file.into_temp_path())
 }
 
 /// One track on its way from the scratch file to the clip.
@@ -481,9 +475,30 @@ fn copy_samples(from: &Path, sound: Option<&Path>, to: &Path, clip: &Clip, frame
     }
 }
 
+// Feed a generated second of video to the same MP4 writer a recording uses,
+// exercising the replay spill without opening a camera or an encoder.
+#[cfg(test)]
+pub(crate) fn write_test_recording(source: &Path, recording: &Path) {
+    let ring = Ring::new(0., 15);
+    ring.set_header(Kind::Picture, vec![]);
+    ring.push(Kind::Picture, 0., 1., std::fs::read(source).unwrap());
+    save(&ring, 1., 1., 1. / 30., recording).unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_tracks_spill_under_the_test_directory_when_set() {
+        let root = crate::settings::data_dir().unwrap_or_else(std::env::temp_dir);
+        let picture = spill(b"picture", &[]).unwrap();
+        let sound = spill(b"sound", &[]).unwrap();
+        assert_eq!(picture.parent().unwrap().canonicalize().unwrap(), root.canonicalize().unwrap());
+        assert_eq!(sound.parent(), picture.parent());
+        assert_eq!(std::fs::read(&picture).unwrap(), b"picture");
+        assert_eq!(std::fs::read(&sound).unwrap(), b"sound");
+    }
 
     /// A box: its size, its type, its contents.
     fn boxed(kind: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {

@@ -1,45 +1,130 @@
 //! A pinned replay is an ordinary Nightport movie. Decode away from both
 //! capture and UI, keeping just the latest requested picture in memory.
 use super::*;
-use std::io::Read;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
+use tempfile::{NamedTempFile, TempDir, TempPath};
+
+pub(super) const SOURCE: &str = "buffer.mp4";
 
 pub(super) struct Movie {
-    pub dir: tempfile::TempDir,
+    pub dir: TempDir,
     pub seconds: f64,
     pub fps: f64,
     pub size: [usize; 2],
     pub executable: PathBuf,
 }
 
-// The portable Windows download stays one file. Its private
-// replay directory outlives every decoder and any pending clip export.
-#[cfg(all(windows, feature = "bundle", feature = "updates"))]
-pub(super) fn executable(dir: &tempfile::TempDir) -> Result<PathBuf, String> {
-    let path = dir.path().join("ffmpeg.exe");
-    std::fs::write(&path, include_bytes!(env!("NIGHTPORT_FFMPEG")))
-        .map_err(|e| format!("Could not prepare the bundled FFmpeg: {e}"))?;
-    Ok(path)
+pub(super) fn temporary(prefix: &str) -> io::Result<TempDir> {
+    let root = settings::data_dir().unwrap_or_else(std::env::temp_dir);
+    fs::create_dir_all(&root)?;
+    tempfile::Builder::new().prefix(prefix).tempdir_in(root)
 }
 
-#[cfg(not(all(windows, feature = "bundle", feature = "updates")))]
-pub(super) fn executable(_: &tempfile::TempDir) -> Result<PathBuf, String> {
-    let mut dirs: Vec<_> = std::env::var_os("PATH").map(|v| std::env::split_paths(&v).collect()).unwrap_or_default();
-    if let Ok(app) = std::env::current_exe() {
-        if let Some(parent) = app.parent() {
-            dirs.insert(0, parent.to_owned());
-        }
+// Shared by all reviews in the window. The replay-save worker prepares the
+// portable helper, and the directory goes away with the app, not on Esc.
+#[derive(Default)]
+pub(super) struct Helper {
+    #[cfg(any(test, all(windows, feature = "embed-ffmpeg")))]
+    extracted: Mutex<Option<TempDir>>,
+}
+
+impl Helper {
+    #[cfg(all(windows, feature = "embed-ffmpeg"))]
+    pub fn executable(&self) -> Result<PathBuf, String> {
+        self.extract(include_bytes!(env!("NIGHTPORT_FFMPEG")))
+            .map_err(|e| format!("Could not prepare the bundled FFmpeg: {e}"))
     }
-    #[cfg(target_os = "macos")]
-    dirs.extend([PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")]);
-    dirs.into_iter()
+
+    #[cfg(any(test, all(windows, feature = "embed-ffmpeg")))]
+    fn extract(&self, bytes: &[u8]) -> io::Result<PathBuf> {
+        let mut extracted = self.extracted.lock();
+        if let Some(dir) = extracted.as_ref() {
+            return Ok(dir.path().join("ffmpeg.exe"));
+        }
+        let dir = temporary("nightport-ffmpeg-")?;
+        let path = dir.path().join("ffmpeg.exe");
+        fs::write(&path, bytes)?;
+        *extracted = Some(dir);
+        Ok(path)
+    }
+
+    #[cfg(not(all(windows, feature = "embed-ffmpeg")))]
+    pub fn executable(&self) -> Result<PathBuf, String> {
+        let app = std::env::current_exe().map_err(|e| format!("Could not locate Nightport: {e}"))?;
+        find_helper(&app, cfg!(feature = "bundle"), || {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let dirs = std::env::split_paths(&path).collect::<Vec<_>>();
+            #[cfg(target_os = "macos")]
+            let dirs = dirs.into_iter().chain(["/opt/homebrew/bin".into(), "/usr/local/bin".into()]).collect();
+            dirs
+        })
+    }
+}
+
+#[cfg(any(test, not(all(windows, feature = "embed-ffmpeg"))))]
+fn find_helper(app: &Path, bundled: bool, search: impl FnOnce() -> Vec<PathBuf>) -> Result<PathBuf, String> {
+    let name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    let sibling = app.with_file_name(name);
+    if sibling.is_file() {
+        return Ok(sibling);
+    }
+    if bundled {
+        return Err("The bundled FFmpeg helper is missing. Reinstall Nightport to use Live rewind.".into());
+    }
+    search()
+        .into_iter()
         .filter(|p| p.is_absolute())
-        .map(|p| p.join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" }))
+        .map(|p| p.join(name))
         .find(|p| p.is_file())
         .ok_or_else(|| "Live rewind needs FFmpeg. Build the bundle or install FFmpeg on PATH.".into())
 }
 
+const EXPORT_PREFIX: &str = ".nightport-export-";
+const TOKEN_LEN: usize = 12;
+
+// FFmpeg must be able to write the MP4, so lock a separate file. A crash
+// releases its OS lock even if it leaves both names in the recordings folder.
+fn remove_abandoned(dir: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(dir)?.flatten() {
+        let name = entry.file_name();
+        let Some(token) = name.to_str().and_then(|s| s.strip_prefix(EXPORT_PREFIX)?.strip_suffix(".mp4")) else {
+            continue;
+        };
+        if token.len() != TOKEN_LEN || !token.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            continue;
+        }
+        let path = entry.path();
+        let marker = path.with_extension("lock");
+        if !marker.symlink_metadata().is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        let Ok(lock) = File::open(&marker) else { continue };
+        if lock.try_lock().is_ok() && fs::remove_file(path).is_ok() {
+            let _ = fs::remove_file(marker);
+        }
+    }
+    Ok(())
+}
+
+fn export_scratch(dir: &Path) -> io::Result<(TempPath, NamedTempFile)> {
+    let _ = remove_abandoned(dir);
+    let lock = tempfile::Builder::new().prefix(EXPORT_PREFIX).rand_bytes(TOKEN_LEN).suffix(".lock").tempfile_in(dir)?;
+    lock.as_file().try_lock()?;
+    let path = lock.path().with_extension("mp4");
+    // Publish the scratch name only after taking the lock. Ordinary file
+    // creation gives the clip the recording's mode, including the user's umask.
+    File::create_new(&path)?;
+    Ok((TempPath::try_from_path(path)?, lock))
+}
+
 impl Movie {
+    pub fn source(&self) -> PathBuf {
+        self.dir.path().join(SOURCE)
+    }
+
     fn input(&self, time: f64) -> Command {
         self.input_with_options(time, &[])
     }
@@ -49,23 +134,18 @@ impl Movie {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
+            use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+            cmd.creation_flags(CREATE_NO_WINDOW.0);
         }
-        cmd.args(options)
-            .args(["-nostdin", "-v", "error", "-ss", &time.to_string(), "-i"])
-            .arg(self.dir.path().join("buffer.mp4"));
+        cmd.args(options).args(["-nostdin", "-v", "error", "-ss", &time.to_string(), "-i"]).arg(self.source());
         cmd
     }
 
     pub fn export(&self, from: f64, to: f64, path: &std::path::Path) -> Result<(), String> {
         // Decode across the initial GOP so In need not fall on a keyframe.
         // Keep failed or interrupted encodes out of the finished clips.
-        let scratch = tempfile::Builder::new()
-            .prefix(".nightport-")
-            .suffix(".mp4")
-            .tempfile_in(path.parent().ok_or("Missing output folder")?)
-            .map_err(|e| e.to_string())?
-            .into_temp_path();
+        let (scratch, _lock) =
+            export_scratch(path.parent().ok_or("Missing output folder")?).map_err(|e| e.to_string())?;
         let result = self
             .input(from)
             .args([
@@ -266,23 +346,106 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bundled_helper_is_required_even_when_path_has_ffmpeg() {
+        let dir = temporary("nightport-layout-").unwrap();
+        let app = dir.path().join("Nightport");
+        let bin = dir.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+        let other = bin.join(name);
+        File::create_new(&other).unwrap();
+        let missing = find_helper(&app, true, || panic!("searched PATH")).unwrap_err();
+        assert!(missing.contains("bundled FFmpeg helper is missing"));
+        assert_eq!(find_helper(&app, false, || vec![bin]).unwrap(), other);
+        let bundled = dir.path().join(name);
+        File::create_new(&bundled).unwrap();
+        assert_eq!(find_helper(&app, true, || panic!("searched PATH")).unwrap(), bundled);
+    }
+
+    // Give the test its own data directory without changing the other tests'
+    // environment. Process exit also lets us exercise release of a crashed export's lock.
+    fn run_in_child(data: &Path) {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap(), "--test-threads=4"])
+            .env("NIGHTPORT_TEST_REWIND_CHILD", "1")
+            .env("NIGHTPORT_DATA_DIR", data)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn opening_rewind_keeps_the_copy_and_one_helper_in_the_data_dir() {
+        if std::env::var_os("NIGHTPORT_TEST_REWIND_CHILD").is_none() {
+            let root = temporary("nightport-test-").unwrap();
+            let data = root.path().join("data");
+            run_in_child(&data);
+            assert_eq!(fs::read_dir(data).unwrap().count(), 0);
+            return;
+        }
+        let root = settings::data_dir().unwrap();
+        let helper = Helper::default();
+        let dir = temporary("nightport-rewind-").unwrap();
+        let executable = helper.extract(b"first").unwrap();
+        let movie = Movie { dir, seconds: 1., fps: 30., size: [160, 90], executable };
+        File::create_new(movie.source()).unwrap();
+        assert!(movie.source().starts_with(&root));
+        assert!(movie.executable.starts_with(&root));
+        assert_eq!(helper.extract(b"second").unwrap(), movie.executable);
+        assert_eq!(fs::read(&movie.executable).unwrap(), b"first");
+    }
+
+    #[test]
+    fn a_new_export_removes_only_abandoned_scratch_files() {
+        if std::env::var_os("NIGHTPORT_TEST_REWIND_CHILD").is_some() {
+            // Exit with an unfinished MP4 and a locked marker, without running their destructors.
+            std::mem::forget(export_scratch(&settings::data_dir().unwrap()).unwrap());
+            return;
+        }
+        let dir = temporary("nightport-test-").unwrap();
+        let other = dir.path().join(".nightport-export-123456789abc.mp4");
+        File::create_new(&other).unwrap();
+        let (live, _guard) = export_scratch(dir.path()).unwrap();
+        run_in_child(dir.path());
+        assert!(live.is_file());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 5);
+        drop(export_scratch(dir.path()).unwrap());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+        assert!(live.is_file());
+        assert!(other.is_file());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "needs local FFmpeg with libx264"]
+    fn clip_mode_matches_an_avassetwriter_recording() {
+        use std::os::unix::fs::PermissionsExt;
+        let movie = generated_movie(1, 1);
+        let recording = movie.dir.path().join("recording.mp4");
+        crate::replay::write_test_recording(&movie.source(), &recording);
+        let clip = movie.dir.path().join("clip.mp4");
+        movie.export(0., 0.8, &clip).unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        eprintln!("recording {:04o}, clip {:04o}", mode(&recording), mode(&clip));
+        assert_eq!(mode(&clip), mode(&recording));
+    }
+
+    #[test]
     fn coalesced_playback_keeps_the_longer_window_but_a_jump_does_not() {
         assert_eq!(target(0, (2..=60).step_by(2), 72), (60, 72));
         assert_eq!(target(0, [2, 58, 60].into_iter(), 72), (60, SHORT_SEEK));
     }
 
     fn generated_movie(video: u32, seconds: u32) -> Arc<Movie> {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = temporary("nightport-rewind-").unwrap();
         let movie = Arc::new(Movie {
-            executable: std::env::var_os("NIGHTPORT_TEST_FFMPEG")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| executable(&dir).unwrap()),
+            executable: std::env::var_os("NIGHTPORT_TEST_FFMPEG").map_or_else(|| "ffmpeg".into(), PathBuf::from),
             dir,
             seconds: f64::from(seconds),
             fps: 30.,
             size: [160, 90],
         });
-        let source = movie.dir.path().join("buffer.mp4");
+        let source = movie.source();
         assert!(Command::new("ffmpeg")
             .args([
                 "-v",

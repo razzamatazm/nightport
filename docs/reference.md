@@ -31,8 +31,9 @@ and the Xcode command line tools. On Windows install MSYS2 UCRT64 with
 Set `NIGHTPORT_MSYS2` if MSYS2 is outside `C:\msys64`.
 
 The Mac app signs the helper inside Contents/MacOS. The portable Windows
-executable embeds it and writes it to the private replay directory for the
-duration of review. The Store package includes the helper beside the app.
+executable extracts its embedded helper into a separate temporary directory
+on the first review, reuses it across reviews and removes it on quit.
+The Store package includes the helper beside the app.
 For unbundled Cargo runs, put FFmpeg on PATH or beside the executable.
 
 The [release downloads](https://github.com/razzamatazm/nightport/releases)
