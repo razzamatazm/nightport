@@ -101,7 +101,6 @@ impl App {
             let with_audio = req.is_some_and(|r| r.audio_device_id.is_some())
                 && capture::microphone_permission() == Permission::Granted;
             let fps = req.map(|r| r.fps).unwrap_or(60.0);
-            let mut source = None;
             let mut problem = None;
             let mic = self.choice().mic;
             if mic.is_none() && self.settings.mic_device.is_some() {
@@ -110,22 +109,8 @@ impl App {
             if let Some(id) = mic {
                 if !with_audio {
                     problem = Some("the capture device has no sound to mix it into".to_string());
-                } else if self.replay_has_mic && self.mic_for.as_ref() == Some(&id) && self.mic.is_some() {
-                    // The replay buffer already mixes this microphone in,
-                    // and the recording gets the sound it is mixed into.
-                    self.rec_has_mic = true;
                 } else {
-                    match audio::open_mic(&id, self.mic_gain.clone()) {
-                        Ok((mic, s)) => {
-                            // Replaces the one a level meter may have open.
-                            self.mic = Some(mic);
-                            self.mic_for = Some(id);
-                            self.mic_error = None;
-                            self.rec_has_mic = true;
-                            source = Some(s);
-                        }
-                        Err(e) => problem = Some(e),
-                    }
+                    problem = self.mic.record(&id).err();
                 }
             }
             if let Some(e) = problem {
@@ -139,7 +124,8 @@ impl App {
             let options = record::Options {
                 with_audio,
                 fps,
-                mic: source,
+                // Whatever `self.mic` mixes in reaches this recording as it is.
+                mic: None,
                 display_aspect: shown.map(f64::from),
                 codec: self.settings.codec,
                 quality: self.settings.quality,

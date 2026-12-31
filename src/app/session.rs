@@ -1,6 +1,7 @@
 //! Keeping the capture engines in step with what should run (`Choice`).
 
 use super::choice::Choice;
+use super::microphone::Uses;
 use super::*;
 
 impl App {
@@ -62,72 +63,16 @@ impl App {
         self.replay_set = want;
     }
 
-    /// Open or close the microphone: for the replay buffer, which mixes it
-    /// in for as long as it runs, or else for the level meter in the
-    /// mixer and the settings panel. A recording that mixes the microphone in holds it
-    /// open whatever else happens, until the file has its last sound.
+    /// Tell the microphone who wants it now.
     fn sync_mic(&mut self) {
-        let recording = self.recorder.elapsed().is_some();
-        if self.rec_has_mic && (recording || self.recorder.busy()) {
-            return;
-        }
-        // A recording that has just finished leaves its microphone open and mixing.
-        let was_mixing = std::mem::take(&mut self.rec_has_mic) || self.replay_has_mic;
-        // The buffer takes the microphone up between recordings, not part
-        // way through one that began without it.
-        let for_replay = self
-            .choice()
-            .mic
-            .filter(|_| self.replay_set.as_ref().is_some_and(|replay| replay.with_audio))
-            .filter(|_| self.replay_has_mic || !recording);
-        if let Some(id) = for_replay {
-            let same = self.mic_for.as_ref() == Some(&id);
-            if same && was_mixing && self.mic.is_some() {
-                // Mixing it already: carry on with the same stream.
-                self.replay_has_mic = true;
-                return;
-            }
-            if same && self.mic.is_none() && self.mic_error.is_some() {
-                // It would not open, and nothing has changed since.
-                return;
-            }
-            self.recorder.set_mic(None);
-            self.mic = None;
-            self.mic_error = None;
-            self.replay_has_mic = false;
-            match audio::open_mic(&id, self.mic_gain.clone()) {
-                Ok((mic, source)) => {
-                    self.mic = Some(mic);
-                    self.recorder.set_mic(Some(source));
-                    self.replay_has_mic = true;
-                }
-                Err(e) => self.mic_error = Some(e),
-            }
-            self.mic_for = Some(id);
-            return;
-        }
-        if was_mixing {
-            // The file has its last sound, or the buffer is off: stop mixing.
-            self.recorder.set_mic(None);
-            self.replay_has_mic = false;
-            self.mic = None;
-            self.mic_for = None;
-        }
-        let metered = (self.settings_open || self.mixer_open) && self.mic_permission() == Permission::Granted;
-        let wanted = self.choice().mic.filter(|_| metered);
-        if wanted == self.mic_for {
-            return;
-        }
-        self.mic = None;
-        self.mic_error = None;
-        if let Some(id) = &wanted {
-            // Only the level is wanted here; the reading end is dropped.
-            match audio::open_mic(id, self.mic_gain.clone()) {
-                Ok((mic, _)) => self.mic = Some(mic),
-                Err(e) => self.mic_error = Some(e),
-            }
-        }
-        self.mic_for = wanted;
+        let wanted = self.choice().mic;
+        let uses = Uses {
+            recording: self.recorder.elapsed().is_some(),
+            finishing: self.recorder.busy(),
+            replay: self.replay_set.as_ref().is_some_and(|replay| replay.with_audio),
+            meter: (self.settings_open || self.mixer_open) && self.mic_permission() == Permission::Granted,
+        };
+        self.mic.follow(wanted, uses);
     }
 
     /// What should run now, and what the panels show of it.

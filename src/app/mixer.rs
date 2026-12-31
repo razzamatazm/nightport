@@ -35,14 +35,14 @@ impl App {
             )),
             Permission::NotDetermined => Some("Waiting for microphone access.".to_string()),
             Permission::Granted if self.choice().mic.is_none() => Some("The webcam has no microphone.".to_string()),
-            Permission::Granted => self.mic_error.clone(),
+            Permission::Granted => self.mic.error().map(str::to_string),
         }
     }
 
     pub(super) fn mixer(&mut self, ctx: &egui::Context) {
         let problem = self.mic_problem();
         let recording = self.recorder.elapsed().is_some();
-        let left_out = recording && !self.rec_has_mic && !self.replay_has_mic;
+        let left_out = recording && !self.mic.mixed_in();
         let webcam = self.choice().webcam_mic.map(|d| d.name.clone());
         let inputs = self.devices.audio.inputs.clone();
         // The game's meter shows what the speakers get.
