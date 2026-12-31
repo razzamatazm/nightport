@@ -19,7 +19,7 @@ const APP_NAME: &str = "Nightport";
 
 /// Commands that need nothing but their name. An item carries its place in
 /// this list, plus one, as its tag.
-const SIMPLE: [Command; 12] = [
+const SIMPLE: [Command; 13] = [
     Command::Quit,
     Command::CheckForUpdates,
     Command::Do(Action::Settings),
@@ -27,6 +27,7 @@ const SIMPLE: [Command; 12] = [
     Command::Do(Action::Screenshot),
     Command::Do(Action::Record),
     Command::Do(Action::Pause),
+    Command::Do(Action::Rewind),
     Command::Do(Action::SaveReplay(None)),
     Command::Do(Action::ShowRecordings),
     Command::Do(Action::Fullscreen),
@@ -285,6 +286,7 @@ impl MenuBar {
         doing(&file, Action::Screenshot);
         doing(&file, Action::Record);
         doing(&file, Action::Pause);
+        doing(&file, Action::Rewind);
         doing(&file, Action::SaveReplay(None));
         doing(&file, Action::ShowRecordings);
         separator(mtm, &file);

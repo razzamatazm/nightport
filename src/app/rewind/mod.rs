@@ -1,5 +1,6 @@
 //! Review a snapshot while capture, recording and the rolling buffer continue.
 use super::*;
+use crate::shortcuts::Command;
 mod media;
 use media::{Movie, Pictures};
 
@@ -29,6 +30,11 @@ impl Rewind {
     }
 }
 
+enum Handle {
+    In,
+    Out,
+}
+
 struct Player {
     movie: Arc<Movie>,
     pictures: Pictures,
@@ -36,7 +42,7 @@ struct Player {
     sound: Receiver<Vec<u8>>,
     timeline: Timeline,
     last: Instant,
-    drag: Option<Key>,
+    drag: Option<Handle>,
 }
 struct Timeline {
     length: f64,
@@ -80,37 +86,37 @@ impl Timeline {
             }
         }
     }
-    fn key(&mut self, key: Key) {
-        use Key::*;
-        match key {
-            ArrowLeft | J => self.seek(self.pos - 10.),
-            ArrowRight => self.seek(self.pos + 10.),
-            Comma => self.seek(self.pos - self.frame),
-            Period => self.seek(self.pos + self.frame),
-            Space => {
+    fn apply(&mut self, command: Command) {
+        use Command::*;
+        match command {
+            Back => self.seek(self.pos - 10.),
+            Forward => self.seek(self.pos + 10.),
+            StepBack => self.seek(self.pos - self.frame),
+            StepForward => self.seek(self.pos + self.frame),
+            TogglePlay => {
                 if self.pos >= self.length {
                     self.seek(0.)
                 }
                 self.playing = !self.playing;
             }
-            I => {
+            MarkIn => {
                 self.seek(self.pos);
                 self.start = Some(self.pos);
                 if self.end.is_some_and(|e| e <= self.pos) {
                     self.end = None
                 }
             }
-            O if self.pos > self.range().0 => {
+            MarkOut if self.pos > self.range().0 => {
                 self.seek(self.pos);
                 self.start = Some(self.range().0);
                 self.end = Some(self.pos);
             }
-            X => {
+            Clear => {
                 self.start = None;
                 self.end = None;
                 self.preview = false;
             }
-            V => {
+            Preview => {
                 let (a, b) = self.range();
                 if self.preview {
                     self.seek(self.pos)
@@ -122,20 +128,13 @@ impl Timeline {
                     self.preview = true;
                 }
             }
-            _ => {}
+            MarkOut => {}
         }
     }
 }
 impl App {
     pub(super) fn open_rewind(&mut self, ctx: &egui::Context) {
-        if self.rewind.active() {
-            return;
-        }
-        let Some(opts) = self.replay_set.as_ref() else {
-            self.notify("Turn on Instant replay in Settings → Recording first.", None, false);
-            return;
-        };
-        let Some((w, h)) = self.main_src.size() else { return };
+        let (Some(opts), Some((w, h))) = (&self.replay_set, self.main_src.size()) else { return };
         let aspect = opts.display_aspect.unwrap_or(w as f64 / h as f64);
         let width = w.min(1280) as usize;
         let size = [width, ((width as f64 / aspect).round() as usize).clamp(1, 1440)];
@@ -197,36 +196,16 @@ impl App {
             }
         }
     }
-    pub(super) fn rewind_key(&mut self, ctx: &egui::Context, key: Key, repeat: bool) -> bool {
-        use Key::*;
-        if !self.rewind.active() {
-            if matches!(key, ArrowLeft | J)
-                && self.settings.shortcuts.action(Chord::new(key, egui::Modifiers::NONE)).is_none()
-            {
-                if !repeat {
-                    self.open_rewind(ctx)
-                }
-                return true;
-            }
-            return false;
+    pub(super) fn review(&mut self, command: Command) {
+        if let Some(player) = &mut self.rewind.player {
+            player.timeline.apply(command);
         }
-        if !matches!(key, Escape | Space | ArrowLeft | ArrowRight | J | I | O | X | V | L | Comma | Period) {
-            return false;
-        }
-        if repeat && !matches!(key, Comma | Period | ArrowLeft | ArrowRight) {
-            return true;
-        }
-        match key {
-            Escape => self.leave_rewind(),
-            L => self.rewind.hidden = !self.rewind.hidden,
-            _ => {
-                if let Some(p) = &mut self.rewind.player {
-                    p.timeline.key(key)
-                }
-            }
-        }
-        true
     }
+
+    pub(super) fn toggle_live_view(&mut self) {
+        self.rewind.hidden = !self.rewind.hidden;
+    }
+
     fn export_clip(&mut self, ctx: &egui::Context) {
         if self.rewind.saving() {
             return;
@@ -310,9 +289,9 @@ impl Player {
         if response.drag_started() {
             let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or_default().x;
             self.drag = if (origin - left + 4.).abs() < 7. && origin < left + 1. {
-                Some(Key::I)
+                Some(Handle::In)
             } else if (origin - right - 4.).abs() < 7. {
-                Some(Key::O)
+                Some(Handle::Out)
             } else {
                 None
             };
@@ -324,15 +303,15 @@ impl Player {
         if let Some(point) = response.interact_pointer_pos().filter(|_| response.clicked() || response.dragged()) {
             let v = ((point.x - r.left()) / r.width()).clamp(0., 1.) as f64 * t.length;
             match self.drag {
-                Some(Key::I) => {
+                Some(Handle::In) => {
                     t.seek(v.min(b - t.frame));
                     t.start = Some(t.pos);
                 }
-                Some(Key::O) => {
+                Some(Handle::Out) => {
                     t.seek(v.max(a + t.frame));
                     t.end = Some(t.pos);
                 }
-                _ => t.seek(v),
+                None => t.seek(v),
             }
         }
         if !response.dragged() {
@@ -360,30 +339,30 @@ impl Player {
             chip(ui, id, rect, text, color)
         };
         if button("back", "−10", 44., FG) {
-            t.key(Key::ArrowLeft)
+            t.apply(Command::Back)
         }
         if button("play", if t.playing { "Pause" } else { "Play" }, 52., FG) {
-            t.key(Key::Space)
+            t.apply(Command::TogglePlay)
         }
         if button("next", "+10", 44., FG) {
-            t.key(Key::ArrowRight)
+            t.apply(Command::Forward)
         }
         if button("rate", &format!("{}×", t.rate), 52., FG) {
             t.rate = if t.rate >= 2. { 0.25 } else { t.rate * 2. }
         }
         if button("in", "Mark In", 65., if t.start.is_some() { GOLD } else { FG }) {
-            t.key(Key::I)
+            t.apply(Command::MarkIn)
         }
         if button("out", "Mark Out", 74., if t.end.is_some() { GOLD } else { FG }) {
-            t.key(Key::O)
+            t.apply(Command::MarkOut)
         }
         let (a, b) = t.range();
         let valid = b - a >= t.frame - 1e-6;
         if button("preview", if t.preview { "Stop" } else { "Preview" }, 68., if valid { FG } else { MUTED }) {
-            t.key(Key::V)
+            t.apply(Command::Preview)
         }
         if button("clear", "Clear", 48., MUTED) {
-            t.key(Key::X)
+            t.apply(Command::Clear)
         }
         let label = if saving { "Saving…".to_owned() } else { format!("Save {:.2}s", b - a) };
         button("save", &label, 96., if valid && !saving { TEAL } else { MUTED }) && valid && !saving
@@ -532,12 +511,12 @@ mod tests {
     fn preview_holds_both_ends_after_a_seek_and_stops_at_out() {
         let mut t = Timeline::new(120., 60.);
         t.seek(23.);
-        t.key(Key::I);
+        t.apply(Command::MarkIn);
         t.seek(87.);
-        t.key(Key::O);
+        t.apply(Command::MarkOut);
         t.seek(104.);
         assert_eq!(t.range(), (23., 87.));
-        t.key(Key::V);
+        t.apply(Command::Preview);
         assert_eq!(t.pos, 23.);
         t.rate = 0.5;
         t.advance(64.);
@@ -545,23 +524,23 @@ mod tests {
         t.advance(66.);
         assert_eq!(t.pos, 87.);
         assert!(!t.playing);
-        t.key(Key::X);
+        t.apply(Command::Clear);
         assert_eq!(t.range(), (72., 87.));
     }
 
     #[test]
     fn stepping_stays_in_bounds_and_replacing_in_clears_an_earlier_out() {
         let mut t = Timeline::new(6., 30.);
-        t.key(Key::Comma);
+        t.apply(Command::StepBack);
         assert_eq!(t.pos, 0.);
-        t.key(Key::Period);
+        t.apply(Command::StepForward);
         assert_eq!(t.pos, 1. / 30.);
-        t.key(Key::O);
-        t.key(Key::ArrowRight);
+        t.apply(Command::MarkOut);
+        t.apply(Command::Forward);
         assert_eq!(t.pos, 6.);
-        t.key(Key::I);
+        t.apply(Command::MarkIn);
         assert_eq!(t.end, None);
-        t.key(Key::V);
+        t.apply(Command::Preview);
         assert!(!t.playing);
     }
 }

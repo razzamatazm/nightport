@@ -64,6 +64,7 @@ fn menus(state: &State, displays: &[Display]) -> Vec<(&'static str, Vec<Entry>)>
         doing(Do::Screenshot, state),
         doing(Do::Record, state),
         doing(Do::Pause, state),
+        doing(Do::Rewind, state),
         doing(Do::SaveReplay(None), state),
         doing(Do::ShowRecordings, state),
         Entry::Separator,

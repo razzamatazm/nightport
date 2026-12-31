@@ -411,7 +411,8 @@ impl App {
 
     /// Do what a shortcut, a menu item or a toolbar button stands for.
     fn run(&mut self, action: Action, ctx: &egui::Context) {
-        if action.now(&self.action_state()).available == Available::No {
+        let app = self.action_state();
+        if action.now(&app).available == Available::No {
             return;
         }
         match action {
@@ -423,6 +424,16 @@ impl App {
             Action::Record => self.toggle_recording(ctx),
             Action::Pause => self.toggle_pause(),
             Action::Screenshot => self.take_screenshot(ctx),
+            Action::Rewind => {
+                if let Some(notice) = app.rewind_notice() {
+                    self.notify(notice, None, false);
+                } else {
+                    self.panel.close();
+                    self.open_rewind(ctx);
+                }
+            }
+            Action::Review(command) => self.review(command),
+            Action::LiveView => self.toggle_live_view(),
             Action::SaveReplay(last) => self.save_replay(last, ctx),
             Action::ShowRecordings => saving::show_recordings(self.settings.recordings_dir.as_deref()),
             Action::Fullscreen => self.toggle_fullscreen(ctx),
@@ -449,6 +460,8 @@ impl App {
             paused: self.recorder.paused(),
             finishing: self.recorder.busy(),
             replay_on: s.replay_on,
+            replay_running: self.replay_set.is_some() && self.recorder.replay_held().is_some(),
+            reviewing: self.rewind.active(),
             replay_saving: self.recorder.replay_saving(),
             panel: self.panel.which(),
             fullscreen: self.fullscreen,
@@ -621,16 +634,11 @@ impl App {
             if focused && !chord.is_command() {
                 continue;
             }
-            if !covered
-                && self.panel.which().is_none()
-                && chord == Chord::new(chord.key, egui::Modifiers::NONE)
-                && self.rewind_key(ctx, chord.key, repeat)
-            {
-                continue;
-            }
             if chord == Chord::new(Key::Escape, egui::Modifiers::NONE) && !covered && !repeat {
                 if self.panel.which().is_some() {
                     self.panel.close();
+                } else if self.rewind.active() {
+                    self.leave_rewind();
                 } else if self.fullscreen {
                     self.toggle_fullscreen(ctx);
                 }
@@ -641,10 +649,10 @@ impl App {
                 quit(ctx);
                 continue;
             }
-            let Some(action) = self.settings.shortcuts.action(chord) else {
+            let reviewing = self.rewind.active() && self.panel.which().is_none() && !covered;
+            let Some(action) = self.settings.shortcuts.action(chord, reviewing) else {
                 continue;
             };
-            // Holding a key down is one press, except for the volume.
             if (!repeat || action.repeats()) && !menu::handles(&self.settings.shortcuts, action, chord) {
                 self.run(action, ctx);
             }

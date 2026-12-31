@@ -299,11 +299,9 @@ impl App {
                         let glyph = if app.recording { icon::STOP_CIRCLE } else { icon::RECORD };
                         let tip = self.tip(Action::Record, &app);
                         self.dock_button(ui, &app, Action::Record, glyph, CORAL, tip);
+                        let tip = self.tip(Action::Rewind, &app);
+                        self.dock_button(ui, &app, Action::Rewind, icon::REWIND, TEAL, tip);
                         if app.replay_on {
-                            if tool(ui, icon::REWIND, Tip::new("Live rewind", vec!["←".into()]), false, TEAL).clicked()
-                            {
-                                self.open_rewind(ctx);
-                            }
                             let tip = self.tip(Action::SaveReplay(None), &app).more(self.tip_keys(&[
                                 (Action::SaveReplay(Some(15)), "Last 15 s"),
                                 (Action::SaveReplay(Some(30)), "30 s"),

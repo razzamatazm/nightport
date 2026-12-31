@@ -11,6 +11,20 @@ use serde::{Deserialize, Serialize};
 
 const MAC: bool = cfg!(target_os = "macos");
 
+/// Commands shared by the timeline buttons and review shortcuts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    Back,
+    Forward,
+    StepBack,
+    StepForward,
+    TogglePlay,
+    MarkIn,
+    MarkOut,
+    Clear,
+    Preview,
+}
+
 /// Everything a shortcut can do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -20,6 +34,9 @@ pub enum Action {
     Record,
     Pause,
     Screenshot,
+    Rewind,
+    Review(Command),
+    LiveView,
     /// Save this many of the last seconds, or all the replay buffer holds.
     SaveReplay(Option<u32>),
     ShowRecordings,
@@ -42,6 +59,7 @@ pub enum Group {
     Recording,
     Picture,
     Sound,
+    Review,
 }
 
 impl Group {
@@ -51,6 +69,7 @@ impl Group {
             Group::Recording => "Recording",
             Group::Picture => "Picture",
             Group::Sound => "Sound",
+            Group::Review => "While reviewing",
         }
     }
 }
@@ -73,13 +92,14 @@ const fn spec(action: Action, id: &'static str, label: &'static str, group: Grou
 const FULLSCREEN: &str = if MAC { "F Ctrl+Cmd+F" } else { "F F11 Alt+Enter" };
 
 /// Every action, in the order the panel lists them.
-pub static ALL: [Spec; 23] = [
+pub static ALL: [Spec; 34] = [
     spec(Action::Capture, "capture", "Start or stop capture", Group::General, "Enter"),
     spec(Action::Settings, "settings", "Settings", Group::General, "Comma Mod+Comma"),
     spec(Action::Shortcuts, "shortcuts", "Keyboard shortcuts", Group::General, "Questionmark Mod+Slash"),
     spec(Action::Record, "record", "Start or stop recording", Group::Recording, "R Space Mod+R"),
     spec(Action::Pause, "pause", "Pause or resume", Group::Recording, "K Mod+K"),
     spec(Action::Screenshot, "screenshot", "Take a screenshot", Group::Recording, "S Mod+S"),
+    spec(Action::Rewind, "rewind", "Live rewind", Group::Recording, "Left J"),
     spec(Action::SaveReplay(None), "replay", "Save the whole replay", Group::Recording, "B"),
     spec(Action::SaveReplay(Some(15)), "replay-15", "Save the last 15 s", Group::Recording, "1"),
     spec(Action::SaveReplay(Some(30)), "replay-30", "Save the last 30 s", Group::Recording, "2"),
@@ -97,6 +117,16 @@ pub static ALL: [Spec; 23] = [
     spec(Action::Mute, "mute", "Mute or unmute", Group::Sound, "A"),
     spec(Action::VolumeUp, "volume-up", "Volume up", Group::Sound, "Up"),
     spec(Action::VolumeDown, "volume-down", "Volume down", Group::Sound, "Down"),
+    spec(Action::Review(Command::Back), "back", "Back 10 seconds", Group::Review, "Left J"),
+    spec(Action::Review(Command::Forward), "forward", "Forward 10 seconds", Group::Review, "Right"),
+    spec(Action::Review(Command::StepBack), "step-back", "Back one frame", Group::Review, "Comma"),
+    spec(Action::Review(Command::StepForward), "step-forward", "Forward one frame", Group::Review, "Period"),
+    spec(Action::Review(Command::TogglePlay), "play", "Play or pause", Group::Review, "Space"),
+    spec(Action::Review(Command::MarkIn), "mark-in", "Mark In", Group::Review, "I"),
+    spec(Action::Review(Command::MarkOut), "mark-out", "Mark Out", Group::Review, "O"),
+    spec(Action::Review(Command::Clear), "clear", "Clear marks", Group::Review, "X"),
+    spec(Action::Review(Command::Preview), "preview", "Preview selection", Group::Review, "V"),
+    spec(Action::LiveView, "live-view", "Show or hide live view", Group::Review, "L"),
 ];
 
 /// The panels that open over the picture, one at a time.
@@ -121,6 +151,8 @@ pub struct AppState {
     /// The last recording is still being written to its file.
     pub finishing: bool,
     pub replay_on: bool,
+    pub replay_running: bool,
+    pub reviewing: bool,
     pub replay_saving: bool,
     pub panel: Option<Panel>,
     pub fullscreen: bool,
@@ -131,6 +163,20 @@ pub struct AppState {
     pub stats: bool,
     pub always_on_top: bool,
     pub muted: bool,
+}
+
+impl AppState {
+    pub fn rewind_notice(&self) -> Option<&'static str> {
+        if !self.replay_on {
+            Some("Instant replay is off. Turn it on in Settings, Recording.")
+        } else if !self.session || !self.replay_running {
+            Some("Instant replay is on. The replay buffer is not running yet.")
+        } else if !self.picture {
+            Some("Live rewind needs a picture.")
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,9 +203,9 @@ impl Action {
     /// The keys, both systems' menus and the toolbar all go by this.
     ///
     /// Where they differ, it is meant:
-    /// - Record while the last file is being saved, and saving a replay while
-    ///   the buffer is off, are greyed in the menus. The keys answer with a
-    ///   notice, and so does the toolbar's Record. See `Available::Explains`.
+    /// - Record while the last file is being saved, saving a replay while the
+    ///   buffer is off and Live rewind without a running buffer are greyed
+    ///   in the menus. Keys and toolbar clicks give a notice. See `Available::Explains`.
     ///   On the Mac a chord with Cmd belongs to the menu, so while its item
     ///   is greyed it does nothing.
     /// - A screenshot before the first picture, and a replay while the last
@@ -191,6 +237,10 @@ impl Action {
             Action::Record if app.finishing => Explains,
             Action::Record => Yes,
             Action::Pause => when(app.session && app.recording),
+            Action::Rewind if app.reviewing => No,
+            Action::Rewind if app.rewind_notice().is_some() => Explains,
+            Action::Rewind => Yes,
+            Action::Review(_) | Action::LiveView => when(app.reviewing),
             Action::SaveReplay(_) if app.session && !app.replay_on => Explains,
             Action::SaveReplay(_)
             | Action::Screenshot
@@ -217,6 +267,8 @@ impl Action {
             Action::Record => app.recording,
             Action::Pause => app.paused,
             Action::SaveReplay(_) => app.replay_saving,
+            Action::Rewind => app.reviewing,
+            Action::Review(_) | Action::LiveView => false,
             Action::Fullscreen => app.fullscreen,
             Action::Inset => app.inset,
             Action::Mirror => app.mirror,
@@ -250,7 +302,12 @@ impl Action {
 
     /// Goes on while the key is held.
     pub fn repeats(self) -> bool {
-        matches!(self, Action::VolumeUp | Action::VolumeDown)
+        matches!(
+            self,
+            Action::VolumeUp
+                | Action::VolumeDown
+                | Action::Review(Command::Back | Command::Forward | Command::StepBack | Command::StepForward)
+        )
     }
 
     fn defaults(self) -> Vec<Chord> {
@@ -395,7 +452,15 @@ impl Shortcuts {
         match self.chosen(action.spec().id) {
             Some(chords) => chords,
             None => {
-                let taken: Vec<Chord> = ALL.iter().filter_map(|s| self.chosen(s.id)).flatten().collect();
+                // A shared default (e.g. Space for Record and Play) stays
+                // shared when another key in either row is edited.
+                let mut taken = Vec::new();
+                for spec in &ALL {
+                    if let Some(chosen) = self.chosen(spec.id) {
+                        let defaults = spec.action.defaults();
+                        taken.extend(chosen.into_iter().filter(|c| !defaults.contains(c)));
+                    }
+                }
                 action.defaults().into_iter().filter(|c| !taken.contains(c)).collect()
             }
         }
@@ -419,10 +484,22 @@ impl Shortcuts {
         Some(stored.iter().filter_map(|c| Chord::parse(c)).filter(|c| !c.reserved()).collect())
     }
 
-    /// What pressing `chord` does. A bare key works with Shift held too,
-    /// unless that has an action of its own.
-    pub fn action(&self, chord: Chord) -> Option<Action> {
-        let find = |chord| ALL.iter().map(|s| s.action).find(|a| self.chords(*a).contains(&chord));
+    /// Review takes precedence on shared defaults. An explicit Shift
+    /// binding in either group still beats a bare key.
+    pub fn action(&self, chord: Chord, reviewing: bool) -> Option<Action> {
+        let find = |chord| {
+            let in_group = |review| {
+                ALL.iter()
+                    .filter(|s| (s.group == Group::Review) == review)
+                    .map(|s| s.action)
+                    .find(|a| self.chords(*a).contains(&chord))
+            };
+            if reviewing {
+                in_group(true).or_else(|| in_group(false))
+            } else {
+                in_group(false)
+            }
+        };
         find(chord).or_else(|| {
             let bare = chord.shift && !(chord.ctrl || chord.alt || chord.cmd);
             bare.then(|| find(Chord { shift: false, ..chord })).flatten()
@@ -430,19 +507,26 @@ impl Shortcuts {
     }
 
     /// Give `chord` to `action`, in place of `old` or as one more. Returns
-    /// the action that had it.
-    pub fn assign(&mut self, action: Action, old: Option<Chord>, chord: Chord) -> Option<Action> {
+    /// every action displaced, including shared defaults in review.
+    pub fn assign(&mut self, action: Action, old: Option<Chord>, chord: Chord) -> Vec<Action> {
         let mut chords = self.chords(action);
         if chords.contains(&chord) {
             // It is there already, so replacing `old` leaves one fewer.
             if let Some(old) = old.filter(|old| *old != chord) {
                 self.remove(action, old);
             }
-            return None;
+            return Vec::new();
         }
-        let from = ALL.iter().map(|s| s.action).find(|a| self.chords(*a).contains(&chord));
-        if let Some(chosen) = from.and_then(|from| self.0.get_mut(from.spec().id)) {
-            chosen.retain(|c| Chord::parse(c) != Some(chord));
+        let from: Vec<_> = ALL
+            .iter()
+            .map(|s| s.action)
+            .filter(|a| self.chords(*a).contains(&chord))
+            .filter(|a| !action.defaults().contains(&chord) || !a.defaults().contains(&chord))
+            .collect();
+        for previous in &from {
+            if let Some(chosen) = self.0.get_mut(previous.spec().id) {
+                chosen.retain(|c| Chord::parse(c) != Some(chord));
+            }
         }
         match old.and_then(|old| chords.iter_mut().find(|c| **c == old)) {
             Some(place) => *place = chord,
@@ -560,7 +644,11 @@ mod tests {
             assert_eq!(spec.action.defaults().len(), spec.defaults.split_whitespace().count(), "{}", spec.id);
             assert_eq!(ALL.iter().filter(|s| s.id == spec.id).count(), 1, "{}", spec.id);
             for chord in spec.action.defaults() {
-                assert_eq!(none.action(chord), Some(spec.action), "{chord:?} is given out twice");
+                assert_eq!(
+                    none.action(chord, spec.group == Group::Review),
+                    Some(spec.action),
+                    "{chord:?} is given out twice"
+                );
                 assert!(!chord.reserved());
             }
         }
@@ -573,7 +661,14 @@ mod tests {
     /// The actions that `state` greys out, those that only say why not, and
     /// those that are on.
     fn stand(state: AppState) -> [Vec<Action>; 3] {
-        let which = |test: fn(Now) -> bool| ALL.iter().map(|s| s.action).filter(|a| test(a.now(&state))).collect();
+        // Rewind and its review-only actions have their own state table below.
+        let which = |test: fn(Now) -> bool| {
+            ALL.iter()
+                .filter(|s| s.action != Action::Rewind && s.group != Group::Review)
+                .map(|s| s.action)
+                .filter(|a| test(a.now(&state)))
+                .collect()
+        };
         [which(|n| n.available == Available::No), which(|n| n.available == Available::Explains), which(|n| n.on)]
     }
 
@@ -620,6 +715,105 @@ mod tests {
             let [no, why, _] = stand(state);
             assert_eq!((no, why), (greyed, explains), "{name}");
         }
+    }
+
+    #[test]
+    fn rewind_needs_a_running_buffer_and_review_commands_need_a_snapshot() {
+        use Available::*;
+        let off = AppState::default();
+        let idle = AppState { replay_on: true, ..off };
+        let debounce = AppState { capturing: true, session: true, picture: true, ..idle };
+        let live = AppState { replay_running: true, ..debounce };
+        let reviewing = AppState { reviewing: true, ..live };
+        let disabled = Some("Instant replay is off. Turn it on in Settings, Recording.");
+        let waiting = Some("Instant replay is on. The replay buffer is not running yet.");
+        for (app, available, notice) in [
+            (off, Explains, disabled),
+            (AppState { replay_on: false, ..debounce }, Explains, disabled),
+            (idle, Explains, waiting),
+            (debounce, Explains, waiting),
+            (AppState { picture: false, ..live }, Explains, Some("Live rewind needs a picture.")),
+            (live, Yes, None),
+            (reviewing, No, None),
+        ] {
+            assert_eq!(Action::Rewind.now(&app), Now { available, on: app.reviewing, name: "Live rewind" });
+            assert_eq!(app.rewind_notice(), notice);
+            for spec in ALL.iter().filter(|s| s.group == Group::Review) {
+                assert_eq!(spec.action.now(&app).available, if app.reviewing { Yes } else { No });
+            }
+        }
+    }
+
+    #[test]
+    fn review_defaults_only_take_over_during_review() {
+        use Action::{Mixer, Record, Review, Rewind, Settings, Stats};
+        use Command::*;
+        let s = Shortcuts::default();
+        for (key, live, review) in [
+            ("Left", Rewind, Review(Back)),
+            ("J", Rewind, Review(Back)),
+            ("Space", Record, Review(TogglePlay)),
+            ("I", Stats, Review(MarkIn)),
+            ("Comma", Settings, Review(StepBack)),
+            ("V", Mixer, Review(Preview)),
+        ] {
+            assert_eq!(s.action(chord(key), false), Some(live));
+            assert_eq!(s.action(chord(key), true), Some(review));
+        }
+        for key in ["Right", "Period", "O", "X", "L"] {
+            assert_eq!(s.action(chord(key), false), None);
+        }
+        for key in ["R", "S", "B", "1", "2", "3", "4"] {
+            assert_eq!(s.action(chord(key), true), s.action(chord(key), false));
+        }
+    }
+
+    #[test]
+    fn moving_a_shared_key_reports_both_conflicts_and_honours_the_new_owner() {
+        use Action::{Record, Review, Rewind};
+        let mut s = Shortcuts::default();
+        let back = Review(Command::Back);
+        assert_eq!(s.assign(Record, Some(chord("R")), chord("J")), [Rewind, back]);
+        assert_eq!(s.chords(Rewind), [chord("Left")]);
+        assert_eq!(s.chords(back), [chord("Left")]);
+        assert_eq!(s.action(chord("J"), true), Some(Record));
+        assert_eq!(s.action(chord("Space"), true), Some(Review(Command::TogglePlay)));
+        s.remove(Record, chord("J"));
+        assert_eq!(s.action(chord("J"), false), Some(Rewind));
+        assert_eq!(s.action(chord("J"), true), Some(back));
+    }
+
+    #[test]
+    fn existing_live_bindings_are_kept_in_review() {
+        let s: Shortcuts =
+            serde_json::from_str(r#"{"record":["J"],"screenshot":["X"],"replay":["O"],"replay-15":["Period"]}"#)
+                .unwrap();
+        for (key, action) in [
+            ("J", Action::Record),
+            ("X", Action::Screenshot),
+            ("O", Action::SaveReplay(None)),
+            ("Period", Action::SaveReplay(Some(15))),
+        ] {
+            assert_eq!(s.action(chord(key), false), Some(action));
+            assert_eq!(s.action(chord(key), true), Some(action));
+        }
+    }
+
+    #[test]
+    fn rewind_and_review_bindings_move_independently_and_survive_reload() {
+        use Action::{Review, Rewind};
+        let mut s = Shortcuts::default();
+        let clear = Review(Command::Clear);
+        assert_eq!(s.assign(Rewind, Some(chord("Left")), chord("X")), [clear]);
+        assert_eq!(s.assign(clear, None, chord("Shift+J")), []);
+        let s: Shortcuts = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(s.chords(Rewind), [chord("X"), chord("J")]);
+        assert_eq!(s.action(chord("X"), false), Some(Rewind));
+        assert_eq!(s.action(chord("Left"), false), None);
+        assert_eq!(s.action(chord("Left"), true), Some(Review(Command::Back)));
+        assert_eq!(s.action(chord("J"), true), Some(Review(Command::Back)));
+        assert_eq!(s.action(chord("Shift+J"), true), Some(clear));
+        assert_eq!(s.action(chord("Shift+J"), false), Some(Rewind));
     }
 
     #[test]
@@ -683,17 +877,17 @@ mod tests {
     #[test]
     fn a_chord_given_away_leaves_its_old_action() {
         let mut s = Shortcuts::default();
-        assert_eq!(s.assign(Action::Mute, Some(chord("A")), chord("R")), Some(Action::Record));
-        assert_eq!(s.action(chord("R")), Some(Action::Mute));
-        assert_eq!(s.action(chord("A")), None);
+        assert_eq!(s.assign(Action::Mute, Some(chord("A")), chord("R")), [Action::Record]);
+        assert_eq!(s.action(chord("R"), false), Some(Action::Mute));
+        assert_eq!(s.action(chord("A"), false), None);
         assert_eq!(s.chords(Action::Record), [chord("Space"), chord("Mod+R")]);
         // From an action that was changed itself.
-        assert_eq!(s.assign(Action::Crt, None, chord("R")), Some(Action::Mute));
+        assert_eq!(s.assign(Action::Crt, None, chord("R")), [Action::Mute]);
         assert_eq!(s.chords(Action::Mute), []);
         assert_eq!(s.chords(Action::Crt), [chord("C"), chord("R")]);
         // Letting go of it gives the default back.
         s.remove(Action::Crt, chord("R"));
-        assert_eq!(s.action(chord("R")), Some(Action::Record));
+        assert_eq!(s.action(chord("R"), false), Some(Action::Record));
         s.restore();
         assert_eq!((s.changed(), s), (false, Shortcuts::default()));
     }
@@ -701,9 +895,9 @@ mod tests {
     #[test]
     fn replacing_a_shortcut_with_another_of_the_same_action_drops_the_old_one() {
         let mut s = Shortcuts::default();
-        assert_eq!(s.assign(Action::Record, Some(chord("R")), chord("Space")), None);
+        assert_eq!(s.assign(Action::Record, Some(chord("R")), chord("Space")), []);
         assert_eq!(s.chords(Action::Record), [chord("Space"), chord("Mod+R")]);
-        assert_eq!(s.action(chord("R")), None);
+        assert_eq!(s.action(chord("R"), false), None);
         // Pressing the same keys again, or adding ones it has, changes nothing.
         s.assign(Action::Record, Some(chord("Space")), chord("Space"));
         s.assign(Action::Record, None, chord("Space"));
@@ -721,7 +915,7 @@ mod tests {
         assert_eq!(s.chords(Action::Record), [chord("Space"), chord("Mod+R"), chord("J")]);
         // Not one of its own: nothing happens.
         s.place(Action::Record, chord("R"), 0);
-        assert_eq!(s.action(chord("R")), Some(Action::Mute));
+        assert_eq!(s.action(chord("R"), false), Some(Action::Mute));
     }
 
     #[test]
@@ -730,7 +924,7 @@ mod tests {
         s.remove(Action::Mirror, chord("M"));
         let back: Shortcuts = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back.chords(Action::Mirror), []);
-        assert_eq!(back.action(chord("M")), None);
+        assert_eq!(back.action(chord("M"), false), None);
     }
 
     #[test]
@@ -739,21 +933,21 @@ mod tests {
         let s: crate::settings::Settings = serde_json::from_str(json).unwrap();
         assert_eq!(s.volume, 0.5);
         assert_eq!(s.shortcuts.chords(Action::Mute), [chord("J")]);
-        assert_eq!(s.shortcuts.action(chord("D")), None);
+        assert_eq!(s.shortcuts.action(chord("D"), false), None);
     }
 
     #[test]
     fn shift_matters_only_where_it_is_a_choice() {
         let mut s = Shortcuts::default();
         // A bare key works with Shift, until that is given to something else.
-        assert_eq!(s.action(chord("Shift+S")), Some(Action::Screenshot));
+        assert_eq!(s.action(chord("Shift+S"), false), Some(Action::Screenshot));
         s.assign(Action::Crt, None, chord("Shift+S"));
-        assert_eq!(s.action(chord("Shift+S")), Some(Action::Crt));
-        assert_eq!(s.action(chord("S")), Some(Action::Screenshot));
+        assert_eq!(s.action(chord("Shift+S"), false), Some(Action::Crt));
+        assert_eq!(s.action(chord("S"), false), Some(Action::Screenshot));
         // The question mark is typed with Shift on most keyboards.
-        assert_eq!(s.action(Chord::new(Key::Questionmark, Modifiers::SHIFT)), Some(Action::Shortcuts));
+        assert_eq!(s.action(Chord::new(Key::Questionmark, Modifiers::SHIFT), false), Some(Action::Shortcuts));
         // With Cmd or Ctrl held it is another shortcut altogether.
-        assert_eq!(s.action(chord("Shift+Mod+S")), None);
+        assert_eq!(s.action(chord("Shift+Mod+S"), false), None);
     }
 
     #[test]
