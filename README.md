@@ -59,8 +59,10 @@ With instant replay on, press **←** or **J**, click the rewind button,
 or choose **File → Live Rewind**. Nightport opens a paused copy of the
 buffer ten seconds before its end. The game keeps running in the small
 live view. Drag it, close it with **×**, or press **L** to hide or
-restore it. This view and the controls stay out of recordings. Press
-**Esc** to return to live play.
+restore it. This view and the controls stay out of recordings.
+
+Live game sound is muted during review. You hear the replay while it
+plays and silence while it’s paused. Press **Esc** to return to live play.
 
 These are the default review keys. Change them under **While reviewing**
 in the **?** panel.
