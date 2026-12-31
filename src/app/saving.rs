@@ -102,6 +102,9 @@ impl App {
                 && capture::microphone_permission() == Permission::Granted;
             let fps = req.map(|r| r.fps).unwrap_or(60.0);
             let mut problem = None;
+            // The last recording may have finished since this frame began. Its
+            // microphone is let go first, or this one would carry it.
+            self.sync_mic();
             let mic = self.choice().mic;
             if mic.is_none() && self.settings.mic_device.is_some() {
                 problem = Some("the webcam has none".to_string());

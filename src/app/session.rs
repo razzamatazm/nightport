@@ -64,7 +64,7 @@ impl App {
     }
 
     /// Tell the microphone who wants it now.
-    fn sync_mic(&mut self) {
+    pub(super) fn sync_mic(&mut self) {
         let wanted = self.choice().mic;
         let uses = Uses {
             recording: self.recorder.elapsed().is_some(),
