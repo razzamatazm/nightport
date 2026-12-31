@@ -78,8 +78,13 @@ impl App {
         }
     }
 
-    pub(super) fn draw_pip(&mut self, ui: &mut egui::Ui, picture: Rect, ppp: f32) {
-        let [fx, fy, fw, fh] = self.pip_fractions();
+    pub(super) fn paint_pip(
+        &self,
+        painter: &egui::Painter,
+        picture: Rect,
+        ppp: f32,
+        [fx, fy, fw, fh]: [f32; 4],
+    ) -> (Rect, Look) {
         let rect = snap(
             Rect::from_min_size(
                 picture.min + vec2(fx * picture.width(), fy * picture.height()),
@@ -93,18 +98,24 @@ impl App {
         if look.round {
             let radius = rect.width().min(rect.height()) * 0.5;
             match painted {
-                Some(cb) => drop(ui.painter().add(cb)),
-                None => drop(ui.painter().circle_filled(rect.center(), radius, PANEL)),
+                Some(cb) => drop(painter.add(cb)),
+                None => drop(painter.circle_filled(rect.center(), radius, PANEL)),
             }
-            ui.painter().circle_stroke(rect.center(), radius + 0.5, outline);
+            painter.circle_stroke(rect.center(), radius + 0.5, outline);
         } else {
             match painted {
-                Some(cb) => drop(ui.painter().add(cb)),
-                None => drop(ui.painter().rect_filled(rect, 0.0, PANEL)),
+                Some(cb) => drop(painter.add(cb)),
+                None => drop(painter.rect_filled(rect, 0.0, PANEL)),
             }
-            ui.painter().rect_stroke(rect, 0.0, outline, egui::StrokeKind::Outside);
+            painter.rect_stroke(rect, 0.0, outline, egui::StrokeKind::Outside);
         }
+        (rect, look)
+    }
 
+    pub(super) fn draw_pip(&mut self, ui: &mut egui::Ui, picture: Rect, ppp: f32) {
+        let fractions = self.pip_fractions();
+        let (rect, look) = self.paint_pip(ui.painter(), picture, ppp, fractions);
+        let [fx, fy, fw, fh] = fractions;
         let body = ui.interact(rect, ui.scope_id().with("pip"), Sense::click_and_drag());
         // Scroll or pinch over the inset to zoom into the camera's picture.
         if body.hovered() {
