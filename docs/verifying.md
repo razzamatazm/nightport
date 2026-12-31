@@ -447,6 +447,32 @@ device numbers. That tone read 0.0354, 0.0707 and 0.1414 at gains of 0.5, 1
 and 2. The microphone indicator in the menu bar cannot be read from a test:
 `--mic-meter` reports that the app closed its stream, not what macOS shows.
 
+## A change of resolution mid-recording
+
+Settings leaves Resolution open while recording. A file holds one size of
+picture, so the first frame of another size ends it, paused or not, with
+the notice "Recording stopped: the resolution changed". The file must play
+up to there. No flag changes the resolution part way: start a recording in
+the window, change Resolution in Settings, and run
+`scripts/verify-recording.sh` on the file.
+
+Nothing but the recorder ends the file. Given 1080p frames and then 720p
+ones, the Mac's encoder took them all and scaled the second lot to 1080p,
+and the same from 720p to 1080p. Neither the encoder nor the writer
+reported an error. A change of pixel format alone it converts, so that
+does not end a recording. With the webcam inset on, though, the file loses
+the inset from there, or gets it in the wrong colours: `inset::copy` needs
+both pictures in one format.
+
+With no card, `NIGHTPORT_TEST_OUT=DIR cargo test --release -- --ignored
+--nocapture` with these names writes the files to DIR on a Mac:
+`a_change_of_resolution_leaves_a_file_that_plays`,
+`a_stopped_encoder_leaves_a_file_that_plays` and
+`sound_and_picture_end_together`. `the_frame_path_keeps_pace` hands the
+recorder ten seconds of noise at 4K60 and at 1440p120 with the replay buffer
+on, and prints the frames skipped and how long each call took. It is a check
+before a card is at hand, not in place of one.
+
 ## A card unplugged mid-recording
 
 No flag does this: start a long window recording and pull the cable.

@@ -104,6 +104,12 @@ impl InsetFeed {
         }
     }
 
+    /// Whether the webcam's side has been asked for images.
+    #[cfg(test)]
+    pub fn wanted(&self) -> bool {
+        self.want.lock().is_some()
+    }
+
     /// The newest image. While the inset is being resized this can be a
     /// frame behind the size asked for; `stamp` clips it to fit, which
     /// beats the inset blinking out of the recording.

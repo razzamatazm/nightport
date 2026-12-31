@@ -29,6 +29,11 @@ done once per frame or block for both (`Recorder::fix_levels`,
 `with_inset`, `mix`; on Windows `Recorder::prepare` and `audio`). Work that should reach files belongs there, not in
 one consumer, or the two drift.
 
+When a recording pauses, stops or is cut short is decided once for both
+systems, in `RecorderOn` (`src/record/mod.rs`), and tested there on a made up
+platform. The frame path of each system calls it (`check_shape`, `follow`,
+`cut_short`) and does not repeat it.
+
 The picture is encoded once for both. The Mac's one hardware encoder
 cannot carry two full streams of the larger pictures, so a recording and
 the replay buffer share a `Feed` (`src/encoder.rs`) and each only packages
