@@ -290,6 +290,10 @@ impl Shortcuts {
     pub fn assign(&mut self, action: Action, old: Option<Chord>, chord: Chord) -> Option<Action> {
         let mut chords = self.chords(action);
         if chords.contains(&chord) {
+            // It is there already, so replacing `old` leaves one fewer.
+            if let Some(old) = old.filter(|old| *old != chord) {
+                self.remove(action, old);
+            }
             return None;
         }
         let from = ALL.iter().map(|s| s.action).find(|a| self.chords(*a).contains(&chord));
@@ -438,6 +442,18 @@ mod tests {
         assert_eq!(s.action(chord("R")), Some(Action::Record));
         s.restore();
         assert_eq!((s.changed(), s), (false, Shortcuts::default()));
+    }
+
+    #[test]
+    fn replacing_a_shortcut_with_another_of_the_same_action_drops_the_old_one() {
+        let mut s = Shortcuts::default();
+        assert_eq!(s.assign(Action::Record, Some(chord("R")), chord("Space")), None);
+        assert_eq!(s.chords(Action::Record), [chord("Space"), chord("Mod+R")]);
+        assert_eq!(s.action(chord("R")), None);
+        // Pressing the same keys again, or adding ones it has, changes nothing.
+        s.assign(Action::Record, Some(chord("Space")), chord("Space"));
+        s.assign(Action::Record, None, chord("Space"));
+        assert_eq!(s.chords(Action::Record), [chord("Space"), chord("Mod+R")]);
     }
 
     #[test]
