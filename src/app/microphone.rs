@@ -117,6 +117,11 @@ impl<B: Backend> Microphone<B> {
         if self.recording && (uses.recording || uses.finishing) {
             return;
         }
+        if self.stream.is_some() && !uses.recording {
+            // Why a recording went without the microphone. That recording is
+            // over, and the meter's stream works.
+            self.error = None;
+        }
         // A recording that has just finished leaves its microphone open and mixing.
         let was_mixing = std::mem::take(&mut self.recording) || self.replay;
         // The buffer takes the microphone up between recordings, not part
@@ -411,5 +416,32 @@ mod tests {
         follow(&mut mic, "headset", Uses { meter: true, ..RECORDING });
         assert_eq!(state(&mic), (vec![0], None));
         assert_eq!(mic.error(), Some("headset is not connected"));
+        // Afterwards the meter shows its level again, not why the recording
+        // went without.
+        follow(&mut mic, "headset", METER);
+        assert_eq!(state(&mic), (vec![0], None));
+        assert_eq!(mic.error(), None);
+    }
+
+    #[test]
+    fn another_microphone_replaces_the_one_the_replay_buffer_has() {
+        let mut mic = microphone();
+        follow(&mut mic, "headset", REPLAY);
+        follow(&mut mic, "webcam", REPLAY);
+        assert_eq!(state(&mic), (vec![1], Some(1)));
+        // One that will not open leaves nothing mixed in, not the old one.
+        mic.backend.refuses.set(true);
+        follow(&mut mic, "headset", REPLAY);
+        assert_eq!(state(&mic), (vec![], None));
+        assert!(!mic.in_replay());
+    }
+
+    #[test]
+    fn a_recording_gets_the_microphone_it_asked_for_not_the_replay_buffers() {
+        let mut mic = microphone();
+        follow(&mut mic, "headset", REPLAY);
+        mic.record("webcam").unwrap();
+        assert_eq!(state(&mic), (vec![1], Some(1)));
+        assert_eq!(*mic.backend.opened.borrow(), ["headset", "webcam"]);
     }
 }
