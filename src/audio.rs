@@ -105,7 +105,27 @@ fn find(host: &cpal::Host, id: &str) -> Option<cpal::Device> {
 }
 
 /// Values shared between the UI and the audio callbacks.
+#[derive(Default)]
+pub struct Playback {
+    pub pcm: Vec<u8>,
+    pub seconds: f64,
+    pub speed: f64,
+}
+
+impl Playback {
+    fn next(&mut self, rate: f64) -> [f32; 2] {
+        if self.speed == 0. {
+            return [0.; 2];
+        }
+        let i = (self.seconds * 48000.) as usize * 4;
+        self.seconds += self.speed / rate;
+        let Some(pair) = self.pcm.get(i..i + 4) else { return [0.; 2] };
+        [i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32768., i16::from_le_bytes([pair[2], pair[3]]) as f32 / 32768.]
+    }
+}
+
 pub struct Shared {
+    pub playback: parking_lot::Mutex<Option<Playback>>,
     volume: AtomicU32,
     muted: AtomicBool,
     peak: AtomicU32,
@@ -116,6 +136,7 @@ pub struct Shared {
 impl Shared {
     pub fn new(volume: f32) -> Arc<Self> {
         Arc::new(Self {
+            playback: Default::default(),
             volume: AtomicU32::new(volume.to_bits()),
             muted: AtomicBool::new(false),
             peak: AtomicU32::new(0),
@@ -253,12 +274,19 @@ impl Monitor {
         let out_shared = shared.clone();
         let mut gain = 0f32;
         let output_cb = move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+            let mut playback = out_shared.playback.try_lock();
             let want = out_shared.gain();
             let frames = data.len() / out_ch;
             resampler.begin(frames);
             for frame in data.chunks_exact_mut(out_ch) {
                 gain += (want - gain) * 0.002;
-                let [l, r] = resampler.next();
+                // Always drain live audio, even while reviewing a clip.
+                let live = resampler.next();
+                let [l, r] = match playback.as_deref_mut() {
+                    Some(Some(p)) => p.next(out_rate),
+                    Some(None) => live,
+                    None => [0.; 2],
+                };
                 if out_ch == 1 {
                     frame[0] = (l + r) * 0.5 * gain;
                 } else {

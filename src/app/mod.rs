@@ -30,6 +30,7 @@ mod mixer;
 mod monitor;
 mod overlay;
 mod panel;
+mod rewind;
 mod saving;
 mod session;
 mod settings_panel;
@@ -161,6 +162,7 @@ pub struct App {
 
     recorder: Arc<Recorder>,
     mic: Microphone,
+    rewind: rewind::Rewind,
     /// What the recorder was last told about the replay buffer.
     replay_set: Option<record::ReplayOptions>,
     /// Options the buffer is about to be given, and since when they have
@@ -265,6 +267,7 @@ impl App {
             level: 0.0,
             recorder,
             mic,
+            rewind: Default::default(),
             replay_set: None,
             replay_next: None,
             mic_level: 0.0,
@@ -579,7 +582,10 @@ impl App {
         }
 
         if let Some(updater) = &mut self.updater {
-            let busy = self.recorder.elapsed().is_some() || self.recorder.busy() || self.recorder.replay_saving();
+            let busy = self.recorder.elapsed().is_some()
+                || self.recorder.busy()
+                || self.recorder.replay_saving()
+                || self.rewind.saving();
             updater.sync(&mut self.settings, busy);
             #[cfg(target_os = "macos")]
             if updater.take_held() {
@@ -613,6 +619,13 @@ impl App {
         let covered = covered(ctx);
         for (chord, repeat) in ctx.input(|i| shortcuts::pressed(&i.events)) {
             if focused && !chord.is_command() {
+                continue;
+            }
+            if !covered
+                && self.panel.which().is_none()
+                && chord == Chord::new(chord.key, egui::Modifiers::NONE)
+                && self.rewind_key(ctx, chord.key, repeat)
+            {
                 continue;
             }
             if chord == Chord::new(Key::Escape, egui::Modifiers::NONE) && !covered && !repeat {
@@ -693,6 +706,11 @@ impl eframe::App for App {
         let state = self.main.state();
         let live = self.main_src.size().is_some() && self.main_active.is_some();
 
+        if !live || !self.settings.replay_on {
+            self.leave_rewind();
+        }
+        self.poll_rewind(&ctx);
+        let reviewing = self.rewind.active();
         if live {
             let (w, h) = self.main_src.size().unwrap();
             // A recording carries one shape from start to finish, so the
@@ -705,10 +723,12 @@ impl eframe::App for App {
             });
             let rect = snap(fit(full, aspect), ppp);
             self.video_rect = rect;
-            if let Some(cb) = self.main_src.paint(rect, ppp, &self.look()) {
+            if reviewing {
+                self.rewind_ui(ui, full, ppp);
+            } else if let Some(cb) = self.main_src.paint(rect, ppp, &self.look()) {
                 ui.painter().add(cb);
             }
-            if self.settings.pip_on && self.pip_active.is_some() {
+            if !reviewing && self.settings.pip_on && self.pip_active.is_some() {
                 self.draw_pip(ui, rect, ppp);
             }
         } else {
@@ -730,15 +750,15 @@ impl eframe::App for App {
         if live && show {
             ctx.request_repaint_after(Duration::from_millis(2600).saturating_sub(idle_for));
         }
-        if alpha > 0.01 {
+        if !reviewing && alpha > 0.01 {
             ui.set_opacity(alpha);
             self.top_bar(&ctx, &state, alpha);
             self.dock(&ctx, live, alpha);
             self.update_question(&ctx, alpha);
-        } else if live {
+        } else if live && !reviewing {
             ctx.set_cursor_icon(egui::CursorIcon::None);
         }
-        if self.settings.show_stats && live {
+        if self.settings.show_stats && live && !reviewing {
             self.stats(&ctx, &state);
         }
         let shown = match self.panel.which() {
@@ -762,6 +782,8 @@ impl eframe::App for App {
     fn on_exit(&mut self) {
         // Wait for the file to finish writing: quitting mid-finish leaves
         // one that will not play. A replay being saved is waited for too.
+        self.leave_rewind();
+        self.rewind.finish();
         self.stop_recording();
         self.recorder.wait_until_finished(Duration::from_secs(10));
         if !self.ephemeral() {

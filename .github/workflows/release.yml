@@ -17,6 +17,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          install: >-
+            make diffutils tar gzip xz curl nasm
+            mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-pkgconf
+      - shell: msys2 {0}
+        run: echo "NIGHTPORT_MSYS2=$(cygpath -m /)" >> "$GITHUB_ENV"
       - run: ./scripts/bundle.ps1
         shell: pwsh
       - run: Copy-Item target/Nightport.exe "Nightport-$env:GITHUB_REF_NAME-windows-x64.exe"
@@ -52,6 +60,12 @@ jobs:
           path: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' && 'signed/' || '' }}Nightport-*-windows-x64.exe
           if-no-files-found: error
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: media-source
+          path: target/Nightport-media-source.tar.gz
+          if-no-files-found: error
+
   publish:
     needs: [windows]
     runs-on: ubuntu-latest
@@ -60,6 +74,10 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: windows
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: media-source
           path: dist
       - name: Check the tag against Cargo.toml
         run: |

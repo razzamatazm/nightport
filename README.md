@@ -31,6 +31,7 @@ every shortcut. Click one there to change it. These are the defaults:
 | `R` or `Space` | Start or stop recording |
 | `K` | Pause or resume recording while the game stays live |
 | `S` | Take a screenshot |
+| `←` or `J` | Review the last play with Live rewind |
 | `B` | Save the entire instant replay |
 | `1` / `2` / `3` / `4` | Save the last 15 / 30 / 60 / 120 seconds |
 | `V` | Open or close the mixer: game volume and microphone level |
@@ -51,6 +52,27 @@ a close finish. Nightport saves an MP4 even if you never pressed Record.
 
 Replay is off by default. If you select a microphone, replay captures it
 while you play, even when recording is paused.
+
+## Live rewind
+
+With instant replay on, press **←** or click the rewind button. Nightport
+opens a paused copy of the buffer ten seconds before its end. The game
+keeps running in the small live view. Drag it, close it with **×**, or
+press **L** to hide or restore it. This view and the controls stay out of
+recordings. Press **Esc** to return to live play.
+
+- Drag the timeline or use **← / →** to jump ten seconds. **Space** plays
+  or pauses. **, / .** step one frame. Click the speed to cycle through
+  1×, 2×, ¼× and ½×.
+- Press **I** at the start of a clip and **O** at the end, or drag the
+  gold handles. **V** previews your selection and **X** clears it.
+  Click **Save** to export the selection to your recordings folder.
+  The default is up to 15 seconds ending at the playhead.
+- The timeline stays fixed while you review it. **R**, **S**, **B** and
+  **1–4** still act on live capture.
+
+Nightport downloads include FFmpeg. Live rewind makes a temporary MP4
+while you review footage and removes it after review and export finish.
 
 ## Where files go
 

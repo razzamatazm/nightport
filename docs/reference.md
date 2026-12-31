@@ -24,6 +24,22 @@ The toolchain is pinned to Rust 1.95 in `rust-toolchain.toml`; rustup fetches
 it on first build. On Windows it also needs the C++ workload of the Visual
 Studio Build Tools, for the linker.
 
+The packaging scripts build FFmpeg 8.1.4 with libx264 from checksum-pinned
+sources. The first build needs internet access. On macOS install pkg-config
+and the Xcode command line tools. On Windows install MSYS2 UCRT64 with
+`make diffutils tar gzip xz curl nasm mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-pkgconf`.
+Set `NIGHTPORT_MSYS2` if MSYS2 is outside `C:\msys64`.
+
+The Mac app signs the helper inside Contents/MacOS. The portable Windows
+executable embeds it and writes it to the private replay directory for the
+duration of review. The Store package includes the helper beside the app.
+For unbundled Cargo runs, put FFmpeg on PATH or beside the executable.
+
+The [release downloads](https://github.com/razzamatazm/nightport/releases)
+include `Nightport-media-source.tar.gz` with FFmpeg and x264 sources,
+the GPLv3 text and the build script. Extract it and run
+`bash scripts/build-ffmpeg.sh` from the extracted directory to rebuild.
+
 macOS ties camera and microphone consent to the code signature.
 `scripts/bundle.sh` signs with the first code-signing identity in your
 keychain (or the one named in `NIGHTPORT_SIGN_ID`), with the hardened runtime
@@ -171,6 +187,22 @@ Recordings of a reshaped picture keep the card's pixels and carry a pixel
 aspect ratio, so players show them at the right shape. Screenshots are saved
 at the shape shown. If the PC is left at a 16:9 resolution instead, the
 picture shows with bars at the sides; nothing is cropped.
+
+## Live rewind
+
+Press Left or J to pin a copy of the current replay buffer. The ordinary
+replay writer creates an MP4 in a temporary directory. The deck scrubs
+that copy while the live feed continues to the recorder and the movable
+monitor. The monitor and deck are display-only. The usual webcam inset
+and microphone settings still apply to the buffered movie.
+
+Review uses the included FFmpeg helper. The preview scales to at most 1280 pixels
+wide and steps at the capture mode’s nominal frame rate. Playback uses
+the monitor output and changes pitch with speed. Save re-encodes the
+selected interval at source resolution with libx264 and AAC so the
+start can fall between keyframes. Allow space for the snapshot and the
+output file. The ordinary B and number-key saves still copy the original
+compressed frames directly.
 
 ## Instant replay
 

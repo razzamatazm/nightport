@@ -318,7 +318,8 @@ impl App {
                         let keys = if keys.is_empty() { String::new() } else { format!("{}.\n", keys.join("; ")) };
                         let note = format!(
                             "{keys}Held in memory while a session is live: {replay_size}.\n\
-                             A selected microphone stays open for the whole session."
+                             A selected microphone stays open for the whole session.\n\
+                             Live rewind uses FFmpeg and a temporary MP4."
                         );
                         ui.label(RichText::new(note).size(11.5).color(MUTED));
                     });

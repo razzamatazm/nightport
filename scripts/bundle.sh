@@ -4,6 +4,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 
+scripts/build-ffmpeg.sh
 cargo build --release
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
@@ -11,6 +12,9 @@ app="target/Nightport.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
 cp target/release/nightport "$app/Contents/MacOS/nightport"
+helper="$app/Contents/MacOS/ffmpeg"
+cp target/media/ffmpeg "$helper"
+cp LICENSE "$app/Contents/Resources/FFmpeg-GPL.txt"
 sed "s/__VERSION__/$version/g" assets/Info.plist > "$app/Contents/Info.plist"
 
 # Every size is drawn for itself: the small ones leave out detail.
@@ -39,6 +43,7 @@ if [ -n "$identity" ]; then
         "Developer ID"*) stamp=--timestamp ;;
         *) stamp=--timestamp=none ;;
     esac
+    codesign --force "$stamp" --options runtime --sign "$identity" "$helper"
     # From the inside out: each signature covers the ones within it. The
     # hardened runtime only loads a framework signed by the app's own team.
     for part in Versions/B/Autoupdate Versions/B/Updater.app ""; do
@@ -47,6 +52,7 @@ if [ -n "$identity" ]; then
     codesign --force "$stamp" --options runtime --entitlements assets/entitlements.plist --sign "$identity" "$app"
     echo "signed as: $identity"
 else
+    codesign --force --sign - "$helper"
     for part in Versions/B/Autoupdate Versions/B/Updater.app ""; do
         codesign --force --sign - "$framework/$part" >/dev/null 2>&1
     done
@@ -54,6 +60,8 @@ else
     echo "signed ad-hoc (no signing identity found)"
 fi
 
+codesign --verify --deep --strict "$app"
+"$helper" -version >/dev/null
 echo "$PWD/$app"
 if [ "${1:-}" = "--open" ]; then
     open "$app"

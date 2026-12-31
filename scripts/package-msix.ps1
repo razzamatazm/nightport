@@ -25,7 +25,7 @@ try {
     $package = Join-Path $PWD 'target/Nightport.msix'
     if (Test-Path $files) { Remove-Item -Recurse -Force $files }
     New-Item -ItemType Directory $files | Out-Null
-    Copy-Item target/Nightport.exe, LICENSE $files
+    Copy-Item target/Nightport.exe, target/media/ffmpeg.exe, LICENSE $files
     Copy-Item -Recurse assets/msix/images $files
     (Get-Content -Raw assets/msix/AppxManifest.xml).Replace('__VERSION__', $version) |
         Set-Content -NoNewline (Join-Path $files 'AppxManifest.xml')

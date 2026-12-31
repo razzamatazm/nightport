@@ -1,6 +1,6 @@
 # Nightport Privacy Policy
 
-Last updated: December 30, 2026
+Last updated: December 31, 2026
 
 Nightport is a desktop app that shows, records and replays the picture and sound from a capture card. It is published by Razzamatazm.
 
@@ -26,7 +26,7 @@ The version from the Microsoft Store has no such check. The Store updates it, an
 ## What Nightport saves on your computer
 
 - **Recordings and screenshots**, when you make them, in your Videos (or Movies) and Pictures folders, or in folders you choose. They can include your webcam and microphone if you turned those on.
-- **Instant replay**, if you turn it on. The last 15 to 120 seconds are held in memory only, and are discarded when the session ends or you close the app. A replay is written to disk only when you save it.
+- **Instant replay**, if you turn it on. The rolling buffer holds 15 to 120 seconds in memory. Opening Live rewind creates a temporary MP4 in the system temporary folder, including any recorded microphone and webcam. The bundled FFmpeg helper reads it locally for playback and clip export. The portable Windows app also extracts the helper into that temporary folder. Nightport removes the temporary copy when review and any export finish. A crash or forced quit can leave a copy behind. Clips you save stay in your recordings folder.
 - **Your settings**, such as the chosen devices, folders, picture and sound options, and when it last looked for an update.
 
 ## Storage and security

@@ -38,7 +38,7 @@ impl Drop for MovieClaim {
     }
 }
 
-fn movie(dir: &Path, stem: &str) -> io::Result<(PathBuf, MovieClaim)> {
+pub(super) fn movie(dir: &Path, stem: &str) -> io::Result<(PathBuf, MovieClaim)> {
     reserve(dir, stem, "mp4", |path| {
         let marker = path.with_file_name(format!(".{}.lock", path.file_name().unwrap().to_string_lossy()));
         fs::create_dir(&marker)?;
