@@ -98,10 +98,12 @@ sound files (`nightport-replay-*.mp4`). Portable Windows extracts
 A crash can leave these files behind. Test runs use `NIGHTPORT_DATA_DIR`
 for these files, or `nightport-test` in system temp for `--ui-shot` without it.
 
-Saved clips go to the recordings folder. While exporting, Nightport
-reserves the clip name with a `.Nightport Clip …mp4.lock` folder and
-writes `.nightport-export-*.mp4` beside a matching `.lock` file.
-After a crash, the next export to that folder removes abandoned pairs
-and leaves active exports alone. An empty reservation folder can remain.
+Saved clips go to the recordings folder. Nightport reserves each recording,
+replay or clip name with a hidden `.Nightport …mp4.lock` folder containing
+a locked `nightport.owner` file. On the first save to a recordings folder
+each session, Nightport clears abandoned reservations in the background.
+Empty markers from older versions stay in place.
+Clip exports also write `.nightport-export-*.mp4` beside a matching `.lock` file.
+The next export to that folder removes abandoned pairs and leaves active exports alone.
 
 [Ultrawide setup](docs/reference.md#ultrawide) · [Build from source](docs/reference.md#build-and-run) · [Diagnostics](docs/reference.md#diagnostics) · [Privacy](docs/privacy.md) · [Code signing policy](docs/code-signing.md) · [GPL-3.0](LICENSE)
