@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use super::shortcuts_panel::Listening;
 use super::App;
 use crate::settings::{Aspect, InsetShape};
-use crate::shortcuts::{Chord, ALL};
+use crate::shortcuts::{Chord, Panel, ALL};
 use crate::video::Effect;
 
 /// `--replay-save AT[:LAST][,AT[:LAST]...]`: when to save a replay, in
@@ -20,6 +20,16 @@ fn replay_saves() -> Vec<(f32, Option<u32>)> {
         Some((at.parse().ok()?, last))
     };
     crate::selftest::arg("--replay-save").map(|list| list.split(',').filter_map(parse).collect()).unwrap_or_default()
+}
+
+/// The panel the flags open: that of the last one, as there is one at most.
+fn panel_asked(args: &[String]) -> Option<Panel> {
+    args.iter().rev().find_map(|arg| match arg.as_str() {
+        "--settings" => Some(Panel::Settings),
+        "--mixer" => Some(Panel::Mixer),
+        "--shortcuts" | "--rebind" => Some(Panel::Shortcuts),
+        _ => None,
+    })
 }
 
 /// Extra running time that the `--menu-click` flags need.
@@ -70,18 +80,17 @@ impl App {
         if !keep {
             self.settings = crate::settings::Settings::default();
         }
-        self.settings_open = has("--settings");
-        self.mixer_open = has("--mixer");
-        self.shortcuts_open = has("--shortcuts");
-        if let Some(label) = crate::selftest::arg("--rebind") {
+        if let Some(panel) = panel_asked(&args) {
+            self.panel.open(panel);
+        }
+        if let (Some(changing), Some(label)) = (self.panel.changing(), crate::selftest::arg("--rebind")) {
             match ALL.iter().find(|s| s.label == label) {
                 Some(spec) => {
                     let old = self.settings.shortcuts.chords(spec.action).first().copied();
-                    self.listening = Some(Listening { action: spec.action, old, lost: None });
+                    changing.listen(Listening { action: spec.action, old, lost: None });
                 }
                 None => say!("no shortcut is called {label}"),
             }
-            self.shortcuts_open = true;
         }
         self.test_scroll = crate::selftest::arg("--settings-scroll").and_then(|n| n.parse().ok());
         self.test_update = crate::selftest::arg("--update-found");
@@ -239,7 +248,7 @@ impl App {
         // should close the microphone with it.
         self.test_mic_peak = self.test_mic_peak.max(self.mic_level);
         if has("--settings-close") && left < Duration::from_millis(1000) {
-            (self.settings_open, self.mixer_open) = (false, false);
+            self.panel.close();
         }
 
         if std::env::args().any(|a| a == "--rec") {
@@ -358,5 +367,20 @@ impl App {
                 ctx2.send_viewport_cmd(egui::ViewportCommand::Close);
             })));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_last_panel_flag_wins() {
+        let asked = |args: &str| panel_asked(&args.split(' ').map(String::from).collect::<Vec<_>>());
+        assert_eq!(asked("--ui-shot x.png --idle"), None);
+        assert_eq!(asked("--settings --mixer"), Some(Panel::Mixer));
+        assert_eq!(asked("--mixer --settings --idle"), Some(Panel::Settings));
+        assert_eq!(asked("--settings --rebind Mixer"), Some(Panel::Shortcuts));
+        assert_eq!(asked("--rebind Mixer --shortcuts"), Some(Panel::Shortcuts));
     }
 }

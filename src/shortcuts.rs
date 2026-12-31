@@ -99,6 +99,14 @@ pub static ALL: [Spec; 23] = [
     spec(Action::VolumeDown, "volume-down", "Volume down", Group::Sound, "Down"),
 ];
 
+/// The panels that open over the picture, one at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Panel {
+    Settings,
+    Mixer,
+    Shortcuts,
+}
+
 /// What the app is doing, as far as its actions depend on it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct AppState {
@@ -114,9 +122,7 @@ pub struct AppState {
     pub finishing: bool,
     pub replay_on: bool,
     pub replay_saving: bool,
-    pub settings_open: bool,
-    pub shortcuts_open: bool,
-    pub mixer_open: bool,
+    pub panel: Option<Panel>,
     pub fullscreen: bool,
     pub inset: bool,
     pub mirror: bool,
@@ -206,8 +212,8 @@ impl Action {
         };
         let on = match self {
             Action::Capture => app.capturing,
-            Action::Settings => app.settings_open,
-            Action::Shortcuts => app.shortcuts_open,
+            Action::Settings => app.panel == Some(Panel::Settings),
+            Action::Shortcuts => app.panel == Some(Panel::Shortcuts),
             Action::Record => app.recording,
             Action::Pause => app.paused,
             Action::SaveReplay(_) => app.replay_saving,
@@ -218,7 +224,7 @@ impl Action {
             Action::Crt => app.crt,
             Action::Stats => app.stats,
             Action::AlwaysOnTop => app.always_on_top,
-            Action::Mixer => app.mixer_open,
+            Action::Mixer => app.panel == Some(Panel::Mixer),
             Action::Mute => app.muted,
             Action::Screenshot | Action::ShowRecordings | Action::VolumeUp | Action::VolumeDown => false,
         };
@@ -612,8 +618,8 @@ mod tests {
             // The session and the picture are not themselves something turned on.
             (AppState { session: true, picture: true, finishing: true, replay_on: true, ..off }, vec![]),
             (AppState { capturing: true, ..off }, vec![Capture]),
-            (AppState { settings_open: true, ..off }, vec![Settings]),
-            (AppState { shortcuts_open: true, ..off }, vec![Shortcuts]),
+            (AppState { panel: Some(Panel::Settings), ..off }, vec![Settings]),
+            (AppState { panel: Some(Panel::Shortcuts), ..off }, vec![Shortcuts]),
             (AppState { recording: true, ..off }, vec![Record]),
             (AppState { recording: true, paused: true, ..off }, vec![Record, Pause]),
             (AppState { replay_saving: true, ..off }, REPLAYS.to_vec()),
@@ -624,7 +630,7 @@ mod tests {
             (AppState { crt: true, ..off }, vec![Crt]),
             (AppState { stats: true, ..off }, vec![Stats]),
             (AppState { always_on_top: true, ..off }, vec![AlwaysOnTop]),
-            (AppState { mixer_open: true, ..off }, vec![Mixer]),
+            (AppState { panel: Some(Panel::Mixer), ..off }, vec![Mixer]),
             (AppState { muted: true, ..off }, vec![Mute]),
         ];
         for (state, on) in table {

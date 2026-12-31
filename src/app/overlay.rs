@@ -13,7 +13,7 @@ impl App {
         area.vertical_centered(|ui| {
             // The panels sit over this and are not quite opaque: what is
             // under them would show through their rows.
-            if self.shortcuts_open {
+            if self.panel.is(Panel::Shortcuts) {
                 return;
             }
             ui.label(RichText::new("NIGHTPORT").size(13.0).color(MUTED).extra_letter_spacing(3.0));
@@ -41,7 +41,7 @@ impl App {
                 ),
             };
             // Settings leaves room for the name above it.
-            if self.settings_open {
+            if self.panel.is(Panel::Settings) {
                 return;
             }
             ui.label(RichText::new(headline).size(30.0).strong().color(FG));
@@ -258,7 +258,7 @@ impl App {
                 panel_frame(alpha).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        let tip = self.tip(Action::Settings, &app).unless(app.settings_open);
+                        let tip = self.tip(Action::Settings, &app).unless(app.panel == Some(Panel::Settings));
                         let gear = self.dock_button(ui, &app, Action::Settings, icon::GEAR_SIX, TEAL, tip);
                         // The notice itself is in Settings.
                         if matches!(self.update_status(), Some(crate::updates::Status::Available(_))) {
@@ -270,8 +270,9 @@ impl App {
                         let sound = [Action::Mute, Action::VolumeUp, Action::VolumeDown].map(|a| (a, a.now(&app)));
                         let usable = sound.iter().filter(|(_, now)| now.available == Available::Yes);
                         let keys: Vec<_> = usable.map(|(action, now)| (*action, now.name)).collect();
-                        let tip = self.tip(Action::Mixer, &app).unless(app.mixer_open).more(self.tip_keys(&keys));
-                        let resp = tool(ui, glyph, tip, app.mixer_open || heard, TEAL);
+                        let mixing = app.panel == Some(Panel::Mixer);
+                        let tip = self.tip(Action::Mixer, &app).unless(mixing).more(self.tip_keys(&keys));
+                        let resp = tool(ui, glyph, tip, mixing || heard, TEAL);
                         self.mixer_x = resp.rect.center().x;
                         if heard {
                             // Thin level meter under the icon: proof that sound is arriving.
@@ -335,12 +336,7 @@ impl App {
     /// way for the settings panel. Leaving it alone keeps the check off.
     pub(super) fn update_question(&mut self, ctx: &egui::Context, alpha: f32) {
         let can_update = self.updater.is_some() || self.test_ask;
-        if !can_update
-            || self.settings_open
-            || self.mixer_open
-            || self.shortcuts_open
-            || !self.settings.ask_about_updates()
-        {
+        if !can_update || self.panel.which().is_some() || !self.settings.ask_about_updates() {
             return;
         }
         let mut answer = None;

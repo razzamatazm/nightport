@@ -12,12 +12,6 @@ const STRIP: f32 = 132.0;
 const TRACK: f32 = 130.0;
 
 impl App {
-    pub(super) fn toggle_mixer(&mut self) {
-        self.close_shortcuts();
-        self.mixer_open = !self.mixer_open;
-        self.settings_open = false;
-    }
-
     /// Why the chosen microphone cannot be heard, if it cannot. Asks for
     /// access the first time a microphone is chosen.
     pub(super) fn mic_problem(&mut self) -> Option<String> {
@@ -39,8 +33,7 @@ impl App {
         }
     }
 
-    /// With `click_closes`, a click anywhere off the panel closes it.
-    pub(super) fn mixer(&mut self, ctx: &egui::Context, click_closes: bool) {
+    pub(super) fn mixer(&mut self, ctx: &egui::Context) -> egui::Response {
         let problem = self.mic_problem();
         let recording = self.recorder.elapsed().is_some();
         let left_out = recording && !self.mic.mixed_in();
@@ -102,9 +95,7 @@ impl App {
                     ui.label(RichText::new(note).size(11.5).color(color));
                 });
             });
-        if click_closes && panel.response.clicked_elsewhere() {
-            self.mixer_open = false;
-        }
+        panel.response
     }
 }
 

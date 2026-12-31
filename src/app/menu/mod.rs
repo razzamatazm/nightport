@@ -87,6 +87,7 @@ fn title_case(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shortcuts::Panel;
 
     #[test]
     fn items_are_titled_checked_and_greyed_by_the_state() {
@@ -99,8 +100,7 @@ mod tests {
             paused: true,
             replay_on: true,
             replay_saving: true,
-            settings_open: true,
-            shortcuts_open: true,
+            panel: Some(Panel::Settings),
             fullscreen: true,
             stats: true,
             always_on_top: true,
@@ -123,6 +123,9 @@ mod tests {
                 assert_eq!(look(action, app), Look { title: title.into(), enabled, checked });
             }
         }
+        // A panel that is open can be seen, so its item is not checked.
+        let shortcuts = AppState { panel: Some(Panel::Shortcuts), ..idle };
+        assert!(!look(Action::Shortcuts, &shortcuts).checked);
         // What only a notice would answer is greyed.
         let saving = AppState { session: true, picture: true, finishing: true, ..idle };
         assert!(!look(Action::Record, &saving).enabled);
