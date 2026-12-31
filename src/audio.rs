@@ -160,17 +160,19 @@ pub struct Monitor {
 /// The least time a monitor runs before a lost stream may replace it, so a
 /// device that fails every time it is opened is retried at this pace and
 /// not once a frame.
-const REOPEN_INTERVAL: Duration = Duration::from_secs(1);
+pub const REOPEN_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Error callback for one side of the monitor. cpal pauses a stream whose
+/// Error callback for a monitor or microphone stream. cpal pauses a stream whose
 /// device went away or changed its sample rate and never resumes it, so
 /// those are flagged for the owner to reopen. The rest are only logged: a
 /// default output that changed keeps playing through the new device, and
 /// the device watcher restarts the monitor to suit it.
 fn stream_error(side: &'static str, lost: Arc<AtomicBool>) -> impl FnMut(cpal::Error) + Send + 'static {
     move |e| {
-        if matches!(e.kind(), cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated) {
-            lost.store(true, Ordering::Relaxed);
+        if matches!(e.kind(), cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated)
+            && lost.swap(true, Ordering::Relaxed)
+        {
+            return;
         }
         log::warn!("audio {side}: {e}");
     }
@@ -305,12 +307,17 @@ impl Monitor {
 
 /// An open microphone. Dropping it closes the device.
 pub struct Mic {
+    lost: Arc<AtomicBool>,
     _stream: cpal::Stream,
     peak: Arc<AtomicU32>,
     gain: Arc<AtomicU32>,
 }
 
 impl Mic {
+    pub fn lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
+    }
+
     /// Peak level since the last call, 0..1, with the gain applied: what
     /// a recording would be given.
     pub fn take_peak(&self) -> f32 {
@@ -371,11 +378,12 @@ pub fn open_mic(id: &str, gain: Arc<AtomicU32>) -> Result<(Mic, MicSource), Stri
             loudest.store(peak.to_bits(), Ordering::Relaxed);
         }
     };
+    let lost = Arc::new(AtomicBool::new(false));
     let stream = input
-        .build_input_stream(open_config(&config, false), callback, |e| log::warn!("microphone: {e}"), None)
+        .build_input_stream(open_config(&config, false), callback, stream_error("microphone", lost.clone()), None)
         .map_err(|e| format!("Microphone: {e}"))?;
     stream.play().map_err(|e| e.to_string())?;
-    let mic = Mic { _stream: stream, peak, gain: gain.clone() };
+    let mic = Mic { lost, _stream: stream, peak, gain: gain.clone() };
     Ok((mic, MicSource { pending: Some(consumer), resampler: None, in_rate, gain }))
 }
 
@@ -605,6 +613,18 @@ impl Resampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_terminal_stream_errors_require_reopening() {
+        for kind in [cpal::ErrorKind::DeviceNotAvailable, cpal::ErrorKind::StreamInvalidated] {
+            let lost = Arc::new(AtomicBool::new(false));
+            let mut report = stream_error("microphone", lost.clone());
+            report(cpal::ErrorKind::Xrun.into());
+            assert!(!lost.load(Ordering::Relaxed));
+            report(kind.into());
+            assert!(lost.load(Ordering::Relaxed));
+        }
+    }
 
     /// Feed a sine through the resampler at a rate mismatch and check it
     /// comes out as a clean sine at the right pitch, with the buffer held.

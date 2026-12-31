@@ -205,8 +205,12 @@ impl Mp4 {
         head.extend(b"mdat");
         let length_at = head.len() as u64;
         w64(&mut head, 0);
-        let mut file = BufWriter::with_capacity(1 << 20, File::create(path)?);
-        file.write_all(&head)?;
+        let mut file = BufWriter::with_capacity(1 << 20, File::create_new(path)?);
+        if let Err(e) = file.write_all(&head) {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            return Err(e);
+        }
         Ok(Self {
             file,
             at: head.len() as u64,

@@ -236,9 +236,14 @@ struct Recording {
 impl Recording {
     fn open(path: PathBuf, plan: &Plan, shape: Shape, start: Ticks) -> Result<Self, String> {
         let mut file = Mp4::create(&path, plan.format).map_err(|e| e.to_string())?;
+        // Only remove a file we created, and only before writing has begun.
+        let discard = |reason| {
+            let _ = std::fs::remove_file(&path);
+            reason
+        };
         let (tx, rx) = channel::<Item>();
         let sink: Sink = Arc::new(move |item| drop(tx.send(item)));
-        let stream = Stream::open(plan, shape, start, sink)?;
+        let stream = Stream::open(plan, shape, start, sink).map_err(discard)?;
         let failure = stream.failure.clone();
         let write = move || {
             let (mut result, mut empty) = (Ok(()), true);
@@ -259,7 +264,8 @@ impl Recording {
             }
             result.and_then(|()| file.finish().map_err(|e| e.to_string())).map_err(|reason| Unwritten { reason, empty })
         };
-        let writer = std::thread::Builder::new().name("file".into()).spawn(write).map_err(|e| e.to_string())?;
+        let writer =
+            std::thread::Builder::new().name("file".into()).spawn(write).map_err(|e| discard(e.to_string()))?;
         Ok(Self { stream, writer, path })
     }
 
@@ -435,6 +441,19 @@ impl Recorder {
             }
         };
         self.close_later(dropped);
+    }
+
+    /// Claim sound while starting, but give it up on terminal failure.
+    pub fn replay_needs_mic(&self) -> bool {
+        let replay = self.replay.lock();
+        !replay.broken && replay.want.as_ref().is_some_and(|options| options.with_audio)
+    }
+
+    #[cfg(test)]
+    pub fn simulate_replay_failure(&self) {
+        let mut replay = self.replay.lock();
+        replay.broken = true;
+        *self.replay_failure.lock() = Some("encoder failed".into());
     }
 
     /// How much the replay buffer holds, while it runs.

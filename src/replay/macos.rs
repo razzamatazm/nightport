@@ -184,7 +184,6 @@ pub fn save(ring: &Ring, upto: f64, last: f64, frame: f64, path: &Path) -> Resul
     let scratch =
         |what: &str| std::env::temp_dir().join(format!("nightport-replay-{}-{count}-{what}.mp4", std::process::id()));
     let (picture, sound) = (scratch("picture"), clip.sound.as_ref().map(|_| scratch("sound")));
-    let _ = std::fs::remove_file(path);
     let spilled = spill(&clip.header, &clip.fragments, &picture).and_then(|()| match (&clip.sound, &sound) {
         (Some((header, fragments)), Some(sound)) => spill(header, fragments, sound),
         _ => Ok(()),
@@ -193,9 +192,6 @@ pub fn save(ring: &Ring, upto: f64, last: f64, frame: f64, path: &Path) -> Resul
     let _ = std::fs::remove_file(&picture);
     if let Some(sound) = &sound {
         let _ = std::fs::remove_file(sound);
-    }
-    if result.is_err() {
-        let _ = std::fs::remove_file(path);
     }
     result
 }
@@ -361,12 +357,12 @@ fn copy_samples(from: &Path, sound: Option<&Path>, to: &Path, clip: &Clip, frame
         writer.setMovieTimeScale(48_000);
         let mut video = Track::open(video, &writer, video_type)?;
         let mut audio = audio.and_then(|output| Track::open(output, &writer, audio_type).ok());
-        if !writer.startWriting() {
-            return Err(described(writer.error(), "Could not start writing"));
-        }
         let Some(first) = video.next.as_ref().map(|s| s.presentation_time_stamp()) else {
             return Err("the buffer holds no picture".into());
         };
+        if !writer.startWriting() {
+            return Err(described(writer.error(), "Could not start writing"));
+        }
         // The file opens on the first keyframe. Sound from before it is left out by the writer.
         writer.startSessionAtSourceTime(first);
         // The scratch file's clock against the capture clock: its first
@@ -477,6 +473,8 @@ fn copy_samples(from: &Path, sound: Option<&Path>, to: &Path, clip: &Clip, frame
         writer.finishWritingWithCompletionHandler(&done);
         let _ = rx.recv_timeout(Duration::from_secs(60));
         if writer.status() != AVAssetWriterStatus::Completed {
+            // Only a writer that started successfully owns this file.
+            let _ = std::fs::remove_file(to);
             return Err(described(writer.error(), "The file could not be finished"));
         }
         Ok(last_picture - begins + frame)

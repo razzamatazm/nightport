@@ -839,6 +839,19 @@ impl Recorder {
         close_later(dropped);
     }
 
+    /// Claim sound while starting, but give it up on terminal failure.
+    pub fn replay_needs_mic(&self) -> bool {
+        let replay = self.replay.lock();
+        !replay.broken && replay.want.as_ref().is_some_and(|options| options.with_audio)
+    }
+
+    #[cfg(test)]
+    pub fn simulate_replay_failure(&self) {
+        let mut replay = self.replay.lock();
+        replay.broken = true;
+        *self.replay_failure.lock() = Some("encoder failed".into());
+    }
+
     /// How much the replay buffer holds, while it runs.
     pub fn replay_held(&self) -> Option<Held> {
         self.replay_ring.lock().as_ref().map(|ring| ring.held())
@@ -1806,6 +1819,10 @@ mod tests {
         // A clip of the last five seconds, cut across the end of the recording.
         let clip = scratch("shared-clip");
         let upto = 10.5;
+        std::fs::write(&clip, b"existing").unwrap();
+        assert!(replay::save(&ring, upto, 5.0, 1.0 / fps as f64, &clip).is_err());
+        assert_eq!(std::fs::read(&clip).unwrap(), b"existing");
+        std::fs::remove_file(&clip).unwrap();
         let length = replay::save(&ring, upto, 5.0, 1.0 / fps as f64, &clip).expect("a clip");
         assert!((4.4..=5.0).contains(&length), "{length}");
         buffer.cancel();
