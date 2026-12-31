@@ -288,6 +288,45 @@ pub fn data_dir() -> Option<PathBuf> {
     std::env::args().any(|a| a == "--ui-shot").then(|| std::env::temp_dir().join("nightport-test"))
 }
 
+/// Where working files go: under the test directory in a test run, in the
+/// system's temporary folder otherwise. Made if it is not there.
+pub fn scratch_root() -> std::io::Result<PathBuf> {
+    let root = data_dir().unwrap_or_else(std::env::temp_dir);
+    std::fs::create_dir_all(&root)?;
+    Ok(root)
+}
+
+/// Run the calling test again in a process of its own, with `data` as its
+/// data directory. The test tells which side it is on with `in_test_child`.
+/// A child can be left to exit with locks held and destructors not run, and
+/// its data directory does not change the other tests' environment. With
+/// `temp`, the child's system temporary folder is there too, so the caller
+/// can see what was written outside the data directory.
+#[cfg(test)]
+pub fn rerun_test_in_child(data: &std::path::Path, temp: Option<&std::path::Path>) {
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    for name in ["TMPDIR", "TMP", "TEMP"] {
+        if let Some(temp) = temp {
+            child.env(name, temp);
+        }
+    }
+    let status = child
+        .args(["--exact", std::thread::current().name().unwrap(), "--test-threads=4"])
+        .env(TEST_CHILD, "1")
+        .env("NIGHTPORT_DATA_DIR", data)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[cfg(test)]
+const TEST_CHILD: &str = "NIGHTPORT_TEST_CHILD";
+
+#[cfg(test)]
+pub fn in_test_child() -> bool {
+    std::env::var_os(TEST_CHILD).is_some()
+}
+
 fn path() -> Option<PathBuf> {
     let dir = match data_dir() {
         Some(dir) => dir,

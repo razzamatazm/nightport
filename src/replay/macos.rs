@@ -186,8 +186,7 @@ pub fn save(ring: &Ring, upto: f64, last: f64, frame: f64, path: &Path) -> Resul
 
 /// Write one writer's fragments out as they are: a fragmented MP4.
 fn spill(header: &[u8], fragments: &[Fragment]) -> Result<tempfile::TempPath, String> {
-    let root = crate::settings::data_dir().unwrap_or_else(std::env::temp_dir);
-    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let root = crate::settings::scratch_root().map_err(|e| e.to_string())?;
     let mut file = tempfile::Builder::new()
         .prefix("nightport-replay-")
         .suffix(".mp4")
@@ -491,7 +490,13 @@ mod tests {
 
     #[test]
     fn replay_tracks_spill_under_the_test_directory_when_set() {
-        let root = crate::settings::data_dir().unwrap_or_else(std::env::temp_dir);
+        use crate::settings;
+        if !settings::in_test_child() {
+            let root = tempfile::tempdir().unwrap();
+            settings::rerun_test_in_child(&root.path().join("data"), None);
+            return;
+        }
+        let root = settings::data_dir().unwrap();
         let picture = spill(b"picture", &[]).unwrap();
         let sound = spill(b"sound", &[]).unwrap();
         assert_eq!(picture.parent().unwrap().canonicalize().unwrap(), root.canonicalize().unwrap());

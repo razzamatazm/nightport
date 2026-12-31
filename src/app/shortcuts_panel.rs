@@ -457,7 +457,7 @@ mod tests {
             assert_eq!(recording(&s, &lost), "H G Mod+R");
             // Space also left the review player's row.
             assert_eq!(lost.len(), 1);
-            assert_eq!(lost[0].action, Action::Review(shortcuts::Command::TogglePlay));
+            assert_eq!(lost[0].action, Action::Review(shortcuts::ReviewCommand::TogglePlay));
         }
     }
 

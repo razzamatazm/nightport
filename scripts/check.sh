@@ -11,4 +11,11 @@ cargo clippy --all-targets --no-default-features --features bundle -- -D warning
 # Compile the portable Windows helper without updates or a real FFmpeg build.
 NIGHTPORT_FFMPEG="$PWD/Cargo.toml" cargo clippy --all-targets --no-default-features --features embed-ffmpeg -- -D warnings
 cargo test --quiet
+# Live rewind's tests against a real FFmpeg: decoding, seeking and export.
+# They are marked ignored because they need one with libx264 on PATH.
+if ffmpeg -hide_banner -encoders 2>/dev/null | grep -q libx264; then
+    cargo test --quiet -- --ignored rewind::media
+else
+    echo "skipped Live rewind's FFmpeg tests: no ffmpeg with libx264 on PATH"
+fi
 echo "native checks passed"

@@ -18,27 +18,37 @@ pub(super) struct Movie {
 }
 
 pub(super) fn temporary(prefix: &str) -> io::Result<TempDir> {
-    let root = settings::data_dir().unwrap_or_else(std::env::temp_dir);
-    fs::create_dir_all(&root)?;
-    tempfile::Builder::new().prefix(prefix).tempdir_in(root)
+    tempfile::Builder::new().prefix(prefix).tempdir_in(settings::scratch_root()?)
 }
+
+/// The portable Windows executable carries FFmpeg inside it.
+#[cfg(all(windows, feature = "embed-ffmpeg"))]
+static EMBEDDED: Option<&[u8]> = Some(include_bytes!(env!("NIGHTPORT_FFMPEG")));
+#[cfg(not(all(windows, feature = "embed-ffmpeg")))]
+static EMBEDDED: Option<&[u8]> = None;
 
 // Shared by all reviews in the window. The replay-save worker prepares the
 // portable helper, and the directory goes away with the app, not on Esc.
 #[derive(Default)]
 pub(super) struct Helper {
-    #[cfg(any(test, all(windows, feature = "embed-ffmpeg")))]
     extracted: Mutex<Option<TempDir>>,
 }
 
 impl Helper {
-    #[cfg(all(windows, feature = "embed-ffmpeg"))]
     pub fn executable(&self) -> Result<PathBuf, String> {
-        self.extract(include_bytes!(env!("NIGHTPORT_FFMPEG")))
-            .map_err(|e| format!("Could not prepare the bundled FFmpeg: {e}"))
+        if let Some(bytes) = EMBEDDED {
+            return self.extract(bytes).map_err(|e| format!("Could not prepare the bundled FFmpeg: {e}"));
+        }
+        let app = std::env::current_exe().map_err(|e| format!("Could not locate Nightport: {e}"))?;
+        find_helper(&app, cfg!(feature = "bundle"), || {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let dirs = std::env::split_paths(&path).collect::<Vec<_>>();
+            #[cfg(target_os = "macos")]
+            let dirs = dirs.into_iter().chain(["/opt/homebrew/bin".into(), "/usr/local/bin".into()]).collect();
+            dirs
+        })
     }
 
-    #[cfg(any(test, all(windows, feature = "embed-ffmpeg")))]
     fn extract(&self, bytes: &[u8]) -> io::Result<PathBuf> {
         let mut extracted = self.extracted.lock();
         if let Some(dir) = extracted.as_ref() {
@@ -50,21 +60,8 @@ impl Helper {
         *extracted = Some(dir);
         Ok(path)
     }
-
-    #[cfg(not(all(windows, feature = "embed-ffmpeg")))]
-    pub fn executable(&self) -> Result<PathBuf, String> {
-        let app = std::env::current_exe().map_err(|e| format!("Could not locate Nightport: {e}"))?;
-        find_helper(&app, cfg!(feature = "bundle"), || {
-            let path = std::env::var_os("PATH").unwrap_or_default();
-            let dirs = std::env::split_paths(&path).collect::<Vec<_>>();
-            #[cfg(target_os = "macos")]
-            let dirs = dirs.into_iter().chain(["/opt/homebrew/bin".into(), "/usr/local/bin".into()]).collect();
-            dirs
-        })
-    }
 }
 
-#[cfg(any(test, not(all(windows, feature = "embed-ffmpeg"))))]
 fn find_helper(app: &Path, bundled: bool, search: impl FnOnce() -> Vec<PathBuf>) -> Result<PathBuf, String> {
     let name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
     let sibling = app.with_file_name(name);
@@ -85,24 +82,39 @@ fn find_helper(app: &Path, bundled: bool, search: impl FnOnce() -> Vec<PathBuf>)
 const EXPORT_PREFIX: &str = ".nightport-export-";
 const TOKEN_LEN: usize = 12;
 
+/// A lock with no MP4 yet may be an export about to take it. Past this
+/// age it is what a crash left between the two.
+const UNCLAIMED: Duration = Duration::from_secs(60);
+
 // FFmpeg must be able to write the MP4, so lock a separate file. A crash
 // releases its OS lock even if it leaves both names in the recordings folder.
-fn remove_abandoned(dir: &Path) -> io::Result<()> {
+fn remove_abandoned_scratch(dir: &Path) -> io::Result<()> {
     for entry in fs::read_dir(dir)?.flatten() {
         let name = entry.file_name();
-        let Some(token) = name.to_str().and_then(|s| s.strip_prefix(EXPORT_PREFIX)?.strip_suffix(".mp4")) else {
+        let Some(token) = name.to_str().and_then(|s| s.strip_prefix(EXPORT_PREFIX)?.strip_suffix(".lock")) else {
             continue;
         };
         if token.len() != TOKEN_LEN || !token.bytes().all(|b| b.is_ascii_alphanumeric()) {
             continue;
         }
-        let path = entry.path();
-        let marker = path.with_extension("lock");
-        if !marker.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        let marker = entry.path();
+        let Ok(meta) = marker.symlink_metadata() else { continue };
+        if !meta.is_file() {
             continue;
         }
         let Ok(lock) = File::open(&marker) else { continue };
-        if lock.try_lock().is_ok() && fs::remove_file(path).is_ok() {
+        if lock.try_lock().is_err() {
+            continue;
+        }
+        let scratch = marker.with_extension("mp4");
+        let orphaned = match fs::remove_file(scratch) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                meta.modified().is_ok_and(|at| at.elapsed().is_ok_and(|age| age > UNCLAIMED))
+            }
+            Err(_) => false,
+        };
+        if orphaned {
             let _ = fs::remove_file(marker);
         }
     }
@@ -110,7 +122,7 @@ fn remove_abandoned(dir: &Path) -> io::Result<()> {
 }
 
 fn export_scratch(dir: &Path) -> io::Result<(TempPath, NamedTempFile)> {
-    let _ = remove_abandoned(dir);
+    let _ = remove_abandoned_scratch(dir);
     let lock = tempfile::Builder::new().prefix(EXPORT_PREFIX).rand_bytes(TOKEN_LEN).suffix(".lock").tempfile_in(dir)?;
     lock.as_file().try_lock()?;
     let path = lock.path().with_extension("mp4");
@@ -180,17 +192,29 @@ impl Movie {
         }
     }
 
-    pub fn sound(&self) -> audio::Pcm {
+    /// The whole sound track, or nothing if FFmpeg fails or `process` is
+    /// stopped meanwhile.
+    pub fn sound(&self, process: &Mutex<Process>) -> audio::Pcm {
         // Raw PCM has no timestamps. Pad a late first packet back to the
         // first keyframe so sample zero is the start of the picture.
         let filter = format!("aresample={}:async=1:first_pts=0", audio::PLAYBACK_RATE);
-        self.input(0.)
-            .args(["-vn", "-af", &filter, "-ac", "2", "-f", "s16le", "pipe:1"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| decode_stereo(&o.stdout))
-            .unwrap_or_default()
+        let mut cmd = self.input(0.);
+        cmd.args(["-vn", "-af", &filter, "-ac", "2", "-f", "s16le", "pipe:1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let Ok(mut child) = cmd.spawn() else { return Vec::new() };
+        let mut pipe = child.stdout.take().unwrap();
+        process.lock().adopt(child);
+        // A kill closes the pipe, so this read ends either way.
+        let mut bytes = Vec::new();
+        let read = pipe.read_to_end(&mut bytes);
+        let finished = process.lock().child.take().and_then(|mut child| child.wait().ok());
+        if read.is_ok() && finished.is_some_and(|status| status.success()) {
+            decode_stereo(&bytes)
+        } else {
+            Vec::new()
+        }
     }
 
     fn decoder(&self, frame: u64, process: &Arc<Mutex<Process>>) -> std::io::Result<Decoder> {
@@ -208,16 +232,7 @@ impl Movie {
             .stdout(Stdio::piped())
             .spawn()?;
         let pipe = child.stdout.take().unwrap();
-        let mut active = process.lock();
-        #[cfg(test)]
-        {
-            active.starts += 1;
-        }
-        active.child = Some(child);
-        // Closing review can race the spawn, before drop has a child to kill.
-        if active.stopped {
-            active.kill();
-        }
+        process.lock().adopt(child);
         Ok(Decoder { process: process.clone(), pipe, next: frame })
     }
 }
@@ -270,18 +285,35 @@ fn run_export(cmd: &mut Command, quit: &Receiver<Instant>) -> std::io::Result<st
     Ok(std::process::Output { status, stdout: Vec::new(), stderr })
 }
 
+/// The FFmpeg a worker is reading from, where another thread can end it.
 #[derive(Default)]
-struct Process {
+pub(super) struct Process {
     child: Option<Child>,
     stopped: bool,
     #[cfg(test)]
     starts: usize,
 }
 impl Process {
+    fn adopt(&mut self, child: Child) {
+        #[cfg(test)]
+        {
+            self.starts += 1;
+        }
+        self.child = Some(child);
+        // A stop can race the spawn, before there was a child to kill.
+        if self.stopped {
+            self.kill();
+        }
+    }
     fn kill(&mut self) {
         if let Some(child) = &mut self.child {
             let _ = child.kill();
         }
+    }
+    /// End the child, and any the worker starts after this.
+    pub fn stop(&mut self) {
+        self.stopped = true;
+        self.kill();
     }
 }
 
@@ -300,20 +332,31 @@ impl Drop for Decoder {
 
 const SHORT_SEEK: u64 = 12;
 
-// A batch of small playback steps can span more than a short seek. Look for
-// actual jumps before coalescing, so a slow read alone cannot trigger a seek.
-fn target(mut frame: u64, requests: impl Iterator<Item = u64>, mut window: u64) -> (u64, u64) {
-    for request in requests {
-        if request.abs_diff(frame) > SHORT_SEEK {
+/// A frame the screen wants next.
+#[derive(Clone, Copy)]
+struct Request {
+    frame: u64,
+    /// The user moved the playhead here. Playback reaching it is not a
+    /// jump, however far a slow repaint let it run.
+    jump: bool,
+}
+
+/// The newest of the queued requests, and how far ahead of the decoder it
+/// may be before seeking beats reading on. Playback keeps the window a
+/// slow seek widened. A jump puts it back, so a seek serves the jump.
+fn newest(first: Request, queued: impl Iterator<Item = Request>, mut window: u64) -> (u64, u64) {
+    let mut frame = first.frame;
+    for request in std::iter::once(first).chain(queued) {
+        if request.jump {
             window = SHORT_SEEK;
         }
-        frame = request;
+        frame = request.frame;
     }
     (frame, window)
 }
 
 pub(super) struct Pictures {
-    request: Option<Sender<u64>>,
+    request: Option<Sender<Request>>,
     last_requested_frame: Option<u64>,
     ready: Arc<Mutex<Option<Result<egui::ColorImage, String>>>>,
     process: Arc<Mutex<Process>>,
@@ -321,7 +364,7 @@ pub(super) struct Pictures {
 }
 impl Pictures {
     pub fn new(movie: Arc<Movie>, ctx: egui::Context) -> Self {
-        let (request, rx) = channel::<u64>();
+        let (request, rx) = channel::<Request>();
         let ready = Arc::new(Mutex::new(None));
         let output = ready.clone();
         let process = Arc::new(Mutex::new(Process::default()));
@@ -330,14 +373,12 @@ impl Pictures {
             let mut decoder: Option<Decoder> = None;
             let mut bytes = vec![0; movie.size[0] * movie.size[1] * 3];
             let mut pending = None;
-            let mut previous = 0;
             let mut window = SHORT_SEEK;
             while let Some(first) = pending.take().or_else(|| rx.recv().ok()) {
                 if active.lock().stopped {
                     break;
                 }
-                let (frame, limit) = target(previous, std::iter::once(first).chain(rx.try_iter()), window);
-                previous = frame;
+                let (frame, limit) = newest(first, rx.try_iter(), window);
                 let mut read = || -> std::io::Result<_> {
                     let seek = decoder.as_ref().is_none_or(|d| frame < d.next || frame > d.next + limit);
                     let start = Instant::now();
@@ -375,9 +416,11 @@ impl Pictures {
         });
         Self { request: Some(request), last_requested_frame: None, ready, process, worker: Some(worker) }
     }
-    pub fn picture(&mut self, frame: u64) -> Option<Result<egui::ColorImage, String>> {
+    /// The newest decoded picture, once. `jump` says the user moved the
+    /// playhead to `frame`, where playback only arrived at it.
+    pub fn picture(&mut self, frame: u64, jump: bool) -> Option<Result<egui::ColorImage, String>> {
         if self.last_requested_frame != Some(frame) {
-            let _ = self.request.as_ref()?.send(frame);
+            let _ = self.request.as_ref()?.send(Request { frame, jump });
             self.last_requested_frame = Some(frame);
         }
         self.ready.lock().take()
@@ -386,11 +429,7 @@ impl Pictures {
 impl Drop for Pictures {
     fn drop(&mut self) {
         self.request.take();
-        {
-            let mut process = self.process.lock();
-            process.stopped = true;
-            process.kill();
-        }
+        self.process.lock().stop();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -418,37 +457,45 @@ mod tests {
         assert_eq!(find_helper(&app, true, || panic!("searched PATH")).unwrap(), bundled);
     }
 
-    // Give the test its own data directory without changing the other tests'
-    // environment. Process exit also lets us exercise release of a crashed export's lock.
-    fn run_in_child(data: &Path) {
-        let status = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", std::thread::current().name().unwrap(), "--test-threads=4"])
-            .env("NIGHTPORT_TEST_REWIND_CHILD", "1")
-            .env("NIGHTPORT_DATA_DIR", data)
-            .status()
-            .unwrap();
-        assert!(status.success());
-    }
-
     #[test]
-    fn opening_rewind_keeps_the_copy_and_one_helper_in_the_data_dir() {
-        if std::env::var_os("NIGHTPORT_TEST_REWIND_CHILD").is_none() {
+    fn preparing_a_review_writes_only_under_the_data_dir_and_extracts_one_helper() {
+        if !settings::in_test_child() {
             let root = temporary("nightport-test-").unwrap();
-            let data = root.path().join("data");
-            run_in_child(&data);
-            assert_eq!(fs::read_dir(data).unwrap().count(), 0);
+            let (data, elsewhere) = (root.path().join("data"), root.path().join("tmp"));
+            fs::create_dir(&elsewhere).unwrap();
+            settings::rerun_test_in_child(&data, Some(&elsewhere));
+            assert_eq!(fs::read_dir(data).unwrap().count(), 0, "the review left files behind");
+            assert_eq!(fs::read_dir(elsewhere).unwrap().count(), 0, "the review wrote to the temporary folder");
             return;
         }
+        // What opening Live rewind does short of the buffer and the window:
+        // the replay writer fills the copy, then its callback readies the helper.
         let root = settings::data_dir().unwrap();
+        let recorder = Recorder::new();
         let helper = Helper::default();
         let dir = temporary("nightport-rewind-").unwrap();
-        let executable = helper.extract(b"first").unwrap();
-        let movie = Movie { dir, duration_secs: 1., fps: 30., size: [160, 90], executable };
-        File::create_new(movie.source()).unwrap();
+        let source = dir.path().join(SOURCE);
+        let (prepared, movie) = channel();
+        let extract = |bytes: &[u8]| helper.extract(bytes).unwrap();
+        let executable = extract(b"first");
+        let ready = executable.clone();
+        recorder
+            .write_replay(
+                source,
+                |path| fs::write(path, b"replay").map(|()| 1.).map_err(|e| e.to_string()),
+                move |result| {
+                    let seconds = result.unwrap().1;
+                    let movie = Movie { dir, duration_secs: seconds, fps: 30., size: [160, 90], executable: ready };
+                    prepared.send(movie).unwrap();
+                },
+            )
+            .unwrap();
+        let movie = movie.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(fs::read(movie.source()).unwrap(), b"replay");
         assert!(movie.source().starts_with(&root));
         assert!(movie.executable.starts_with(&root));
-        assert_eq!(helper.extract(b"second").unwrap(), movie.executable);
-        assert_eq!(fs::read(&movie.executable).unwrap(), b"first");
+        assert_eq!(extract(b"second"), executable);
+        assert_eq!(fs::read(&executable).unwrap(), b"first");
     }
 
     #[test]
@@ -491,6 +538,55 @@ mod tests {
         assert!(!helper_dir.exists());
     }
 
+    /// The process id a stand-in helper wrote once it was running.
+    #[cfg(unix)]
+    fn started(pid_file: &Path) -> String {
+        let start = Instant::now();
+        loop {
+            if let Ok(pid) = fs::read_to_string(pid_file) {
+                if !pid.trim().is_empty() {
+                    return pid.trim().to_owned();
+                }
+            }
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quit_ends_a_stuck_sound_decode_without_waiting_for_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temporary("nightport-rewind-").unwrap();
+        let replay = dir.path().to_owned();
+        let helper = Arc::new(Helper::default());
+        // Hold the pipe open and never write to it.
+        let executable = helper.extract(b"#!/bin/sh\necho $$ > \"$0.pid\"\nkill -STOP $$\n").unwrap();
+        let pid_file = executable.with_extension("exe.pid");
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let movie = Arc::new(Movie { dir, executable, duration_secs: 1., fps: 30., size: [16, 16] });
+        File::create_new(movie.source()).unwrap();
+        let (job, sound) = SoundJob::start(movie);
+        let rewind = Rewind { sound_jobs: vec![job], helper, ..Default::default() };
+        let pid = started(&pid_file);
+        let signal = |sig: &str| Command::new("kill").args([sig, &pid]).output().unwrap().status.success();
+        let (finished, exit) = channel();
+        let worker = std::thread::spawn(move || {
+            // The export's limit is not the sound's: nothing is left to play it.
+            rewind.finish(|| {}, &audio::Shared::new(1.), Duration::from_secs(60));
+            finished.send(()).unwrap();
+        });
+        if exit.recv_timeout(Duration::from_secs(2)).is_err() {
+            signal("-KILL");
+            panic!("quit blocked on the sound decode");
+        }
+        worker.join().unwrap();
+        assert!(!signal("-0"), "child was not reaped");
+        assert!(sound.recv().unwrap().is_empty());
+        assert!(!replay.exists());
+    }
+
     #[cfg(unix)]
     #[test]
     fn quit_stops_recording_before_timing_out_a_stuck_export() {
@@ -523,16 +619,7 @@ kill -STOP $$
             drop(claim);
         });
         let rewind = Rewind { export: Some(export), helper, ..Default::default() };
-        let start = Instant::now();
-        let pid = loop {
-            if let Ok(pid) = fs::read_to_string(&pid_file) {
-                if !pid.trim().is_empty() {
-                    break pid.trim().to_owned();
-                }
-            }
-            assert!(start.elapsed() < Duration::from_secs(5));
-            std::thread::sleep(Duration::from_millis(5));
-        };
+        let pid = started(&pid_file);
         let signal = |sig: &str| Command::new("kill").args([sig, &pid]).output().unwrap().status.success();
         let scratch: Vec<_> =
             fs::read_dir(root.path()).unwrap().flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
@@ -562,7 +649,7 @@ kill -STOP $$
 
     #[test]
     fn a_new_export_removes_only_abandoned_scratch_files() {
-        if std::env::var_os("NIGHTPORT_TEST_REWIND_CHILD").is_some() {
+        if settings::in_test_child() {
             // Exit with an unfinished MP4 and a locked marker, without running their destructors.
             std::mem::forget(export_scratch(&settings::data_dir().unwrap()).unwrap());
             return;
@@ -570,14 +657,23 @@ kill -STOP $$
         let dir = temporary("nightport-test-").unwrap();
         let other = dir.path().join(".nightport-export-123456789abc.mp4");
         File::create_new(&other).unwrap();
+        // A crash between the lock and its MP4, and an export at that same point now.
+        let [unclaimed, starting] = ["aaaaaaaaaaaa", "bbbbbbbbbbbb"].map(|token| {
+            let path = dir.path().join(format!("{EXPORT_PREFIX}{token}.lock"));
+            (File::create_new(&path).unwrap(), path)
+        });
+        unclaimed.0.set_modified(std::time::SystemTime::now() - 2 * UNCLAIMED).unwrap();
         let (live, _guard) = export_scratch(dir.path()).unwrap();
-        run_in_child(dir.path());
+        assert!(!unclaimed.1.exists());
+        settings::rerun_test_in_child(dir.path(), None);
         assert!(live.is_file());
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 5);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 6);
         drop(export_scratch(dir.path()).unwrap());
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
         assert!(live.is_file());
         assert!(other.is_file());
+        assert!(starting.1.is_file());
+        assert!(!unclaimed.1.exists());
     }
 
     #[cfg(target_os = "macos")]
@@ -598,8 +694,13 @@ kill -STOP $$
 
     #[test]
     fn coalesced_playback_keeps_the_longer_window_but_a_jump_does_not() {
-        assert_eq!(target(0, (2..=60).step_by(2), 72), (60, 72));
-        assert_eq!(target(0, [2, 58, 60].into_iter(), 72), (60, SHORT_SEEK));
+        let played = |frame| Request { frame, jump: false };
+        let jumped = |frame| Request { frame, jump: true };
+        assert_eq!(newest(played(2), (4..=60).step_by(2).map(played), 72), (60, 72));
+        // A repaint that came late lets playback run on. That is not the user moving.
+        assert_eq!(newest(played(2), [played(40), played(42)].into_iter(), 72), (42, 72));
+        assert_eq!(newest(played(2), [jumped(58), played(60)].into_iter(), 72), (60, SHORT_SEEK));
+        assert_eq!(newest(jumped(30), std::iter::empty(), 72), (30, SHORT_SEEK));
     }
 
     fn generated_movie(video: u32, seconds: u32) -> Arc<Movie> {
@@ -659,7 +760,7 @@ kill -STOP $$
         // Leave 500 ms before the first AAC packet, plus 1024 frames of
         // encoder delay before the tone. Allow for MP4 timestamp rounding.
         let movie = with_sound(2, 2, "0.521333333", "sine=frequency=1000:sample_rate=48000:duration=1.024");
-        let pcm = movie.sound();
+        let pcm = movie.sound(&Mutex::default());
         let tone = pcm.iter().position(|pair| pair[0].unsigned_abs() > 1000).unwrap();
         assert!(tone.abs_diff(audio::PLAYBACK_RATE / 2 + 1024) < audio::PLAYBACK_RATE / 1000, "tone at {tone}");
     }
@@ -667,7 +768,7 @@ kill -STOP $$
     fn picture(frames: &mut Pictures, frame: u64) -> egui::ColorImage {
         let start = Instant::now();
         loop {
-            if let Some(result) = frames.picture(frame) {
+            if let Some(result) = frames.picture(frame, false) {
                 return result.unwrap();
             }
             assert!(start.elapsed() < Duration::from_secs(10));
@@ -703,7 +804,7 @@ kill -STOP $$
         let signal = |sig: &str| Command::new("kill").args([sig, &pid]).output().unwrap().status.success();
         // Stop FFmpeg so the pipe cannot finish a read by itself.
         assert!(signal("-STOP"));
-        frames.picture(12);
+        frames.picture(12, false);
         std::thread::sleep(Duration::from_millis(30));
         assert!(frames.ready.lock().is_none());
         let (tx, rx) = channel();
@@ -722,7 +823,7 @@ kill -STOP $$
     #[ignore = "needs local FFmpeg with libx264 and ffprobe"]
     fn seek_decode_and_export_with_sound() {
         let movie = generated_movie(24, 24);
-        assert!(movie.sound().len() >= 24 * audio::PLAYBACK_RATE);
+        assert!(movie.sound(&Mutex::default()).len() >= 24 * audio::PLAYBACK_RATE);
         let mut frames = Pictures::new(movie.clone(), egui::Context::default());
         for frame in [0, 1, 530, 27, 719] {
             let before = frames.process.lock().starts;

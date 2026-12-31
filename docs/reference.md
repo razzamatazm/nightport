@@ -278,7 +278,8 @@ one row leaves the other alone. Giving Space to a third action moves it
 from both rows. Esc closes a panel first, then leaves review, then exits
 full screen.
 
-The Mac menu bar uses these shortcuts by default.
+The Mac menu bar uses these shortcuts by default. A bare key pressed
+with Cmd held does nothing unless it is listed here.
 
 | Shortcut | Action |
 | --- | --- |

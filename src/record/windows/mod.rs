@@ -334,6 +334,9 @@ pub struct Recorder {
     /// Buffers for prepared frames. Only the capture's thread takes this.
     pictures: Mutex<picture::Pool>,
     pub(super) replay: Mutex<Replay>,
+    /// The running buffer's tape again, where the UI reads it without
+    /// waiting on the capture's thread. Set wherever `replay.buffer` is.
+    replay_tape: Mutex<Option<Arc<Tape>>>,
     /// The same counts for the replay buffer.
     pub replay_frames: AtomicU32,
     pub replay_skipped: AtomicU32,
@@ -355,8 +358,15 @@ impl Recorder {
         });
     }
 
+    /// Take the replay buffer down. Every buffer that leaves `replay`
+    /// comes through here.
     fn close_later(&self, buffer: Option<Buffer>) {
         if let Some(buffer) = buffer {
+            let mut shown = self.replay_tape.lock();
+            if shown.as_ref().is_some_and(|tape| Arc::ptr_eq(tape, &buffer.tape)) {
+                *shown = None;
+            }
+            drop(shown);
             self.later(move || {
                 buffer.stream.close();
                 buffer.tape.close();
@@ -381,6 +391,7 @@ impl Recorder {
             heard: Mutex::new(0.0),
             pictures: Mutex::default(),
             replay: Mutex::default(),
+            replay_tape: Mutex::default(),
             replay_frames: AtomicU32::new(0),
             replay_skipped: AtomicU32::new(0),
             replay_yielded: AtomicU32::new(0),
@@ -437,7 +448,7 @@ impl Recorder {
 
     /// How much the replay buffer holds, while it runs.
     pub fn replay_held(&self) -> Option<Held> {
-        self.replay.lock().buffer.as_ref().map(|buffer| buffer.tape.held())
+        self.replay_tape.lock().as_ref().map(|tape| tape.held())
     }
 
     /// True until the replay save and its completion callback have finished.
@@ -671,6 +682,7 @@ impl Recorder {
                 self.replay_frames.store(0, Ordering::Relaxed);
                 self.replay_skipped.store(0, Ordering::Relaxed);
                 self.replay_yielded.store(0, Ordering::Relaxed);
+                *self.replay_tape.lock() = Some(tape.clone());
                 replay.buffer = Some(Buffer { stream, tape });
             }
             Err(e) => self.lose_replay(replay, e),
