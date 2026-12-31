@@ -1,6 +1,6 @@
-//! The mixer over the toolbar's speaker: a fader for the game in the speakers
-//! and one for the microphone in recordings. The game's fader never reaches a
-//! file: recordings take the card's sound as it comes.
+//! The mixer, which the toolbar's speaker opens: a fader for the game in the
+//! speakers and one for the microphone in recordings. The game's fader never
+//! reaches a file: recordings take the card's sound as it comes.
 
 use egui::{pos2, Layout};
 
@@ -46,8 +46,7 @@ impl App {
         let s = &mut self.settings;
 
         let panel = egui::Area::new(egui::Id::unique("mixer"))
-            .pivot(Align2::CENTER_BOTTOM)
-            .fixed_pos(pos2(self.mixer_x, ctx.content_rect().bottom() - 84.0))
+            .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -84.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 panel_frame(1.0).inner_margin(egui::Margin::same(14)).show(ui, |ui| {
