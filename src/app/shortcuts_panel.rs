@@ -5,7 +5,7 @@ use egui::{vec2, Align2, FontId, RichText, Sense, Stroke};
 use egui_phosphor::regular as icon;
 
 use super::settings_panel::section;
-use super::{panel_frame, App, FG, MUTED, TEAL};
+use super::{panel_frame, App, CORAL, FG, MUTED, TEAL};
 use crate::shortcuts::{self, Action, Chord, Group, Heard, Shortcuts, ALL};
 
 const COLUMN: f32 = 380.0;
@@ -19,6 +19,17 @@ const MOST: usize = 3;
 pub(super) struct Listening {
     pub action: Action,
     pub old: Option<Chord>,
+    /// The lost chord whose empty place the new one goes to.
+    pub lost: Option<Chord>,
+}
+
+/// A chord given to another action while the panel is open. Its old place
+/// stays, outlined in red, until it is filled or the panel closes.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Lost {
+    action: Action,
+    chord: Chord,
+    index: usize,
 }
 
 enum Click {
@@ -38,7 +49,8 @@ impl App {
     pub(super) fn close_shortcuts(&mut self) {
         self.shortcuts_open = false;
         self.listening = None;
-        self.shortcut_note = None;
+        self.shortcut_refused = None;
+        self.lost_shortcuts.clear();
     }
 
     /// Take the keys pressed as the shortcut the panel is waiting for.
@@ -53,16 +65,24 @@ impl App {
         let Some(heard) = ctx.input_mut(|i| shortcuts::listen(&mut i.events)) else {
             return;
         };
-        self.shortcut_note = None;
+        self.shortcut_refused = None;
         match heard {
             Heard::Cancel => self.listening = None,
             // Keeps waiting for another.
-            Heard::Refused(why) => self.shortcut_note = Some(why),
+            Heard::Refused(chord) => self.shortcut_refused = Some(chord),
             Heard::Chord(chord) => {
                 self.listening = None;
-                if let Some(from) = self.settings.shortcuts.assign(listening.action, listening.old, chord) {
-                    self.shortcut_note = Some(format!("{} was taken from “{}”.", chord.label(), from.spec().label));
+                let action = listening.action;
+                let before = self.settings.shortcuts.clone();
+                if let Some(from) = self.settings.shortcuts.assign(action, listening.old, chord) {
+                    let index = before.chords(from).iter().position(|c| *c == chord).unwrap_or(0);
+                    self.lost_shortcuts.push(Lost { action: from, chord, index });
                 }
+                let filled = |l: &Lost| l.action == action && (Some(l.chord) == listening.lost || l.chord == chord);
+                if let Some(lost) = self.lost_shortcuts.iter().find(|l| filled(l)) {
+                    self.settings.shortcuts.place(action, chord, lost.index);
+                }
+                self.lost_shortcuts.retain(|l| !filled(l));
             }
         }
     }
@@ -73,6 +93,8 @@ impl App {
         let wide = area.width() >= 2.0 * COLUMN + GAP + 60.0;
         let shortcuts = &self.settings.shortcuts;
         let listening = self.listening;
+        let lost = &self.lost_shortcuts;
+        let refused = self.shortcut_refused;
         let mut click = None;
         egui::Area::new(egui::Id::unique("shortcuts"))
             .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -84.0))
@@ -84,19 +106,12 @@ impl App {
                         ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
                         ui.set_width(if wide { 2.0 * COLUMN + GAP } else { COLUMN });
                         ui.label(RichText::new("Keyboard shortcuts").size(15.0).strong().color(FG));
-                        let (note, color) = match (&self.shortcut_note, listening) {
-                            (Some(note), _) => (note.as_str(), TEAL),
-                            (None, Some(_)) => ("Press the new keys, or Esc to leave it as it was.", MUTED),
-                            (None, None) => ("Click a shortcut to change it, or + to add one.", MUTED),
-                        };
-                        ui.label(RichText::new(note).size(12.0).color(color));
-
                         let mut groups = |ui: &mut egui::Ui, groups: [Group; 2]| {
                             for group in groups {
                                 section(ui, group.title());
                                 for spec in ALL.iter().filter(|s| s.group == group) {
                                     let waits = listening.filter(|l| l.action == spec.action);
-                                    if let Some(c) = shortcut_row(ui, spec.action, shortcuts, waits) {
+                                    if let Some(c) = shortcut_row(ui, spec.action, shortcuts, lost, waits, refused) {
                                         click = Some(c);
                                     }
                                 }
@@ -118,12 +133,11 @@ impl App {
                         }
 
                         ui.add_space(8.0);
-                        let quit = if cfg!(target_os = "macos") {
-                            format!("{0}Q and {0}W", icon::COMMAND)
+                        let fixed = if cfg!(target_os = "macos") {
+                            format!("Esc, {0}Q and {0}W cannot be changed.", icon::COMMAND)
                         } else {
-                            "Ctrl+Q and Ctrl+W".to_string()
+                            "Esc, Ctrl+Q and Ctrl+W cannot be changed.".to_string()
                         };
-                        let fixed = format!("Always the same: Esc closes a panel or leaves full screen, {quit} quit.");
                         ui.label(RichText::new(fixed).size(11.5).color(MUTED));
                         ui.add_space(2.0);
                         let restore = egui::Button::new("Restore defaults");
@@ -135,12 +149,15 @@ impl App {
             });
         match click {
             Some(click) => {
-                self.shortcut_note = None;
+                self.shortcut_refused = None;
                 self.listening = None;
                 match click {
                     Click::Listen(listening) => self.listening = Some(listening),
                     Click::Remove(action, chord) => self.settings.shortcuts.remove(action, chord),
-                    Click::Restore => self.settings.shortcuts.restore(),
+                    Click::Restore => {
+                        self.settings.shortcuts.restore();
+                        self.lost_shortcuts.clear();
+                    }
                 }
             }
             // A click anywhere else gives up waiting.
@@ -154,42 +171,61 @@ fn shortcut_row(
     ui: &mut egui::Ui,
     action: Action,
     shortcuts: &Shortcuts,
+    lost: &[Lost],
     listening: Option<Listening>,
+    refused: Option<Chord>,
 ) -> Option<Click> {
     let mut click = None;
-    let chords = shortcuts.chords(action);
+    // Its chords, with the places of those it lost among them.
+    let mut places: Vec<(Chord, bool)> = shortcuts.chords(action).into_iter().map(|c| (c, false)).collect();
+    for l in lost.iter().filter(|l| l.action == action) {
+        // One can come back by itself, when the other action lets go of it.
+        if !places.iter().any(|(c, _)| *c == l.chord) {
+            places.insert(l.index.min(places.len()), (l.chord, true));
+        }
+    }
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(vec2(160.0, 24.0), Sense::hover());
         let label = action.spec().label;
         ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, label, FontId::proportional(13.0), FG);
         let waiting = |ui: &mut egui::Ui| {
-            let text = RichText::new("Press keys…").size(12.5).color(TEAL);
-            ui.add(egui::Button::new(text).stroke(Stroke::new(1.0, TEAL))).clicked()
+            let (text, color) = match refused {
+                Some(chord) => (format!("Can’t use {}", chord.label()), CORAL),
+                None => ("Press keys…".to_string(), TEAL),
+            };
+            let text = RichText::new(text).size(12.5).color(color);
+            ui.add(egui::Button::new(text).stroke(Stroke::new(1.0, color))).clicked()
         };
         // The row that waits shows nothing else: with all its chords it would
         // run into the next column.
-        for chord in chords.iter().filter(|c| listening.is_none_or(|l| l.old == Some(**c))) {
-            let this = Listening { action, old: Some(*chord) };
-            if listening == Some(this) {
-                if waiting(ui) {
-                    click = Some(Click::Listen(this));
-                }
-                if ui.button(RichText::new("Remove").size(12.5)).clicked() {
-                    click = Some(Click::Remove(action, *chord));
-                }
-            } else if ui.button(RichText::new(chord.label()).size(12.5)).on_hover_text("Click to change").clicked() {
+        if let Some(this) = listening {
+            if waiting(ui) {
                 click = Some(Click::Listen(this));
             }
-        }
-        let more = Listening { action, old: None };
-        if listening == Some(more) {
-            if waiting(ui) {
-                click = Some(Click::Listen(more));
+            if let Some(old) = this.old {
+                if ui.button(RichText::new("Remove").size(12.5)).clicked() {
+                    click = Some(Click::Remove(action, old));
+                }
             }
-        } else if listening.is_none() && chords.len() < MOST {
+            return;
+        }
+        for (chord, is_lost) in &places {
+            let text = RichText::new(chord.label()).size(12.5);
+            if *is_lost {
+                let button = egui::Button::new(text.color(CORAL).strikethrough()).stroke(Stroke::new(1.0, CORAL));
+                let now = shortcuts.action(*chord).map_or("something else", |a| a.spec().label);
+                let tip = format!("Now does “{now}”. Click to choose another.");
+                if ui.add(button).on_hover_text(tip).clicked() {
+                    click = Some(Click::Listen(Listening { action, old: None, lost: Some(*chord) }));
+                }
+            } else if ui.button(text).on_hover_text("Click to change").clicked() {
+                click = Some(Click::Listen(Listening { action, old: Some(*chord), lost: None }));
+            }
+        }
+        if places.len() < MOST {
             let plus = egui::Button::new(RichText::new(icon::PLUS).size(12.0).color(MUTED)).frame(false);
             if ui.add(plus).on_hover_text("Add a shortcut").clicked() {
-                click = Some(Click::Listen(more));
+                click = Some(Click::Listen(Listening { action, old: None, lost: None }));
             }
         }
     });

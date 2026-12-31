@@ -216,8 +216,9 @@ pub struct App {
     shortcuts_open: bool,
     /// The shortcut its panel is waiting for. Keys do nothing else meanwhile.
     listening: Option<shortcuts_panel::Listening>,
-    /// What the panel has to say about the last keys pressed.
-    shortcut_note: Option<String>,
+    /// The keys last pressed there, when they cannot be used.
+    shortcut_refused: Option<Chord>,
+    lost_shortcuts: Vec<shortcuts_panel::Lost>,
     fullscreen: bool,
     last_activity: Instant,
     render_delay_ms: f32,
@@ -341,7 +342,8 @@ impl App {
             mixer_x: 0.0,
             shortcuts_open: false,
             listening: None,
-            shortcut_note: None,
+            shortcut_refused: None,
+            lost_shortcuts: Vec::new(),
             fullscreen: false,
             last_activity: Instant::now(),
             render_delay_ms: 0.0,
