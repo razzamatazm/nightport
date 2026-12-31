@@ -99,6 +99,11 @@ fn main() -> eframe::Result {
         return Ok(());
     }
 
+    let script = app::Script::parse(&args[1..], settings::Settings::load).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2);
+    });
+
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -127,5 +132,5 @@ fn main() -> eframe::Result {
     {
         options.viewport.icon = Some(std::sync::Arc::new(eframe::egui::IconData::default()));
     }
-    eframe::run_native("Nightport", options, Box::new(|cc| Ok(Box::new(app::App::new(cc)))))
+    eframe::run_native("Nightport", options, Box::new(|cc| Ok(Box::new(app::App::new(cc, script)))))
 }

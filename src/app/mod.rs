@@ -34,10 +34,12 @@ mod session;
 mod settings_panel;
 mod shortcuts_panel;
 mod test_hook;
+mod test_script;
 mod tip;
 
 #[cfg(windows)]
 pub use displays::monitors;
+pub use test_script::Script;
 
 const BG: Color32 = Color32::from_rgb(0x0a, 0x0a, 0x0a);
 const PANEL: Color32 = Color32::from_rgb(0x11, 0x11, 0x14);
@@ -191,10 +193,6 @@ pub struct App {
     menu: menu::MenuBar,
     /// `None` in builds that something else keeps up to date, and in test runs.
     updater: Option<Updater>,
-    /// Test hook (`--update-found VERSION`): shows the notice without a check.
-    test_update: Option<String>,
-    /// Test hook (`--update-ask`): shows the question about the daily check.
-    test_ask: bool,
     /// The window as the system sees it, for moving it between displays.
     place: Option<displays::WindowPlace>,
     panel: OpenPanel,
@@ -207,33 +205,13 @@ pub struct App {
     video_rect: Rect,
     /// Camera access, cached: asking the system costs milliseconds.
     permission: std::cell::Cell<(Permission, Instant)>,
-    /// Test hook (`--ui-shot PATH`): save the window contents and quit.
-    ui_shot: Option<(PathBuf, Instant, bool)>,
-    /// Set for test runs: settings are not written back.
-    ephemeral: bool,
-    test_step: u8,
-    test_clicks: usize,
-    /// Test hook (`--press`): how many of its keys have been pressed.
-    test_presses: usize,
-    test_extra: Duration,
-    /// When the test recording began, for `--pause`.
-    test_rec_began: Option<Instant>,
-    /// How long a test run lasts.
-    test_length: Duration,
-    /// Test hook (`--replay-save`): how many of its saves have been asked for.
-    test_replays: usize,
-    /// Test hook (`--settings-scroll N`): how far down the settings panel is scrolled.
-    test_scroll: Option<f32>,
-    /// Test hook (`--mic-meter`): the highest level the microphone meter reached.
-    test_mic_peak: f32,
-    /// `--hover X,Y`, until the pointer has been put there.
-    test_hover: Option<egui::Pos2>,
-    /// `--click`s made so far.
-    test_clicked: usize,
+    /// The test run this is (`--ui-shot`), if it is one.
+    test: Option<Box<test_hook::TestRun>>,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    /// `script` makes this a test run, which goes by it instead of the user's settings.
+    pub fn new(cc: &eframe::CreationContext<'_>, script: Option<Script>) -> Self {
         let ctx = cc.egui_ctx.clone();
         install_theme(&ctx);
         let state = cc.wgpu_render_state.as_ref().expect("wgpu renderer");
@@ -314,8 +292,6 @@ impl App {
             toast: None,
             menu: menu::MenuBar::install(wake.clone()),
             updater: None,
-            test_update: None,
-            test_ask: false,
             place: displays::WindowPlace::new(cc),
             panel: OpenPanel::default(),
             fullscreen: false,
@@ -325,21 +301,10 @@ impl App {
             frame_info: None,
             video_rect: Rect::NOTHING,
             permission: std::cell::Cell::new((capture::camera_permission(), Instant::now())),
-            ui_shot: None,
-            ephemeral: false,
-            test_step: 0,
-            test_clicks: 0,
-            test_presses: 0,
-            test_extra: Duration::ZERO,
-            test_rec_began: None,
-            test_length: Duration::ZERO,
-            test_replays: 0,
-            test_scroll: None,
-            test_mic_peak: 0.0,
-            test_hover: None,
-            test_clicked: 0,
+            test: None,
         };
-        if app.apply_test_args() {
+        if let Some(script) = script {
+            app.start_test(script);
             return app;
         }
         app.updater = Updater::start(&app.settings, wake);
@@ -411,7 +376,7 @@ impl App {
 
     fn notify(&mut self, text: impl Into<String>, path: Option<PathBuf>, error: bool) {
         let text = text.into();
-        if self.ephemeral {
+        if self.ephemeral() {
             // Test runs cannot see the window, so they print what it said.
             test_hook::say!("notice: {}", text.replace('\n', " "));
         }
@@ -523,7 +488,7 @@ impl App {
 
     /// What is known about newer versions. `None` when this build does not ask.
     fn update_status(&self) -> Option<updates::Status> {
-        match &self.test_update {
+        match self.test.as_ref().and_then(|test| test.script.update_found.as_ref()) {
             Some(version) => Some(updates::Status::Available(version.clone())),
             None => self.updater.as_ref().map(Updater::status),
         }
@@ -541,7 +506,7 @@ impl App {
         while let Ok(event) = self.events_rx.try_recv() {
             match event {
                 Event::Saved { path, instead_of } => {
-                    if self.ephemeral {
+                    if self.ephemeral() {
                         // Test runs report where their output went.
                         test_hook::say!("saved {}", path.display());
                     }
@@ -556,7 +521,7 @@ impl App {
                     }
                 }
                 Event::ReplaySaved { path, instead_of, seconds, asked } => {
-                    if self.ephemeral {
+                    if self.ephemeral() {
                         test_hook::say!("saved {}", path.display());
                     }
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -639,7 +604,7 @@ impl App {
             }
         }
 
-        if !self.ephemeral && self.settings != self.saved && self.saved_at.elapsed() > Duration::from_secs(1) {
+        if !self.ephemeral() && self.settings != self.saved && self.saved_at.elapsed() > Duration::from_secs(1) {
             self.settings.save();
             self.saved = self.settings.clone();
             self.saved_at = Instant::now();
@@ -816,7 +781,7 @@ impl eframe::App for App {
         // one that will not play. A replay being saved is waited for too.
         self.stop_recording();
         self.recorder.wait_until_finished(Duration::from_secs(10));
-        if !self.ephemeral {
+        if !self.ephemeral() {
             self.settings.save();
         }
     }

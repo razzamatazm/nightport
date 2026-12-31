@@ -33,23 +33,16 @@ printed as `saved PATH`, and each notice the window shows as `notice: TEXT`.
 | `--rec-seconds N` | Lengthen that recording. |
 | `--pause AT:FOR[,AT:FOR]` | Pause that recording AT seconds in, for FOR seconds, through the same call as the K key and the toolbar button. A pause that outlasts the recording stops it while paused. Also works with `--record`. |
 | `--rec-leave` | Leave the recording running when the window is saved, so the shot shows it recording or paused. Quitting finishes the file. |
-| `--1080`, `--1440`, `--4k` | Capture resolution (1440p picks 120 fps, 4K picks 60). |
-| `--pip` | Webcam inset on. Needed to test the inset in recordings. |
-| `--circle`, `--square` | Inset outline. `--circle` also zooms 2.2x off-centre. |
-| `--ultrawide` | Shape set to 21:9. |
-| `--mic NAME` | Select a microphone: mixed into the recording, and metered while the settings panel is open. |
-| `--mic-gain X` | The Mic level setting. |
+| `--set NAME=VALUE` | Set any saved setting, see below. Repeatable. |
+| `--1080`, `--1440`, `--4k` | Capture resolution and rate (1440p picks 120 fps, 4K picks 60). |
+| `--circle` | Inset as a circle, zoomed 2.2x off-centre. |
+| `--mic NAME` | Select the microphone with NAME in its name: mixed into the recording, and metered while the settings panel is open. |
 | `--mic-meter` | Print whether the microphone is open at the end, and the loudest level its meter showed. |
 | `--settings-close` | Close the open panel a second before the end. The meter's microphone should close with it. |
-| `--h264`, `--hevc` | Force the recording codec (the Codec setting). |
-| `--quality compact`, `--quality high` | The Quality setting. |
-| `--replay-on` | The Instant replay setting. The run prints what the buffer took, skipped and holds at the end. |
-| `--replay-length N` | Its Length setting, in seconds. |
 | `--replay-save AT[:LAST][,...]` | Save a replay AT seconds into the run, through the same call as the keys, the toolbar button and the menu: the last LAST seconds (as the 1 to 4 keys), or the whole buffer when LAST is left out (as B). The run lengthens to fit, and with `--rec` the recording sits at the end of it. |
-| `--rec-dir PATH`, `--shot-dir PATH` | The two folder settings. Ignored, as in any test run, unless `--use-folders` is given. |
 | `--use-folders` | Let the folder settings take effect, to test them. The test directory then stands in for the default folders, so a fallback still lands in scratch space. Only pass scratch paths. |
 | `--mixer` | Mixer open. One panel is open at most: of `--mixer`, `--settings`, `--shortcuts` and `--rebind` the last one wins. With `--idle` and `--mic NAME` it meters the microphone. |
-| `--settings`, `--stats`, `--idle` | Settings panel open, stats overlay on, do not start capture. |
+| `--settings`, `--idle` | Settings panel open, do not start capture. |
 | `--shortcuts` | Keyboard shortcuts panel open. |
 | `--rebind LABEL` | The same, waiting for new keys in place of the first shortcut of the action the panel calls LABEL, such as `"Take a screenshot"`. |
 | `--press KEYS[,KEYS...]` | Hand the app key presses, half a second apart from the first second on, named as in the settings file: `R`, `Shift+J`, `Cmd+J`, `Comma`. They start inside the app, so they skip the Mac's menu bar: one that a menu item carries does nothing. |
@@ -58,11 +51,40 @@ printed as `saved PATH`, and each notice the window shows as `notice: TEXT`.
 | `--update-ask` | Show the question a first launch asks about the daily check for updates. |
 | `--click X,Y[/X,Y...]` | Click at those points of the window, one every half second from the first second on. Keep the real mouse off the window. |
 | `--hover X,Y` | Rest the pointer at that point of the window, in points from the top left, two seconds before the picture. For tooltips. Keep the real mouse off the window: it takes over. |
-| `--crt`, `--sharpen` | Effect. |
 | `--menu-dump` | Print the menu bar as built: every title, shortcut, check mark and disabled item. |
 | `--menu-click PATH` | Choose a menu item as a click would, for example `"View>Stats"`. The application menu is `App`. Repeatable; they run 1.5 s apart from the first second, and the run lengthens to fit them. |
 | `--window-info` | Print the window's size, position, display and level before each menu click and before the picture is saved. |
-| `--keep-settings` | Load and save settings as a normal launch does, to test what a relaunch remembers. Use with `NIGHTPORT_DATA_DIR`. The flags above that set a setting still apply. |
+| `--keep-settings` | Load and save settings as a normal launch does, to test what a relaunch remembers. Use with `NIGHTPORT_DATA_DIR`. `--set` and the other flags that set something still apply, and are saved. |
+
+`--set` takes the name a setting has in `settings.json` (the fields of
+`Settings` in `src/settings.rs`) and its value as written there:
+
+    --set codec=h264 --set quality=high         one of a list; the first letter may be small
+    --set replay_on=true --set replay_seconds=30
+    --set recordings_dir="/tmp/My clips"        text needs no quotes of its own
+    --set mic_device=null                       nothing chosen
+    --set 'shortcuts={"record": ["F9"]}'        anything nested, as JSON
+
+A new setting can be set this way as soon as it is saved. The ones used most:
+
+| Setting | Effect |
+| --- | --- |
+| `pip_on=true` | Webcam inset on. Needed to test the inset in recordings. |
+| `pip_shape=square` | Inset outline. |
+| `aspect=ultrawide` | Shape set to 21:9. |
+| `effect=crt`, `effect=sharpen` | Effect. |
+| `show_stats=true` | Stats overlay on. |
+| `mic_gain=X` | The Mic level setting. |
+| `codec=h264`, `codec=hevc` | Force the recording codec. |
+| `quality=compact`, `quality=high` | The Quality setting. |
+| `replay_on=true` | Instant replay. The run prints what the buffer took, skipped and holds at the end. |
+| `replay_seconds=N` | Its Length setting. |
+| `recordings_dir=PATH`, `screenshots_dir=PATH` | The two folder settings. Ignored, as in any test run, unless `--use-folders` is given. |
+
+`--set` is applied after the other flags, in the order given, except that
+`--mic` picks its microphone last. An unknown setting or flag, or a value
+that cannot be used, is reported before the window opens, and the run ends
+with exit code 2.
 
 Mouse input cannot be driven this way, `--press` does not test the system's
 own handling of a key, and the saved picture is
@@ -107,7 +129,8 @@ between about 90 and 115 on a PS5 menu. Do not use it to compare frame
 counts between runs.
 
 In zsh, pass flags as separate words. A variable holding several
-(`$args`) is passed as one word and silently ignored.
+(`$args`) is passed as one word, which the window refuses as an unknown flag
+and the headless checks silently ignore.
 
 ## Instant replay
 
@@ -130,10 +153,10 @@ frames the buffer left to the recording because the hardware was behind.
 the capture clock, and whether a recording went on the buffer's encoder or
 one of its own. On the Mac it should say the buffer's.
 
-In the window, `--replay-on` with `--replay-save` exercises the same call
+In the window, `--set replay_on=true` with `--replay-save` exercises the same call
 the keys make, and `--menu-click "File>Save the Whole Replay"` the menu item:
 
-    target/release/nightport --ui-shot /tmp/x.png --4k --replay-on --replay-length 60 \
+    target/release/nightport --ui-shot /tmp/x.png --4k --set replay_on=true --set replay_seconds=60 \
         --rec --rec-seconds 10 --replay-save 125:all,128:15,131:30,134:120
 
 What a clip should be: within a second under the length asked for and never
@@ -414,7 +437,8 @@ loopback device (BlackHole here) and pick that device as the microphone:
 
     ffmpeg -re -f lavfi -i "sine=frequency=440:sample_rate=48000,volume=0.8" -ac 2 \
         -f audiotoolbox -audio_device_index N - &
-    target/release/nightport --ui-shot /tmp/m.png --settings --idle --mic blackhole --mic-gain 2 --mic-meter
+    target/release/nightport --ui-shot /tmp/m.png --settings --idle --mic blackhole \
+        --set mic_gain=2 --mic-meter
 
 `ffmpeg -f lavfi -i sine -f audiotoolbox -list_devices true -` lists the
 device numbers. That tone read 0.0354, 0.0707 and 0.1414 at gains of 0.5, 1

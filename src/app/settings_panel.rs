@@ -54,7 +54,7 @@ impl App {
             .show(ctx, |ui| {
                 panel_frame(1.0).inner_margin(egui::Margin::same(16)).show(ui, |ui| {
                 let mut scroll = egui::ScrollArea::vertical().max_height(max_height);
-                if let Some(offset) = self.test_scroll {
+                if let Some(offset) = self.test.as_ref().and_then(|test| test.script.scroll) {
                     scroll = scroll.vertical_scroll_offset(offset);
                 }
                 scroll.show(ui, |ui| {

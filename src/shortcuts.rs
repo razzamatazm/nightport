@@ -401,6 +401,19 @@ impl Shortcuts {
         }
     }
 
+    /// Refuse what `chosen` passes over: names and keys this version does not know.
+    pub fn check(&self) -> Result<(), String> {
+        for (id, chords) in &self.0 {
+            if !ALL.iter().any(|s| s.id == id) {
+                return Err(format!("no action is called {id}"));
+            }
+            if let Some(bad) = chords.iter().find(|c| Chord::parse(c).is_none_or(Chord::reserved)) {
+                return Err(format!("{bad} cannot be a shortcut"));
+            }
+        }
+        Ok(())
+    }
+
     fn chosen(&self, id: &str) -> Option<Vec<Chord>> {
         let stored = self.0.get(id)?;
         Some(stored.iter().filter_map(|c| Chord::parse(c)).filter(|c| !c.reserved()).collect())
