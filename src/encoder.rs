@@ -644,6 +644,12 @@ impl Feed {
         self.refused.load(Ordering::Relaxed) >= STOPPED
     }
 
+    /// Count as an encoder that has stopped, for a test of what follows.
+    #[cfg(test)]
+    pub fn give_up(&self) {
+        self.refused.store(STOPPED, Ordering::Relaxed);
+    }
+
     /// Encode the frame taken at `pts` for the writers in `route`, as a
     /// keyframe if `key` or if a writer is waiting for one. Returns at
     /// once: the frame waits its turn and comes back to its writers when

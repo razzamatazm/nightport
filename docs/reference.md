@@ -310,9 +310,10 @@ picture.
     src/shaders/     convert.wgsl (YUV to RGB), present.wgsl (scale and effects)
     src/audio.rs     low-latency passthrough
     src/encoder.rs   the Mac's hardware encoder, and the copying of its output to the files
-    src/record/      recording: mod.rs (codec, bitrate, where pauses cut, microphone mix),
-                     macos.rs (AVAssetWriter, the replay buffer's writers), windows/ (mod.rs
-                     the recorder, picture.rs frames for the encoder, encoder.rs, sound.rs
+    src/record/      recording: mod.rs (start, pause, stop and failure for both systems,
+                     codec, bitrate, where pauses cut), macos.rs (the Mac's frame path,
+                     AVAssetWriter, the replay buffer's writers), windows/ (mod.rs the
+                     frame path there, picture.rs frames for the encoder, encoder.rs, sound.rs
                      AAC, mp4.rs the file)
     src/replay/      instant replay: the buffer in memory and saving from it
     src/inset/       the webcam inset as drawn into recordings

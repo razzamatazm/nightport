@@ -260,6 +260,8 @@ pub type Done = Box<dyn FnOnce(Result<PathBuf, String>) + Send>;
 /// `save` excepted: only those three may wait for an encoder or the disk.
 pub trait Platform: Sized + Send + Sync + 'static {
     type Time: Time;
+    /// What frames must have in common to go into one file.
+    type Shape: Copy + PartialEq;
     /// A file being written.
     type Recording: Send;
     /// A recording's encoder while it opens on another thread.
@@ -273,6 +275,13 @@ pub trait Platform: Sized + Send + Sync + 'static {
     /// Whether the program must not end while an encoder is being shut down.
     const CLOSE_BEFORE_EXIT: bool;
 
+    fn shape(recording: &Self::Recording) -> Self::Shape;
+    fn timeline(recording: &mut Self::Recording) -> &mut Timeline<Self::Time>;
+    /// A pause has just ended in the timeline, for a platform that has to
+    /// tell its encoder.
+    fn resumed(_: &mut Self::Recording) {}
+    /// Why nothing more can be written, once that is so.
+    fn failure(recording: &Self::Recording) -> Option<String>;
     /// No more frames will come.
     fn end(recording: &mut Self::Recording);
     /// True once the sound has reached the end of the picture and every
@@ -547,6 +556,15 @@ impl<P: Platform> RecorderOn<P> {
         Ok(())
     }
 
+    /// The replay buffer's encoder would not open, or has stopped.
+    fn lose_replay(&self, replay: &mut Replay<P>, reason: String) {
+        log::error!("replay buffer: {reason}");
+        self.drop_buffer(replay);
+        replay.broken = true;
+        self.release_inset(replay);
+        *self.replay_failure.lock() = Some(reason);
+    }
+
     /// Begin recording to `path`. The file opens when the next frame lands.
     pub fn start(&self, path: PathBuf, mut options: Options) {
         let mut state = self.state.lock();
@@ -607,6 +625,64 @@ impl<P: Platform> RecorderOn<P> {
             }
             State::Writing(_) => self.drain(&mut state, Box::new(done)),
         }
+    }
+
+    /// Why a recording stopped on its own: the file would not open, the
+    /// frames changed size, or a write failed underneath it.
+    pub fn take_failure(&self) -> Option<String> {
+        if let Some(reason) = self.failure.lock().take() {
+            return Some(reason);
+        }
+        let mut state = self.state.lock();
+        let State::Writing(recording) = &*state else {
+            return None;
+        };
+        let reason = P::failure(recording)?;
+        self.cut_short(&mut state, &self.replay.lock(), reason);
+        self.failure.lock().take()
+    }
+
+    /// End a recording that cannot go on, and leave the reason for the UI.
+    /// The file is finished as if stopped, so that it plays up to here.
+    /// Also for one that never opened, which has no file to finish.
+    fn cut_short(&self, state: &mut State<P>, replay: &Replay<P>, reason: String) {
+        log::error!("recording: {reason}");
+        *self.started.lock() = None;
+        *self.failure.lock() = Some(reason);
+        self.release_inset(replay);
+        self.drain(
+            state,
+            Box::new(|result| match result {
+                Ok(path) => log::info!("what was recorded until then is in {}", path.display()),
+                Err(e) => log::warn!("the file it leaves may not play: {e}"),
+            }),
+        );
+    }
+
+    /// End the file being written if the frame in hand cannot go in it. A
+    /// file holds one size of picture. Asked of every frame, before anything
+    /// is opened for it, and paused or not: on the Mac the replay buffer has
+    /// to move to the new size with the same frame, and would otherwise go
+    /// on the encoder of a recording of the old one.
+    fn check_shape(&self, state: &mut State<P>, replay: &Replay<P>, shape: P::Shape) {
+        if matches!(&*state, State::Writing(recording) if P::shape(recording) != shape) {
+            self.cut_short(state, replay, "the resolution changed".into());
+        }
+    }
+
+    /// The recording being written, and whether its file takes the frame
+    /// taken `at`. Pauses begin and end here, on a frame, so that the sound
+    /// can be cut at the same two instants. See `Timeline`.
+    fn follow<'a>(&self, state: &'a mut State<P>, at: P::Time) -> Option<(&'a mut P::Recording, bool)> {
+        let State::Writing(recording) = state else {
+            return None;
+        };
+        let paused = self.want_paused.load(Ordering::Relaxed);
+        if let Some(left_out) = P::timeline(recording).follow(paused, at) {
+            P::resumed(recording);
+            log::info!("recording resumed, {left_out:.4} s left out");
+        }
+        Some((recording, !paused))
     }
 
     /// End the file being written.

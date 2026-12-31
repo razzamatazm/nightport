@@ -34,12 +34,17 @@ type Size = (u32, u32);
 struct Fake {
     /// The last sound takes its time.
     sound_late: Arc<AtomicBool>,
+    /// Why the encoder has stopped, or would not open.
+    broken: Arc<Mutex<Option<String>>>,
     /// Where each frame of the finished files went, in thousandths.
     files: Arc<Mutex<Vec<Vec<i64>>>>,
 }
 
 struct File {
     path: PathBuf,
+    size: Size,
+    timeline: Timeline<Millis>,
+    broken: Arc<Mutex<Option<String>>>,
     frames: Vec<i64>,
     sound_late: Arc<AtomicBool>,
     files: Arc<Mutex<Vec<Vec<i64>>>>,
@@ -52,6 +57,7 @@ struct Memory {
 
 impl Platform for Fake {
     type Time = Millis;
+    type Shape = Size;
     type Recording = File;
     type Opening = ();
     type Buffer = Memory;
@@ -59,6 +65,15 @@ impl Platform for Fake {
     type Tape = Mutex<u32>;
     const CLOSE_BEFORE_EXIT: bool = true;
 
+    fn shape(file: &File) -> Size {
+        file.size
+    }
+    fn timeline(file: &mut File) -> &mut Timeline<Millis> {
+        &mut file.timeline
+    }
+    fn failure(file: &File) -> Option<String> {
+        file.broken.lock().clone()
+    }
     fn end(_: &mut File) {}
     fn settled(file: &File) -> bool {
         !file.sound_late.load(Ordering::SeqCst)
@@ -91,34 +106,49 @@ impl Platform for Fake {
 }
 
 const HD: Size = (1920, 1080);
+const UHD: Size = (3840, 2160);
 
 impl RecorderOn<Fake> {
     /// The frame path as a platform has it: open what waits for a frame,
     /// then hand the frame to whoever takes it.
-    fn video(&self, _: Size, at: i64) {
+    fn video(&self, size: Size, at: i64) {
         let mut state = self.state.lock();
         let mut replay = self.replay.lock();
+        self.check_shape(&mut state, &replay, size);
+        let broken = self.system.broken.lock().clone();
         if let State::Armed { path, .. } = &*state {
-            *state = State::Writing(File {
+            let file = File {
                 path: path.clone(),
+                size,
+                timeline: Timeline::new(Millis(at)),
+                broken: self.system.broken.clone(),
                 frames: Vec::new(),
                 sound_late: self.system.sound_late.clone(),
                 files: self.system.files.clone(),
-            });
+            };
+            *state = State::Idle;
+            match broken.clone() {
+                Some(reason) => self.cut_short(&mut state, &replay, reason),
+                None => *state = State::Writing(file),
+            }
         }
         if let (Some(want), None, false) = (&replay.want, &replay.buffer, replay.broken) {
             let tape = Arc::new(Mutex::new(want.seconds));
             *self.tape.lock() = Some(tape.clone());
             replay.buffer = Some(Memory { tape, seen: 0.0 });
         }
+        let recording = self.follow(&mut state, Millis(at)).filter(|(_, keeps)| *keeps);
+        if self.inset.lock().is_some() && (recording.is_some() || replay.buffer.is_some()) {
+            self.feed.request(Some(WANT));
+        }
+        if let Some((file, _)) = recording {
+            file.frames.push(file.timeline.place(Millis(at)).0);
+        }
         if let Some(memory) = &mut replay.buffer {
             memory.seen = Millis(at).seconds();
         }
-        if let State::Writing(file) = &mut *state {
-            file.frames.push(at);
-        }
-        if self.inset.lock().is_some() {
-            self.feed.request(Some(WANT));
+        if let (Some(reason), true) = (broken, replay.buffer.is_some()) {
+            self.lose_replay(&mut replay, reason);
         }
     }
 
@@ -289,4 +319,120 @@ fn a_replay_is_saved_once_there_is_a_second_of_it() {
     assert_eq!(save(Some(15)), Ok(Ok(("r.mp4".into(), 15.0))));
     // Never more than the buffer keeps.
     assert_eq!(save(Some(120)), Ok(Ok(("r.mp4".into(), 30.0))));
+}
+
+#[test]
+fn frames_during_a_pause_are_left_out_and_later_ones_close_the_gap() {
+    let r = recorder();
+    r.start("a.mp4".into(), Options::default());
+    for at in [0, 20] {
+        r.video(HD, at);
+    }
+    r.pause();
+    for at in [40, 60] {
+        r.video(HD, at);
+    }
+    r.resume();
+    for at in [80, 100] {
+        r.video(HD, at);
+    }
+    let _ = r.stopped();
+    assert_eq!(*r.system.files.lock(), [vec![0, 20, 40, 60]]);
+}
+
+#[test]
+fn a_change_of_resolution_ends_the_file_and_says_why() {
+    let r = recorder();
+    r.set_inset(Some(SPEC));
+    r.start("a.mp4".into(), Options::default());
+    r.video(HD, 0);
+    r.video(HD, 20);
+    r.video(UHD, 40);
+    // It has ended by itself, before anybody asks.
+    assert!(r.elapsed().is_none() && !r.feed.wanted());
+    r.video(UHD, 60);
+    // Changing back does not bring it back.
+    r.video(HD, 80);
+    assert_eq!(r.take_failure().as_deref(), Some("the resolution changed"));
+    assert_eq!(r.take_failure(), None);
+    r.wait_until_finished(Duration::from_secs(5));
+    assert_eq!(*r.system.files.lock(), [vec![0, 20]]);
+    // The next recording is of the new size.
+    r.start("b.mp4".into(), Options::default());
+    r.video(UHD, 100);
+    r.video(UHD, 120);
+    assert_eq!(r.stopped(), Ok("b.mp4".into()));
+    assert_eq!(r.system.files.lock()[1], [100, 120]);
+}
+
+#[test]
+fn a_change_of_resolution_ends_a_paused_recording_too() {
+    let r = recorder();
+    r.start("a.mp4".into(), Options::default());
+    r.video(HD, 0);
+    r.pause();
+    r.video(HD, 20);
+    r.video(UHD, 40);
+    assert_eq!(r.take_failure().as_deref(), Some("the resolution changed"));
+    assert!(!r.paused());
+    r.wait_until_finished(Duration::from_secs(5));
+    assert_eq!(*r.system.files.lock(), [vec![0]]);
+}
+
+#[test]
+fn an_encoder_that_stops_leaves_a_file_of_what_it_made() {
+    let r = recorder();
+    r.set_inset(Some(SPEC));
+    r.start("a.mp4".into(), Options::default());
+    r.video(HD, 0);
+    r.video(HD, 20);
+    assert_eq!(r.take_failure(), None);
+    *r.system.broken.lock() = Some("out of order".into());
+    assert_eq!(r.take_failure().as_deref(), Some("out of order"));
+    assert_eq!(r.take_failure(), None);
+    assert!(r.elapsed().is_none() && !r.feed.wanted());
+    r.wait_until_finished(Duration::from_secs(5));
+    assert_eq!(*r.system.files.lock(), [vec![0, 20]]);
+}
+
+#[test]
+fn a_recording_cut_short_leaves_the_webcam_to_the_replay_buffer() {
+    let r = recorder();
+    r.set_inset(Some(SPEC));
+    r.set_replay(buffer_of(30, 60.0));
+    r.start("a.mp4".into(), Options::default());
+    r.video(HD, 0);
+    *r.system.broken.lock() = Some("out of order".into());
+    assert!(r.take_failure().is_some());
+    assert!(r.feed.wanted());
+}
+
+#[test]
+fn a_file_that_will_not_open_is_reported() {
+    let r = recorder();
+    *r.system.broken.lock() = Some("no such folder".into());
+    r.start("a.mp4".into(), Options::default());
+    r.video(HD, 0);
+    assert!(r.elapsed().is_none() && !r.busy());
+    assert_eq!(r.take_failure().as_deref(), Some("no such folder"));
+    assert!(r.system.files.lock().is_empty());
+}
+
+#[test]
+fn a_replay_buffer_that_stops_is_reported_once_and_not_tried_again() {
+    let r = recorder();
+    r.set_inset(Some(SPEC));
+    r.set_replay(buffer_of(30, 60.0));
+    r.video(HD, 0);
+    *r.system.broken.lock() = Some("out of order".into());
+    r.video(HD, 20);
+    assert_eq!(r.take_replay_failure().as_deref(), Some("out of order"));
+    assert!(r.replay_held().is_none() && !r.feed.wanted());
+    r.video(HD, 40);
+    assert_eq!(r.take_replay_failure(), None);
+    // New options are worth another try.
+    *r.system.broken.lock() = None;
+    r.set_replay(buffer_of(60, 60.0));
+    r.video(HD, 60);
+    assert!(r.replay_held().is_some());
 }

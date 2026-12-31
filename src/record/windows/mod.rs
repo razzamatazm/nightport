@@ -301,6 +301,7 @@ pub struct System {
 
 impl Platform for System {
     type Time = Ticks;
+    type Shape = Shape;
     type Recording = Recording;
     // An encoder opens on its own thread while the first frames wait in its
     // queue, so there is never one to wait for.
@@ -311,6 +312,15 @@ impl Platform for System {
     // Ending the program under a running encoder can crash in its driver.
     const CLOSE_BEFORE_EXIT: bool = true;
 
+    fn shape(recording: &Recording) -> Shape {
+        recording.stream.shape
+    }
+    fn timeline(recording: &mut Recording) -> &mut Timeline<Ticks> {
+        &mut recording.stream.timeline
+    }
+    fn failure(recording: &Recording) -> Option<String> {
+        recording.stream.failure.lock().clone()
+    }
     fn end(recording: &mut Recording) {
         recording.stream.end();
     }
@@ -356,28 +366,8 @@ impl RecorderOn<System> {
         recorder
     }
 
-    /// Why a recording stopped on its own: the file would not open, or a
-    /// write failed underneath it.
-    pub fn take_failure(&self) -> Option<String> {
-        if let Some(reason) = self.failure.lock().take() {
-            return Some(reason);
-        }
-        let mut state = self.state.lock();
-        let State::Writing(recording) = &*state else {
-            return None;
-        };
-        let reason = recording.stream.failure.lock().clone()?;
-        if let State::Writing(recording) = std::mem::replace(&mut *state, State::Idle) {
-            // What reached the disk before this may still make a file that plays.
-            self.later(move || drop(recording.close()));
-        }
-        *self.started.lock() = None;
-        self.release_inset(&self.replay.lock());
-        Some(reason)
-    }
-
     /// Open the file of a recording that was waiting for its first frame.
-    fn open_recording(&self, state: &mut State<System>, frame: &Frame) {
+    fn open_recording(&self, state: &mut State<System>, replay: &Replay<System>, frame: &Frame) {
         if !matches!(state, State::Armed { .. }) {
             return;
         }
@@ -392,11 +382,7 @@ impl RecorderOn<System> {
                 log::info!("recording opened at {:.4} s on the capture clock", frame.time.seconds());
                 *state = State::Writing(recording);
             }
-            Err(e) => {
-                log::error!("recording: {e}");
-                *self.started.lock() = None;
-                *self.failure.lock() = Some(e);
-            }
+            Err(e) => self.cut_short(state, replay, e),
         }
     }
 
@@ -434,13 +420,6 @@ impl RecorderOn<System> {
             }
             Err(e) => self.lose_replay(replay, e),
         }
-    }
-
-    fn lose_replay(&self, replay: &mut Replay<System>, reason: String) {
-        log::error!("replay buffer: {reason}");
-        self.drop_buffer(replay);
-        replay.broken = true;
-        *self.replay_failure.lock() = Some(reason);
     }
 
     /// Make a frame ready for the encoders, with the webcam inset drawn in
@@ -499,51 +478,30 @@ impl RecorderOn<System> {
         }));
         Some((self.feed.latest()?, x, y))
     }
-
-    /// Whether the recording takes this frame. Pauses begin and end here,
-    /// on a frame, so that the sound can be cut at the same two instants.
-    fn wants(&self, stream: &mut Stream, frame: &Frame) -> bool {
-        stream.seen = frame.time.seconds();
-        let paused = self.want_paused.load(Ordering::Relaxed);
-        if let Some(left_out) = stream.timeline.follow(paused, frame.time) {
-            log::info!("recording resumed, {left_out:.4} s left out");
-        }
-        if paused {
-            return false;
-        }
-        // An encoder that is behind skips the frame, before it is paid for.
-        if stream.shape != shape_of(frame) {
-            // Nothing after this can go in, so the file ends here. It keeps what it has.
-            stream.failure.lock().get_or_insert_with(|| "the resolution changed".into());
-            return false;
-        }
-        let taken = stream.encoder.ready();
-        if !taken {
-            self.skipped.fetch_add(1, Ordering::Relaxed);
-        }
-        taken
-    }
 }
 
 impl SampleTap for RecorderOn<System> {
     fn video(&self, frame: &Frame) {
         // The locks are not held while the frame is made ready: the UI asks
         // for the recorder's state every frame it draws.
-        let (to_file, strained) = {
+        let (to_file, to_replay) = {
             let mut state = self.state.lock();
-            self.open_recording(&mut state, frame);
-            match &mut *state {
-                // Hardware that cannot carry both gives the recording what it has.
-                State::Writing(recording) => {
-                    (self.wants(&mut recording.stream, frame), recording.stream.encoder.behind())
-                }
-                _ => (false, false),
-            }
-        };
-        let to_replay = {
             let mut replay = self.replay.lock();
+            self.check_shape(&mut state, &replay, shape_of(frame));
+            self.open_recording(&mut state, &replay, frame);
             self.open_replay(&mut replay, frame);
-            replay.buffer.as_mut().is_some_and(|buffer| {
+            let (mut to_file, mut strained) = (false, false);
+            if let Some((recording, keeps)) = self.follow(&mut state, frame.time) {
+                recording.stream.seen = frame.time.seconds();
+                // An encoder that is behind skips the frame, before it is paid for.
+                to_file = keeps && recording.stream.encoder.ready();
+                if keeps && !to_file {
+                    self.skipped.fetch_add(1, Ordering::Relaxed);
+                }
+                // Hardware that cannot carry both gives the recording what it has.
+                strained = recording.stream.encoder.behind();
+            }
+            let to_replay = replay.buffer.as_mut().is_some_and(|buffer| {
                 buffer.stream.seen = frame.time.seconds();
                 if strained {
                     self.replay_yielded.fetch_add(1, Ordering::Relaxed);
@@ -554,7 +512,8 @@ impl SampleTap for RecorderOn<System> {
                     self.replay_skipped.fetch_add(1, Ordering::Relaxed);
                 }
                 ready
-            })
+            });
+            (to_file, to_replay)
         };
         if !to_file && !to_replay {
             return;
@@ -563,11 +522,13 @@ impl SampleTap for RecorderOn<System> {
         let picture = match self.prepare(frame) {
             Ok(picture) => picture,
             Err(e) => {
-                if let (true, State::Writing(recording)) = (to_file, &*self.state.lock()) {
-                    *recording.stream.failure.lock() = Some(e.clone());
+                let mut state = self.state.lock();
+                let mut replay = self.replay.lock();
+                if to_replay && replay.buffer.is_some() {
+                    self.lose_replay(&mut replay, e.clone());
                 }
-                if let (true, Some(buffer)) = (to_replay, &self.replay.lock().buffer) {
-                    *buffer.stream.failure.lock() = Some(e);
+                if to_file && matches!(*state, State::Writing(_)) {
+                    self.cut_short(&mut state, &replay, e);
                 }
                 return;
             }

@@ -348,6 +348,8 @@ pub struct System {
 
 impl Platform for System {
     type Time = CMTime;
+    // Not the pixel format, which the encoder converts by itself.
+    type Shape = (usize, usize);
     type Recording = Writer;
     type Opening = Opened<Arc<Feed>>;
     type Buffer = Buffer;
@@ -355,6 +357,18 @@ impl Platform for System {
     type Tape = Ring;
     const CLOSE_BEFORE_EXIT: bool = false;
 
+    fn shape(writer: &Writer) -> (usize, usize) {
+        (writer.feed.spec.w, writer.feed.spec.h)
+    }
+    fn timeline(writer: &mut Writer) -> &mut Timeline<CMTime> {
+        &mut writer.timeline
+    }
+    fn resumed(writer: &mut Writer) {
+        writer.resumed();
+    }
+    fn failure(writer: &Writer) -> Option<String> {
+        writer.failed().then(|| writer.failure())
+    }
     fn end(_: &mut Writer) {}
     fn settled(writer: &Writer) -> bool {
         writer.caught_up() && writer.whole()
@@ -642,18 +656,15 @@ impl Writer {
         }
     }
 
-    /// Leave the picture out of the file from the frame taken at `pts`
-    /// while `paused`, and take it again from the first frame after.
-    /// Returns how much a pause that ended here left out, in seconds.
-    fn follow(&mut self, paused: bool, pts: CMTime) -> Option<f64> {
-        let left_out = self.timeline.follow(paused, pts)?;
+    /// A pause has ended in the timeline: the frames from here on go in
+    /// earlier by all that was left out, and begin with a keyframe.
+    fn resumed(&mut self) {
         if let (Role::Recording(id), Some(tap)) = (self.role, &mut self.feed.taps().recording) {
             if tap.id == id {
                 tap.cuts.push(self.timeline.last().cut);
             }
         }
         self.needs_key = true;
-        Some(left_out)
     }
 
     /// Where this writer sits on its feed, for the frame about to go in.
@@ -743,26 +754,6 @@ impl RecorderOn<System> {
         if let Err(e) = spawned {
             log::warn!("encoder warm-up: {e}");
         }
-    }
-
-    /// Why a recording stopped on its own: the file would not open, or a
-    /// write failed underneath it.
-    pub fn take_failure(&self) -> Option<String> {
-        if let Some(reason) = self.failure.lock().take() {
-            return Some(reason);
-        }
-        let mut state = self.state.lock();
-        if let State::Writing(w) = &*state {
-            if w.failed() {
-                let reason = w.failure();
-                let ended = std::mem::replace(&mut *state, State::Idle);
-                self.later(move || drop(ended));
-                *self.started.lock() = None;
-                self.release_inset(&self.replay.lock());
-                return Some(reason);
-            }
-        }
-        None
     }
 }
 
@@ -1007,10 +998,7 @@ impl RecorderOn<System> {
                 *state = State::Writing(writer);
             }
             Err(e) => {
-                log::error!("recording: {e}");
-                *self.started.lock() = None;
-                *self.failure.lock() = Some(e);
-                self.release_inset(replay);
+                self.cut_short(state, replay, e);
             }
         }
     }
@@ -1082,9 +1070,7 @@ impl RecorderOn<System> {
                     return;
                 }
                 Err(e) => {
-                    log::error!("replay buffer: {e}");
-                    replay.broken = true;
-                    *self.replay_failure.lock() = Some(e);
+                    self.lose_replay(replay, e);
                     return;
                 }
             }
@@ -1121,10 +1107,7 @@ impl RecorderOn<System> {
         });
         match spawned {
             Ok(_) => replay.opening = Some((slot, size)),
-            Err(e) => {
-                replay.broken = true;
-                *self.replay_failure.lock() = Some(e.to_string());
-            }
+            Err(e) => self.lose_replay(replay, e.to_string()),
         }
     }
 }
@@ -1145,28 +1128,21 @@ impl SampleTap for RecorderOn<System> {
         }
         // SAFETY: plain accessors on a sample buffer that stays alive for this call.
         let (pts, at) = unsafe { (sample.presentation_time_stamp(), sample.presentation_time_stamp().seconds()) };
+        self.check_shape(&mut state, &replay, (CVPixelBufferGetWidth(&buf), CVPixelBufferGetHeight(&buf)));
         self.open_recording(&mut state, &mut replay, &buf, pts);
         self.open_replay(&mut replay, &state, &buf, pts);
 
         // The frame goes to the recording unless it is paused, and to the
         // replay buffer, which never is.
-        let mut recording = match &mut *state {
-            State::Writing(w) => Some(w),
-            _ => None,
-        };
+        let mut recording = None;
         // The encoder of a paused recording.
         let mut idle = None;
-        if let Some(w) = recording.as_deref_mut() {
+        if let Some((w, keeps)) = self.follow(&mut state, pts) {
             w.seen_video = at;
-            // A pause begins and ends on a frame, so the sound can be cut at
-            // the same two instants. See `Timeline`.
-            let paused = self.want_paused.load(Ordering::Relaxed);
-            if let Some(left_out) = w.follow(paused, pts) {
-                log::info!("recording resumed, {left_out:.4} s left out");
-            }
-            if paused {
+            if keeps {
+                recording = Some(w);
+            } else {
                 idle = Some(w.feed.clone());
-                recording = None;
             }
         }
         let mut buffer = replay.buffer.as_mut().map(|b| &mut b.writer);
@@ -1237,10 +1213,7 @@ impl SampleTap for RecorderOn<System> {
             .filter(|w| w.feed.take_trouble() && w.failed())
             .map(Writer::failure);
         if let Some(reason) = lost {
-            log::error!("replay buffer: {reason}");
-            self.drop_buffer(&mut replay);
-            replay.broken = true;
-            *self.replay_failure.lock() = Some(reason);
+            self.lose_replay(&mut replay, reason);
         }
         fixed
     }
@@ -1369,6 +1342,60 @@ mod tests {
         unsafe { CMTime::new(n, fps) }
     }
 
+    fn video_media() -> &'static objc2_av_foundation::AVMediaType {
+        // SAFETY: reading a constant the framework never changes.
+        unsafe { AVMediaTypeVideo.unwrap() }
+    }
+
+    fn audio_media() -> &'static objc2_av_foundation::AVMediaType {
+        // SAFETY: as above.
+        unsafe { AVMediaTypeAudio.unwrap() }
+    }
+
+    /// How many samples a track of a file has, how far apart the first and
+    /// the last of them are, and the widest gap between two.
+    fn read_back(path: &Path, media: &objc2_av_foundation::AVMediaType) -> (usize, f64, f64) {
+        // SAFETY: AVFoundation calls on a finished local file, from this thread alone.
+        unsafe {
+            let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+            let asset = objc2_av_foundation::AVURLAsset::URLAssetWithURL_options(&url, None);
+            let reader = objc2_av_foundation::AVAssetReader::assetReaderWithAsset_error(&asset).expect("reader");
+            #[allow(deprecated)]
+            let track = asset.tracksWithMediaType(media).firstObject().expect("track");
+            let output = objc2_av_foundation::AVAssetReaderTrackOutput::assetReaderTrackOutputWithTrack_outputSettings(
+                &track, None,
+            );
+            reader.addOutput(&output);
+            assert!(reader.startReading());
+            let (mut count, mut first, mut last, mut widest) = (0, f64::NAN, f64::NAN, 0.0f64);
+            while let Some(sample) = output.copyNextSampleBuffer() {
+                if sample.num_samples() == 0 {
+                    continue;
+                }
+                let at = sample.presentation_time_stamp().seconds();
+                if count == 0 {
+                    first = at;
+                } else {
+                    widest = widest.max(at - last);
+                }
+                (count, last) = (count + 1, at);
+            }
+            (count, last - first, widest)
+        }
+    }
+
+    /// How long a track of a file is, in seconds.
+    fn length_of(path: &Path, media: &objc2_av_foundation::AVMediaType) -> f64 {
+        // SAFETY: AVFoundation calls on a finished local file, from this thread alone.
+        unsafe {
+            let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+            let asset = objc2_av_foundation::AVURLAsset::URLAssetWithURL_options(&url, None);
+            #[allow(deprecated)]
+            let track = asset.tracksWithMediaType(media).firstObject().expect("track");
+            track.timeRange().duration.seconds()
+        }
+    }
+
     /// Encodes five seconds of 1080p60 noise at each quality and checks the
     /// files come out near 0.6 : 1 : 1.5. Needs the hardware encoder, so it
     /// is not part of the ordinary run:
@@ -1481,11 +1508,8 @@ mod tests {
                 recording = Some(writer);
             }
             if let Some(writer) = recording.as_mut() {
-                if i == pauses {
-                    writer.follow(true, pts);
-                }
-                if i == resumes {
-                    writer.follow(false, pts);
+                if writer.timeline.follow((pauses..resumes).contains(&i), pts).is_some() {
+                    writer.resumed();
                 }
             }
             if i == stops {
@@ -1524,45 +1548,317 @@ mod tests {
 
         // Both files, read back: every frame is there, the recording opens on a keyframe at
         // its first frame and plays straight through its pause.
-        let read = |path: &PathBuf| -> (usize, f64, f64) {
-            // SAFETY: AVFoundation calls on a finished local file, from this thread alone.
-            unsafe {
-                let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
-                let asset = objc2_av_foundation::AVURLAsset::URLAssetWithURL_options(&url, None);
-                let reader = objc2_av_foundation::AVAssetReader::assetReaderWithAsset_error(&asset).expect("reader");
-                #[allow(deprecated)]
-                let track = asset.tracksWithMediaType(AVMediaTypeVideo.unwrap()).firstObject().expect("track");
-                let output =
-                    objc2_av_foundation::AVAssetReaderTrackOutput::assetReaderTrackOutputWithTrack_outputSettings(
-                        &track, None,
-                    );
-                reader.addOutput(&output);
-                assert!(reader.startReading());
-                let (mut count, mut first, mut last, mut widest) = (0, f64::NAN, f64::NAN, 0.0f64);
-                while let Some(sample) = output.copyNextSampleBuffer() {
-                    if sample.num_samples() == 0 {
-                        continue;
-                    }
-                    let at = sample.presentation_time_stamp().seconds();
-                    if count == 0 {
-                        first = at;
-                    } else {
-                        widest = widest.max(at - last);
-                    }
-                    (count, last) = (count + 1, at);
-                }
-                (count, last - first, widest)
-            }
-        };
-        let (count, span, widest) = read(&path);
+        let (count, span, widest) = read_back(&path, video_media());
         println!("recording: {count} frames over {span:.4} s, widest gap {widest:.4} s");
         assert_eq!(count as i64, recorded);
         assert!((span - (recorded - 1) as f64 / fps as f64).abs() < 1e-3, "{span}");
         assert!(widest < 1.5 / fps as f64, "{widest}");
-        let (count, span, widest) = read(&clip);
+        let (count, span, widest) = read_back(&clip, video_media());
         println!("clip: {count} frames over {span:.4} s, widest gap {widest:.4} s");
         assert_eq!(count, (length * fps as f64).round() as usize);
         assert!(widest < 1.5 / fps as f64, "{widest}");
         let _ = (std::fs::remove_file(&path), std::fs::remove_file(&clip));
+    }
+
+    /// A frame as the capture hands it over.
+    fn captured(format: u32, w: usize, h: usize, seed: usize, pts: CMTime) -> CFRetained<CMSampleBuffer> {
+        // SAFETY: each result goes to a valid place and is an owned reference on success. The buffer
+        // is locked while its planes are filled within their strides.
+        unsafe {
+            let mut out = std::ptr::null_mut();
+            objc2_core_video::CVPixelBufferCreate(None, w, h, format, None, NonNull::from(&mut out));
+            let frame = CFRetained::from_raw(NonNull::new(out).expect("buffer"));
+            let lock = Locked::write(&frame).expect("lock");
+            let mut planes = Vec::new();
+            if objc2_core_video::CVPixelBufferIsPlanar(&frame) {
+                for plane in 0..2 {
+                    let size = CVPixelBufferGetBytesPerRowOfPlane(&frame, plane)
+                        * CVPixelBufferGetHeightOfPlane(&frame, plane);
+                    planes.push((CVPixelBufferGetBaseAddressOfPlane(&frame, plane), size));
+                }
+            } else {
+                planes.push((CVPixelBufferGetBaseAddress(&frame), CVPixelBufferGetBytesPerRow(&frame) * h));
+            }
+            for (base, size) in planes {
+                for (i, v) in std::slice::from_raw_parts_mut(base.cast::<u8>(), size).iter_mut().enumerate() {
+                    *v = 100 + (i / 64 + seed * 3) as u8 % 64;
+                }
+            }
+            drop(lock);
+            wrapped(&frame, pts)
+        }
+    }
+
+    /// The same picture, taken at `pts`.
+    fn wrapped(frame: &CVPixelBuffer, pts: CMTime) -> CFRetained<CMSampleBuffer> {
+        // SAFETY: each result goes to a valid place and is an owned reference on success.
+        unsafe {
+            let mut described = std::ptr::null();
+            objc2_core_media::CMVideoFormatDescriptionCreateForImageBuffer(None, frame, NonNull::from(&mut described));
+            let described = CFRetained::from_raw(NonNull::new(described.cast_mut()).expect("description"));
+            let invalid = objc2_core_media::kCMTimeInvalid;
+            let mut timing =
+                CMSampleTimingInfo { duration: invalid, presentationTimeStamp: pts, decodeTimeStamp: invalid };
+            let mut sample = std::ptr::null_mut();
+            CMSampleBuffer::create_ready_with_image_buffer(
+                None,
+                frame,
+                &described,
+                NonNull::from(&mut timing),
+                NonNull::from(&mut sample),
+            );
+            CFRetained::from_raw(NonNull::new(sample).expect("sample"))
+        }
+    }
+
+    /// A block of `count` frames of stereo sound at 48 kHz, from sample `first`.
+    fn heard(first: i64, count: usize) -> CFRetained<CMSampleBuffer> {
+        use objc2_core_media::{CMAudioFormatDescriptionCreate, CMBlockBuffer};
+        let tone = |i: usize| ((first + i as i64 / 2) as f32 * 0.05).sin() * 0.2;
+        let data: Vec<f32> = (0..count * 2).map(tone).collect();
+        let bytes = count * 8;
+        // SAFETY: each result goes to a valid place and is an owned reference on success. The block
+        // owns memory of its own, which `data` is copied into.
+        unsafe {
+            let mut asbd = objc2_core_audio_types::AudioStreamBasicDescription {
+                mSampleRate: 48_000.0,
+                mFormatID: kAudioFormatLinearPCM,
+                mFormatFlags: kAudioFormatFlagIsFloat | objc2_core_audio_types::kAudioFormatFlagIsPacked,
+                mBytesPerPacket: 8,
+                mFramesPerPacket: 1,
+                mBytesPerFrame: 8,
+                mChannelsPerFrame: 2,
+                mBitsPerChannel: 32,
+                mReserved: 0,
+            };
+            let mut described = std::ptr::null();
+            let (none, nothing) = (std::ptr::null(), std::ptr::null());
+            CMAudioFormatDescriptionCreate(
+                None,
+                NonNull::from(&mut asbd),
+                0,
+                none,
+                0,
+                nothing,
+                None,
+                NonNull::from(&mut described),
+            );
+            let described = CFRetained::from_raw(NonNull::new(described.cast_mut()).expect("description"));
+            let mut block = std::ptr::null_mut();
+            let now = objc2_core_media::kCMBlockBufferAssureMemoryNowFlag;
+            let memory = std::ptr::null_mut();
+            CMBlockBuffer::create_with_memory_block(
+                None,
+                memory,
+                bytes,
+                None,
+                std::ptr::null(),
+                0,
+                bytes,
+                now,
+                NonNull::from(&mut block),
+            );
+            let block = CFRetained::from_raw(NonNull::new(block).expect("block"));
+            let from = NonNull::new(data.as_ptr().cast_mut().cast()).expect("samples");
+            CMBlockBuffer::replace_data_bytes(from, &block, 0, bytes);
+            let timing = CMSampleTimingInfo {
+                duration: CMTime::new(1, 48_000),
+                presentationTimeStamp: CMTime::new(first, 48_000),
+                decodeTimeStamp: objc2_core_media::kCMTimeInvalid,
+            };
+            let (size, mut sample) = (8usize, std::ptr::null_mut());
+            CMSampleBuffer::create_ready(
+                None,
+                Some(&block),
+                Some(&described),
+                count as isize,
+                1,
+                &timing,
+                1,
+                &size,
+                NonNull::from(&mut sample),
+            );
+            CFRetained::from_raw(NonNull::new(sample).expect("sample"))
+        }
+    }
+
+    /// Where a test's file goes: the folder named by `NIGHTPORT_TEST_OUT`,
+    /// which keeps it for another program to look at, or a scratch file.
+    fn output(name: &str) -> (PathBuf, bool) {
+        let Ok(folder) = std::env::var("NIGHTPORT_TEST_OUT") else {
+            return (scratch(name), false);
+        };
+        let path = PathBuf::from(folder).join(format!("{name}.mp4"));
+        let _ = std::fs::remove_file(&path);
+        (path, true)
+    }
+
+    /// Ten seconds of noise at 4K60 and at 1440p120, handed to the recorder
+    /// at the pace of a capture with the replay buffer on: the frame path
+    /// itself, where the test above drives the writers. Prints the frames
+    /// taken and skipped, and how long the calls took. It does not stand in
+    /// for a card, whose frames arrive less evenly. Needs the hardware encoder:
+    /// `cargo test --release -- --ignored --nocapture the_frame_path_keeps_pace`.
+    #[test]
+    #[ignore]
+    fn the_frame_path_keeps_pace() {
+        for (w, h, fps) in [(3840usize, 2160usize, 60i64), (2560, 1440, 120)] {
+            let spec = spec_of((w, h, NV12), fps as f64, Codec::Auto, Quality::Standard, None);
+            let pool = Feed::open(spec, frames(-1, fps as i32), Counts::default()).expect("encoder opens");
+            let pictures: Vec<_> = noise(w, h * 3 / 2).iter().map(|source| frame_of(&pool, source, w)).collect();
+            drop(pool);
+            let path = scratch(&format!("pace-{h}"));
+            let recorder = Recorder::new();
+            recorder.set_replay(Some(ReplayOptions {
+                seconds: 15,
+                with_audio: false,
+                fps: fps as f64,
+                display_aspect: None,
+                codec: Codec::Auto,
+                quality: Quality::Standard,
+            }));
+            let (began, mut took) = (Instant::now(), Vec::new());
+            for i in 0..fps * 12 {
+                if i == fps * 2 {
+                    recorder.start(path.clone(), Options { fps: fps as f64, ..Default::default() });
+                }
+                let sample = wrapped(&pictures[i as usize % pictures.len()], frames(i, fps as i32));
+                let due = Duration::from_micros((i * 1_000_000 / fps) as u64);
+                std::thread::sleep(due.saturating_sub(began.elapsed()));
+                let called = Instant::now();
+                recorder.video(&sample, false);
+                took.push(called.elapsed().as_secs_f64() * 1e6);
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            recorder.stop(move |r| drop(tx.send(r)));
+            assert_eq!(rx.recv_timeout(Duration::from_secs(20)).expect("an answer"), Ok(path.clone()));
+            let count = |c: &AtomicU32| c.load(Ordering::Relaxed);
+            // The frames of the recording alone, past the opening of either encoder.
+            let mut took = took.split_off(fps as usize * 3);
+            took.sort_by(f64::total_cmp);
+            println!(
+                "{h}p{fps}: recording {} written, {} skipped; buffer {} taken, {} skipped; call {:.0} us median, {:.0} us at the 99th percentile, {:.0} us at most",
+                count(&recorder.written),
+                count(&recorder.skipped),
+                count(&recorder.replay_frames),
+                count(&recorder.replay_skipped),
+                took[took.len() / 2],
+                took[took.len() * 99 / 100],
+                took[took.len() - 1],
+            );
+            recorder.set_replay(None);
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    /// Two seconds of one size and one of another, through the recorder and
+    /// at the pace of a capture, as when Resolution is changed part way.
+    /// The encoder takes frames of the wrong size and scales them, so
+    /// nothing but the recorder ends the file there. Needs the hardware
+    /// encoder:
+    /// `cargo test --release -- --ignored --nocapture a_change_of_resolution_leaves_a_file_that_plays`.
+    #[test]
+    #[ignore]
+    fn a_change_of_resolution_leaves_a_file_that_plays() {
+        let (small, large) = ((1280, 720), (1920, 1080));
+        for (name, codec, from, to) in [("smaller", Codec::H264, large, small), ("larger", Codec::Hevc, small, large)] {
+            let (path, keep) = output(&format!("resized-{name}"));
+            let recorder = Recorder::new();
+            recorder.start(path.clone(), Options { fps: 60.0, codec, ..Default::default() });
+            let (began, mut ended) = (Instant::now(), None);
+            for i in 0..180 {
+                let (w, h) = if i < 120 { from } else { to };
+                recorder.video(&captured(NV12, w, h, i, frames(i as i64, 60)), false);
+                ended = ended.or(recorder.take_failure().map(|reason| (i, reason)));
+                std::thread::sleep(Duration::from_millis(i as u64 * 1000 / 60).saturating_sub(began.elapsed()));
+            }
+            assert_eq!(ended, Some((120, "the resolution changed".into())));
+            recorder.wait_until_finished(Duration::from_secs(10));
+            let (written, skipped) =
+                (recorder.written.load(Ordering::Relaxed) as usize, recorder.skipped.load(Ordering::Relaxed));
+            let (count, span, widest) = read_back(&path, video_media());
+            println!("{name}: {written} written, {skipped} skipped; {count} read over {span:.4} s, gap {widest:.4} s");
+            assert_eq!((count, skipped), (written, 0));
+            assert!(count > 30 && widest < 1.5 / 60.0, "{count} frames, {widest}");
+            if !keep {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+
+    /// An encoder that stops part way, as `Feed::stopped` tells it, leaves
+    /// a file of the frames before. Needs the hardware encoder:
+    /// `cargo test --release -- --ignored --nocapture a_stopped_encoder_leaves_a_file_that_plays`.
+    #[test]
+    #[ignore]
+    fn a_stopped_encoder_leaves_a_file_that_plays() {
+        let (path, keep) = output("stopped");
+        let recorder = Recorder::new();
+        recorder.start(path.clone(), Options { fps: 60.0, ..Default::default() });
+        let mut sent = 0;
+        for i in 0..90 {
+            recorder.video(&captured(NV12, 1280, 720, i, frames(i as i64, 60)), false);
+            sent += usize::from(matches!(*recorder.state.lock(), State::Writing(_)));
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        if let State::Writing(writer) = &*recorder.state.lock() {
+            writer.feed.give_up();
+        }
+        assert_eq!(recorder.take_failure().as_deref(), Some("Encoder stopped"));
+        recorder.wait_until_finished(Duration::from_secs(10));
+        let (count, span, _) = read_back(&path, video_media());
+        println!("{count} of {sent} frames over {span:.4} s");
+        assert!(sent > 30 && count == sent, "{count} of {sent}");
+        if !keep {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    /// Three seconds with sound that runs 40 ms behind the picture, half a
+    /// second of them paused, stopped as the button does. Both tracks lose
+    /// the pause and end together. Needs the hardware encoder:
+    /// `cargo test --release -- --ignored --nocapture sound_and_picture_end_together`.
+    #[test]
+    #[ignore]
+    fn sound_and_picture_end_together() {
+        let (path, keep) = output("sound");
+        let recorder = Recorder::new();
+        let mut blocks = 0;
+        let mut listen = |upto: i64| {
+            while (blocks + 1) * 480 <= upto {
+                recorder.audio(&heard(blocks * 480, 480));
+                blocks += 1;
+            }
+        };
+        let began = Instant::now();
+        for i in 0..210i64 {
+            match i {
+                // Half a second of sound first, so that its format is known.
+                30 => recorder.start(path.clone(), Options { fps: 60.0, with_audio: true, ..Default::default() }),
+                100 => recorder.pause(),
+                130 => recorder.resume(),
+                _ => {}
+            }
+            recorder.video(&captured(NV12, 1280, 720, i as usize, frames(i, 60)), false);
+            listen(i * 800 - 1920);
+            std::thread::sleep(Duration::from_millis(i as u64 * 1000 / 60).saturating_sub(began.elapsed()));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        recorder.stop(move |r| drop(tx.send(r)));
+        for late in 0..6 {
+            std::thread::sleep(Duration::from_millis(10));
+            listen(210 * 800 - 1920 + late * 480);
+        }
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).expect("an answer"), Ok(path.clone()));
+        let written = recorder.written.load(Ordering::Relaxed) as usize;
+        let (count, _, widest) = read_back(&path, video_media());
+        let (picture, sound) = (length_of(&path, video_media()), length_of(&path, audio_media()));
+        println!("{written} written, {count} read over {picture:.4} s, gap {widest:.4} s; sound {sound:.4} s");
+        assert_eq!((count, recorder.skipped.load(Ordering::Relaxed)), (written, 0));
+        assert!(widest < 1.5 / 60.0, "{widest}");
+        assert!((sound - picture).abs() < 0.05, "sound {sound}, picture {picture}");
+        if !keep {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }
