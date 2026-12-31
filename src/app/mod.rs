@@ -790,10 +790,10 @@ impl eframe::App for App {
     fn on_exit(&mut self) {
         // Wait for the file to finish writing: quitting mid-finish leaves
         // one that will not play. A replay being saved is waited for too.
-        self.leave_rewind();
-        self.rewind.finish();
-        self.stop_recording();
-        self.recorder.wait_until_finished(Duration::from_secs(10));
+        let limit = Duration::from_secs(10);
+        let audio = self.audio_shared.clone();
+        std::mem::take(&mut self.rewind).finish(|| self.stop_recording(), &audio, limit);
+        self.recorder.wait_until_finished(limit);
         if !self.ephemeral() {
             self.settings.save();
         }

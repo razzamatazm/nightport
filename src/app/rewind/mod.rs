@@ -10,23 +10,51 @@ pub(super) struct Rewind {
     player: Option<Player>,
     hidden: bool,
     corner: Option<Vec2>,
-    export: Option<std::thread::JoinHandle<()>>,
+    export: Option<Export>,
     audio_jobs: Vec<std::thread::JoinHandle<()>>,
     helper: Arc<media::Helper>,
 }
+
+struct Export {
+    quit: Sender<Instant>,
+    worker: std::thread::JoinHandle<()>,
+}
+
+impl Export {
+    fn start(run: impl FnOnce(Receiver<Instant>) + Send + 'static) -> Self {
+        let (quit, rx) = channel();
+        let worker = std::thread::spawn(move || run(rx));
+        Self { quit, worker }
+    }
+}
+
 impl Rewind {
     pub fn active(&self) -> bool {
         self.pending.is_some() || self.player.is_some()
     }
     pub fn saving(&self) -> bool {
-        self.export.as_ref().is_some_and(|h| !h.is_finished())
+        self.export.as_ref().is_some_and(|export| !export.worker.is_finished())
     }
-    pub fn finish(&mut self) {
-        for job in self.audio_jobs.drain(..) {
-            let _ = job.join();
+    fn leave(&mut self, audio: &audio::Shared) {
+        if self.active() {
+            self.pending = None;
+            audio.playback().stop();
+            self.player = None;
         }
-        if let Some(h) = self.export.take() {
-            let _ = h.join();
+    }
+
+    pub fn finish(mut self, stop_recording: impl FnOnce(), audio: &audio::Shared, limit: Duration) {
+        stop_recording();
+        if let Some(export) = &self.export {
+            let _ = export.quit.send(Instant::now() + limit);
+        }
+        self.leave(audio);
+        // Each worker can hold the last reference to the temporary movie.
+        if let Some(export) = self.export {
+            let _ = export.worker.join();
+        }
+        for job in self.audio_jobs {
+            let _ = job.join();
         }
     }
 }
@@ -162,11 +190,7 @@ impl App {
         }
     }
     pub(super) fn leave_rewind(&mut self) {
-        if self.rewind.active() {
-            self.rewind.pending = None;
-            self.audio_shared.playback().stop();
-            self.rewind.player = None;
-        }
+        self.rewind.leave(&self.audio_shared);
     }
     pub(super) fn poll_rewind(&mut self, ctx: &egui::Context) {
         self.audio_shared.playback().reclaim();
@@ -225,8 +249,8 @@ impl App {
         };
         let tx = self.events_tx.clone();
         let ctx = ctx.clone();
-        self.rewind.export = Some(std::thread::spawn(move || {
-            let event = match movie.export(a, b, &path) {
+        self.rewind.export = Some(Export::start(move |quit| {
+            let event = match movie.export(a, b, &path, &quit) {
                 Ok(()) => Event::Saved { path, instead_of },
                 Err(e) => Event::Failed(format!("Clip failed: {e}")),
             };
@@ -504,6 +528,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn preview_holds_both_ends_after_a_seek_and_stops_at_out() {
         let mut t = Timeline::new(120., 60.);
