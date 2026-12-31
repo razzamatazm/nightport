@@ -87,7 +87,7 @@ fn mic_arg(has_sound: bool) -> Result<Option<(crate::audio::Mic, crate::audio::M
     }
     println!("mixing in {}", dev.name);
     let gain = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits()));
-    crate::audio::open_mic(&dev.id, gain).map(Some)
+    crate::audio::open_mic(&dev.id, gain).map(Some).map_err(|e| e.to_string())
 }
 
 /// `--pause AT:FOR[,AT:FOR...]`: stretches to pause a test recording for,

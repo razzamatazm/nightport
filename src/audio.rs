@@ -101,7 +101,11 @@ pub fn devices() -> AudioDevices {
 }
 
 fn find(host: &cpal::Host, id: &str) -> Option<cpal::Device> {
-    host.devices().ok()?.find(|d| d.id().map(|i| i.id() == id).unwrap_or(false))
+    find_in(host.devices().ok()?, id)
+}
+
+fn find_in(mut devices: cpal::Devices, id: &str) -> Option<cpal::Device> {
+    devices.find(|d| d.id().is_ok_and(|i| i.id() == id))
 }
 
 /// Values shared between the UI and the audio callbacks.
@@ -380,10 +384,11 @@ const MIC_BUFFER_SECONDS: f64 = 0.04;
 
 /// Open a microphone, for mixing into a recording or for its level alone.
 /// `gain` holds an `f32`.
-pub fn open_mic(id: &str, gain: Arc<AtomicU32>) -> Result<(Mic, MicSource), String> {
+pub fn open_mic(id: &str, gain: Arc<AtomicU32>) -> Result<(Mic, MicSource), cpal::Error> {
     let host = cpal::default_host();
-    let input = find(&host, id).ok_or("Microphone is not connected")?;
-    let config = input.default_input_config().map_err(|e| e.to_string())?;
+    let input = find_in(host.devices()?, id)
+        .ok_or_else(|| cpal::Error::with_message(cpal::ErrorKind::DeviceNotAvailable, "Microphone is not connected"))?;
+    let config = input.default_input_config()?;
     let in_rate = config.sample_rate() as f64;
     let channels = config.channels() as usize;
     let (mut producer, consumer) = rtrb::RingBuffer::<f32>::new(in_rate as usize * 2);
@@ -409,8 +414,8 @@ pub fn open_mic(id: &str, gain: Arc<AtomicU32>) -> Result<(Mic, MicSource), Stri
     let lost = Arc::new(AtomicBool::new(false));
     let stream = input
         .build_input_stream(open_config(&config, false), callback, stream_error("microphone", lost.clone()), None)
-        .map_err(|e| format!("Microphone: {e}"))?;
-    stream.play().map_err(|e| e.to_string())?;
+        .map_err(|e| cpal::Error::with_message(e.kind(), format!("Microphone: {e}")))?;
+    stream.play()?;
     let mic = Mic { lost, _stream: stream, peak, gain: gain.clone() };
     Ok((mic, MicSource { pending: Some(consumer), resampler: None, in_rate, gain }))
 }
