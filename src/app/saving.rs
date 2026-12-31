@@ -165,6 +165,23 @@ pub(super) fn movie(dir: &Path, stem: &str) -> io::Result<(PathBuf, MovieClaim)>
     Ok(output)
 }
 
+pub(super) enum MovieKind {
+    Recording,
+    Replay,
+    Clip,
+}
+
+impl MovieKind {
+    fn reserve(self, dir: &Path) -> Result<(PathBuf, MovieClaim), String> {
+        let (prefix, name) = match self {
+            Self::Recording => ("Nightport", "Recording"),
+            Self::Replay => ("Nightport Replay", "Replay"),
+            Self::Clip => ("Nightport Clip", "Clip"),
+        };
+        movie(dir, &format!("{prefix} {}", settings::stamp())).map_err(|e| format!("{name} failed: {e}"))
+    }
+}
+
 fn reserve_png(dir: &Path, stem: &str) -> io::Result<(PathBuf, File)> {
     reserve(dir, stem, "png", |path| File::create_new(path))
 }
@@ -253,30 +270,33 @@ impl App {
         }
     }
 
+    pub(super) fn reserve_movie(&mut self, kind: MovieKind) -> Option<(PathBuf, MovieClaim, settings::SaveDir)> {
+        let dir = settings::movies_dir(self.settings.recordings_dir.as_deref());
+        match kind.reserve(&dir.path) {
+            Ok((path, claim)) => Some((path, claim, dir)),
+            Err(notice) => {
+                self.notify(notice, None, true);
+                None
+            }
+        }
+    }
+
     pub(super) fn toggle_recording(&mut self, ctx: &egui::Context) {
         if self.recorder.elapsed().is_some() {
             self.stop_recording_with(Some(ctx.clone()));
         } else if self.recorder.busy() {
             self.notify("Still saving the last recording", None, false);
         } else if self.main_src.size().is_some() {
-            let settings::SaveDir { path: dir, unavailable } =
-                settings::movies_dir(self.settings.recordings_dir.as_deref());
-            let (path, claim) = match movie(&dir, &format!("Nightport {}", settings::stamp())) {
-                Ok(output) => output,
-                Err(e) => {
-                    self.notify(format!("Recording failed: {e}"), None, true);
-                    return;
-                }
-            };
+            let Some((path, claim, dir)) = self.reserve_movie(MovieKind::Recording) else { return };
             let mut notices = Vec::new();
-            if let Some(lost) = &unavailable {
+            if let Some(lost) = &dir.unavailable {
                 notices.push(format!(
                     "{} is not available. Recording to {}.",
                     settings::display_path(lost),
-                    settings::display_path(&dir)
+                    settings::display_path(&dir.path)
                 ));
             }
-            self.rec_destination = Some((claim, unavailable));
+            self.rec_destination = Some((claim, dir.unavailable));
             let req = self.main_active.as_ref();
             let with_audio = req.is_some_and(|r| r.audio_device_id.is_some())
                 && capture::microphone_permission() == Permission::Granted;
@@ -327,15 +347,8 @@ impl App {
         }
         // A tail longer than the buffer gives the whole buffer, and the notification says so.
         let asked = last.unwrap_or(self.settings.replay_length());
-        let settings::SaveDir { path: dir, unavailable: instead_of } =
-            settings::movies_dir(self.settings.recordings_dir.as_deref());
-        let (path, claim) = match movie(&dir, &format!("Nightport Replay {}", settings::stamp())) {
-            Ok(output) => output,
-            Err(e) => {
-                self.notify(format!("Replay failed: {e}"), None, true);
-                return;
-            }
-        };
+        let Some((path, claim, dir)) = self.reserve_movie(MovieKind::Replay) else { return };
+        let instead_of = dir.unavailable;
         let (tx, ctx) = (self.events_tx.clone(), ctx.clone());
         let started = self.recorder.save_replay(last, path, move |result| {
             drop(claim);
@@ -420,6 +433,19 @@ mod tests {
         assert!(screenshot(invalid, 1, 1, &[]).is_err());
         assert_eq!(reserve_png(&dir, stem).unwrap().0, retry);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_movie_reservations_name_the_save_and_report_the_error() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let dir = file.path().join("Movies");
+        let error = fs::create_dir_all(&dir).unwrap_err();
+        for (kind, name) in
+            [(MovieKind::Recording, "Recording"), (MovieKind::Replay, "Replay"), (MovieKind::Clip, "Clip")]
+        {
+            let notice = kind.reserve(&dir).err().expect("a file cannot contain a folder");
+            assert_eq!(notice, format!("{name} failed: {error}"));
+        }
     }
 
     #[test]

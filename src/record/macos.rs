@@ -338,7 +338,7 @@ impl Writer {
 
 /// The replay buffer while it runs: a writer that encodes to memory, and
 /// the ring its output lands in.
-struct Buffer {
+pub(super) struct Buffer {
     writer: Writer,
     ring: Arc<Ring>,
     /// Width, height and pixel format of the frames it was opened for.
@@ -376,21 +376,7 @@ fn close_later(buffer: Option<Buffer>) {
 /// A buffer whose encoder is being opened on a thread of its own, and the
 /// frame size it is for. Opening takes a few hundred milliseconds the
 /// first time, which the capture queue cannot spare.
-type Opening = (Arc<Mutex<Option<Result<Buffer, String>>>>, (usize, usize, u32));
-
-struct Replay {
-    want: Option<ReplayOptions>,
-    /// When the first frame came after `want` was last set, for the wait
-    /// on the sound's format. Not when it was set: that is before the
-    /// device opens, and a 4K picture can then beat the first sound by
-    /// longer than the wait, leaving the buffer silent for good.
-    since: Option<Instant>,
-    opening: Option<Opening>,
-    buffer: Option<Buffer>,
-    /// The encoder would not open or stopped. Not tried again until the
-    /// options change.
-    broken: bool,
-}
+pub(super) type Opening = (Arc<Mutex<Option<Result<Buffer, String>>>>, (usize, usize, u32));
 
 pub struct Recorder {
     /// Frames written and frames the encoder was too busy to take.
@@ -421,7 +407,7 @@ pub struct Recorder {
     /// Frame size the encoder was last warmed up for.
     warmed: Mutex<Option<(usize, usize)>>,
     /// The replay buffer. Taken after `state`, never before it.
-    replay: Mutex<Replay>,
+    pub(super) replay: Mutex<Replay>,
     /// The running buffer's ring again, where the UI reads it without
     /// waiting on the capture queue.
     replay_ring: Mutex<Option<Arc<Ring>>>,
@@ -430,7 +416,7 @@ pub struct Recorder {
     pub replay_frames: Arc<AtomicU32>,
     pub replay_skipped: Arc<AtomicU32>,
     /// Why the buffer stopped on its own, until the UI collects it.
-    replay_failure: Mutex<Option<String>>,
+    pub(super) replay_failure: Mutex<Option<String>>,
     /// True until the replay save and its completion callback have finished.
     pub(super) replay_saving: Arc<AtomicBool>,
 }
@@ -773,7 +759,7 @@ impl Recorder {
             finishing: Default::default(),
             audio_format: Mutex::new(None),
             warmed: Mutex::new(None),
-            replay: Mutex::new(Replay { want: None, since: None, opening: None, buffer: None, broken: false }),
+            replay: Mutex::default(),
             replay_ring: Mutex::new(None),
             replay_frames: Default::default(),
             replay_skipped: Default::default(),
@@ -837,19 +823,6 @@ impl Recorder {
             }
         };
         close_later(dropped);
-    }
-
-    /// Claim sound while starting, but give it up on terminal failure.
-    pub fn replay_needs_mic(&self) -> bool {
-        let replay = self.replay.lock();
-        !replay.broken && replay.want.as_ref().is_some_and(|options| options.with_audio)
-    }
-
-    #[cfg(test)]
-    pub fn simulate_replay_failure(&self) {
-        let mut replay = self.replay.lock();
-        replay.broken = true;
-        *self.replay_failure.lock() = Some("encoder failed".into());
     }
 
     /// How much the replay buffer holds, while it runs.

@@ -308,17 +308,9 @@ enum State {
 }
 
 /// The replay buffer while it runs.
-struct Buffer {
+pub(super) struct Buffer {
     stream: Stream,
     tape: Arc<Tape>,
-}
-
-#[derive(Default)]
-struct Replay {
-    want: Option<ReplayOptions>,
-    buffer: Option<Buffer>,
-    /// It failed with these options, so it is not tried again until they change.
-    broken: bool,
 }
 
 pub struct Recorder {
@@ -341,13 +333,13 @@ pub struct Recorder {
     heard: Mutex<f64>,
     /// Buffers for prepared frames. Only the capture's thread takes this.
     pictures: Mutex<picture::Pool>,
-    replay: Mutex<Replay>,
+    pub(super) replay: Mutex<Replay>,
     /// The same counts for the replay buffer.
     pub replay_frames: AtomicU32,
     pub replay_skipped: AtomicU32,
     /// Frames the buffer left to a recording whose encoder was behind.
     pub replay_yielded: AtomicU32,
-    replay_failure: Mutex<Option<String>>,
+    pub(super) replay_failure: Mutex<Option<String>>,
     pub(super) replay_saving: Arc<AtomicBool>,
 }
 
@@ -441,19 +433,6 @@ impl Recorder {
             }
         };
         self.close_later(dropped);
-    }
-
-    /// Claim sound while starting, but give it up on terminal failure.
-    pub fn replay_needs_mic(&self) -> bool {
-        let replay = self.replay.lock();
-        !replay.broken && replay.want.as_ref().is_some_and(|options| options.with_audio)
-    }
-
-    #[cfg(test)]
-    pub fn simulate_replay_failure(&self) {
-        let mut replay = self.replay.lock();
-        replay.broken = true;
-        *self.replay_failure.lock() = Some("encoder failed".into());
     }
 
     /// How much the replay buffer holds, while it runs.
