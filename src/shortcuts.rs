@@ -1,6 +1,7 @@
-//! Keyboard shortcuts: what can have one, the keys each starts with, and the
-//! user's changes. The key handler, the menus, the tooltips and the shortcuts
-//! panel all read them from here.
+//! Everything the user can have the app do: whether it can be done now, what
+//! it is called, the keys it starts with, and the user's changes to those.
+//! The key handler, the menus, the toolbar and the shortcuts panel all read
+//! them from here.
 
 use std::collections::BTreeMap;
 
@@ -60,54 +61,178 @@ pub struct Spec {
     id: &'static str,
     pub label: &'static str,
     pub group: Group,
-    /// Does nothing unless a session is live.
-    pub live: bool,
     /// The keys it starts with, separated by spaces. `Mod` is Cmd on the Mac
     /// and Ctrl on Windows.
     defaults: &'static str,
 }
 
-const fn spec(
-    action: Action,
-    id: &'static str,
-    label: &'static str,
-    group: Group,
-    live: bool,
-    defaults: &'static str,
-) -> Spec {
-    Spec { action, id, label, group, live, defaults }
+const fn spec(action: Action, id: &'static str, label: &'static str, group: Group, defaults: &'static str) -> Spec {
+    Spec { action, id, label, group, defaults }
 }
 
 const FULLSCREEN: &str = if MAC { "F Ctrl+Cmd+F" } else { "F F11 Alt+Enter" };
 
 /// Every action, in the order the panel lists them.
 pub static ALL: [Spec; 23] = [
-    spec(Action::Capture, "capture", "Start or stop capture", Group::General, false, "Enter"),
-    spec(Action::Settings, "settings", "Settings", Group::General, false, "Comma Mod+Comma"),
-    spec(Action::Shortcuts, "shortcuts", "Keyboard shortcuts", Group::General, false, "Questionmark Mod+Slash"),
-    spec(Action::Record, "record", "Start or stop recording", Group::Recording, true, "R Space Mod+R"),
-    spec(Action::Pause, "pause", "Pause or resume", Group::Recording, true, "K Mod+K"),
-    spec(Action::Screenshot, "screenshot", "Take a screenshot", Group::Recording, true, "S Mod+S"),
-    spec(Action::SaveReplay(None), "replay", "Save the whole replay", Group::Recording, true, "B"),
-    spec(Action::SaveReplay(Some(15)), "replay-15", "Save the last 15 s", Group::Recording, true, "1"),
-    spec(Action::SaveReplay(Some(30)), "replay-30", "Save the last 30 s", Group::Recording, true, "2"),
-    spec(Action::SaveReplay(Some(60)), "replay-60", "Save the last 60 s", Group::Recording, true, "3"),
-    spec(Action::SaveReplay(Some(120)), "replay-120", "Save the last 2 min", Group::Recording, true, "4"),
-    spec(Action::ShowRecordings, "show-recordings", "Show recordings", Group::Recording, false, ""),
-    spec(Action::Fullscreen, "fullscreen", "Full screen", Group::Picture, false, FULLSCREEN),
-    spec(Action::Inset, "inset", "Webcam inset", Group::Picture, true, "P"),
-    spec(Action::Mirror, "mirror", "Mirror", Group::Picture, true, "M"),
-    spec(Action::Sharpen, "sharpen", "Sharpen", Group::Picture, true, "U"),
-    spec(Action::Crt, "crt", "CRT effect", Group::Picture, true, "C"),
-    spec(Action::Stats, "stats", "Stats", Group::Picture, false, "I Mod+I"),
-    spec(Action::AlwaysOnTop, "always-on-top", "Always on top", Group::Picture, false, ""),
-    spec(Action::Mixer, "mixer", "Mixer", Group::Sound, false, "V"),
-    spec(Action::Mute, "mute", "Mute or unmute", Group::Sound, true, "A"),
-    spec(Action::VolumeUp, "volume-up", "Volume up", Group::Sound, true, "Up"),
-    spec(Action::VolumeDown, "volume-down", "Volume down", Group::Sound, true, "Down"),
+    spec(Action::Capture, "capture", "Start or stop capture", Group::General, "Enter"),
+    spec(Action::Settings, "settings", "Settings", Group::General, "Comma Mod+Comma"),
+    spec(Action::Shortcuts, "shortcuts", "Keyboard shortcuts", Group::General, "Questionmark Mod+Slash"),
+    spec(Action::Record, "record", "Start or stop recording", Group::Recording, "R Space Mod+R"),
+    spec(Action::Pause, "pause", "Pause or resume", Group::Recording, "K Mod+K"),
+    spec(Action::Screenshot, "screenshot", "Take a screenshot", Group::Recording, "S Mod+S"),
+    spec(Action::SaveReplay(None), "replay", "Save the whole replay", Group::Recording, "B"),
+    spec(Action::SaveReplay(Some(15)), "replay-15", "Save the last 15 s", Group::Recording, "1"),
+    spec(Action::SaveReplay(Some(30)), "replay-30", "Save the last 30 s", Group::Recording, "2"),
+    spec(Action::SaveReplay(Some(60)), "replay-60", "Save the last 60 s", Group::Recording, "3"),
+    spec(Action::SaveReplay(Some(120)), "replay-120", "Save the last 2 min", Group::Recording, "4"),
+    spec(Action::ShowRecordings, "show-recordings", "Show recordings", Group::Recording, ""),
+    spec(Action::Fullscreen, "fullscreen", "Full screen", Group::Picture, FULLSCREEN),
+    spec(Action::Inset, "inset", "Webcam inset", Group::Picture, "P"),
+    spec(Action::Mirror, "mirror", "Mirror", Group::Picture, "M"),
+    spec(Action::Sharpen, "sharpen", "Sharpen", Group::Picture, "U"),
+    spec(Action::Crt, "crt", "CRT effect", Group::Picture, "C"),
+    spec(Action::Stats, "stats", "Stats", Group::Picture, "I Mod+I"),
+    spec(Action::AlwaysOnTop, "always-on-top", "Always on top", Group::Picture, ""),
+    spec(Action::Mixer, "mixer", "Mixer", Group::Sound, "V"),
+    spec(Action::Mute, "mute", "Mute or unmute", Group::Sound, "A"),
+    spec(Action::VolumeUp, "volume-up", "Volume up", Group::Sound, "Up"),
+    spec(Action::VolumeDown, "volume-down", "Volume down", Group::Sound, "Down"),
 ];
 
+/// What the app is doing, as far as its actions depend on it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AppState {
+    /// The user has asked for a picture, though it may not be there yet.
+    pub capturing: bool,
+    /// A capture session is running.
+    pub session: bool,
+    /// A frame has arrived.
+    pub picture: bool,
+    pub recording: bool,
+    pub paused: bool,
+    /// The last recording is still being written to its file.
+    pub finishing: bool,
+    pub replay_on: bool,
+    pub replay_saving: bool,
+    pub settings_open: bool,
+    pub shortcuts_open: bool,
+    pub mixer_open: bool,
+    pub fullscreen: bool,
+    pub inset: bool,
+    pub mirror: bool,
+    pub sharpen: bool,
+    pub crt: bool,
+    pub stats: bool,
+    pub always_on_top: bool,
+    pub muted: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Available {
+    Yes,
+    /// Not now, and choosing it says why. A menu greys it, as menus do. A
+    /// key has nothing to grey, so it gets the notice, and so does a click
+    /// in the toolbar.
+    Explains,
+    No,
+}
+
+/// An action as it stands now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Now {
+    pub available: Available,
+    pub on: bool,
+    /// What choosing it does now, such as "Stop recording".
+    pub name: &'static str,
+}
+
 impl Action {
+    /// Whether this can be done now, whether it is on, and what it is called.
+    /// The keys, both systems' menus and the toolbar all go by this.
+    ///
+    /// Where they differ, it is meant:
+    /// - Record while the last file is being saved, and saving a replay while
+    ///   the buffer is off, are greyed in the menus. The keys and the toolbar
+    ///   answer with a notice. See `Available::Explains`.
+    /// - The toolbar leaves out Pause unless something is being recorded and
+    ///   the replay button while the buffer is off, to stay short. A menu
+    ///   keeps its items in place and greys them.
+    /// - The menus check only Stats and Always on top, which are choices that
+    ///   stay. Record, Pause and Full screen say it in their titles, and a
+    ///   panel that is open can be seen. The toolbar lights up whatever is on.
+    /// - The toolbar's speaker opens the mixer, and is also lit while the
+    ///   game can be heard, with a meter under it.
+    /// - The menus write names in capitals, add the dots to Settings, and say
+    ///   where recordings are shown. The toolbar shortens the names of the
+    ///   replay's parts to fit them in one line of a tooltip.
+    /// - Double-clicking for full screen needs a session: it is done to the
+    ///   picture, and the idle screen has none.
+    /// - The mute in the mixer works without a session, as its faders do.
+    pub fn now(self, app: &AppState) -> Now {
+        use Available::*;
+        let when = |can| if can { Yes } else { No };
+        let available = match self {
+            // Stopping needs no more than the session. Starting waits for a
+            // picture and for the last file.
+            Action::Record if !app.session => No,
+            Action::Record if app.recording => Yes,
+            Action::Record if !app.picture => No,
+            Action::Record if app.finishing => Explains,
+            Action::Record => Yes,
+            Action::Pause => when(app.session && app.recording),
+            Action::SaveReplay(_) if app.session && !app.replay_on => Explains,
+            Action::SaveReplay(_)
+            | Action::Screenshot
+            | Action::Inset
+            | Action::Mirror
+            | Action::Sharpen
+            | Action::Crt
+            | Action::Mute
+            | Action::VolumeUp
+            | Action::VolumeDown => when(app.session),
+            Action::Capture
+            | Action::Settings
+            | Action::Shortcuts
+            | Action::ShowRecordings
+            | Action::Fullscreen
+            | Action::Stats
+            | Action::AlwaysOnTop
+            | Action::Mixer => Yes,
+        };
+        let on = match self {
+            Action::Capture => app.capturing,
+            Action::Settings => app.settings_open,
+            Action::Shortcuts => app.shortcuts_open,
+            Action::Record => app.recording,
+            Action::Pause => app.paused,
+            Action::SaveReplay(_) => app.replay_saving,
+            Action::Fullscreen => app.fullscreen,
+            Action::Inset => app.inset,
+            Action::Mirror => app.mirror,
+            Action::Sharpen => app.sharpen,
+            Action::Crt => app.crt,
+            Action::Stats => app.stats,
+            Action::AlwaysOnTop => app.always_on_top,
+            Action::Mixer => app.mixer_open,
+            Action::Mute => app.muted,
+            Action::Screenshot | Action::ShowRecordings | Action::VolumeUp | Action::VolumeDown => false,
+        };
+        let name = match (self, on) {
+            (Action::Capture, false) => "Start capture",
+            (Action::Capture, true) => "Stop capture",
+            (Action::Record, false) => "Start recording",
+            (Action::Record, true) => "Stop recording",
+            (Action::Pause, false) => "Pause recording",
+            (Action::Pause, true) => "Resume recording",
+            (Action::Fullscreen, false) => "Enter full screen",
+            (Action::Fullscreen, true) => "Exit full screen",
+            (Action::Mute, false) => "Mute",
+            (Action::Mute, true) => "Unmute",
+            _ => self.spec().label,
+        };
+        Now { available, on, name }
+    }
+
     pub fn spec(self) -> &'static Spec {
         ALL.iter().find(|s| s.action == self).expect("every action is listed")
     }
@@ -419,6 +544,105 @@ mod tests {
             assert_eq!(none.chords(Action::SaveReplay(Some(seconds))).len(), 1);
         }
         assert_eq!(none.replay_parts().unwrap(), "1 2 3 4 save the last 15, 30, 60, 120 s");
+    }
+
+    /// The actions that `state` greys out, those that only say why not, and
+    /// those that are on.
+    fn stand(state: AppState) -> [Vec<Action>; 3] {
+        let which = |test: fn(Now) -> bool| ALL.iter().map(|s| s.action).filter(|a| test(a.now(&state))).collect();
+        [which(|n| n.available == Available::No), which(|n| n.available == Available::Explains), which(|n| n.on)]
+    }
+
+    const REPLAYS: [Action; 5] = [
+        Action::SaveReplay(None),
+        Action::SaveReplay(Some(15)),
+        Action::SaveReplay(Some(30)),
+        Action::SaveReplay(Some(60)),
+        Action::SaveReplay(Some(120)),
+    ];
+
+    #[test]
+    fn what_is_available_follows_the_state() {
+        use Action::*;
+        let idle = AppState::default();
+        let starting = AppState { capturing: true, session: true, ..idle };
+        let live = AppState { picture: true, ..starting };
+        let recording = AppState { recording: true, ..live };
+        let needs_session =
+            [&[Record, Pause, Screenshot][..], &REPLAYS, &[Inset, Mirror, Sharpen, Crt, Mute, VolumeUp, VolumeDown]]
+                .concat();
+        // The state, what is greyed out, and what only says why not.
+        let table = [
+            ("idle", idle, needs_session.clone(), vec![]),
+            ("idle, replay on", AppState { replay_on: true, ..idle }, needs_session.clone(), vec![]),
+            ("waiting for a card", AppState { capturing: true, ..idle }, needs_session.clone(), vec![]),
+            ("session gone, still recording", AppState { recording: true, ..idle }, needs_session, vec![]),
+            ("no picture yet", starting, vec![Record, Pause], REPLAYS.to_vec()),
+            ("live", live, vec![Pause], REPLAYS.to_vec()),
+            ("live, replay on", AppState { replay_on: true, ..live }, vec![Pause], vec![]),
+            ("recording", recording, vec![], REPLAYS.to_vec()),
+            ("paused", AppState { paused: true, ..recording }, vec![], REPLAYS.to_vec()),
+            ("recording, picture lost", AppState { picture: false, ..recording }, vec![], REPLAYS.to_vec()),
+            (
+                "last file finishing",
+                AppState { finishing: true, ..live },
+                vec![Pause],
+                [&[Record], &REPLAYS[..]].concat(),
+            ),
+            ("finishing, no picture", AppState { finishing: true, ..starting }, vec![Record, Pause], REPLAYS.to_vec()),
+            ("recording, last file finishing", AppState { finishing: true, ..recording }, vec![], REPLAYS.to_vec()),
+        ];
+        for (name, state, greyed, explains) in table {
+            let [no, why, _] = stand(state);
+            assert_eq!((no, why), (greyed, explains), "{name}");
+        }
+    }
+
+    #[test]
+    fn what_is_on_follows_the_state() {
+        use Action::*;
+        let off = AppState::default();
+        let table = [
+            (off, vec![]),
+            // The session and the picture are not themselves something turned on.
+            (AppState { session: true, picture: true, finishing: true, replay_on: true, ..off }, vec![]),
+            (AppState { capturing: true, ..off }, vec![Capture]),
+            (AppState { settings_open: true, ..off }, vec![Settings]),
+            (AppState { shortcuts_open: true, ..off }, vec![Shortcuts]),
+            (AppState { recording: true, ..off }, vec![Record]),
+            (AppState { recording: true, paused: true, ..off }, vec![Record, Pause]),
+            (AppState { replay_saving: true, ..off }, REPLAYS.to_vec()),
+            (AppState { fullscreen: true, ..off }, vec![Fullscreen]),
+            (AppState { inset: true, ..off }, vec![Inset]),
+            (AppState { mirror: true, ..off }, vec![Mirror]),
+            (AppState { sharpen: true, ..off }, vec![Sharpen]),
+            (AppState { crt: true, ..off }, vec![Crt]),
+            (AppState { stats: true, ..off }, vec![Stats]),
+            (AppState { always_on_top: true, ..off }, vec![AlwaysOnTop]),
+            (AppState { mixer_open: true, ..off }, vec![Mixer]),
+            (AppState { muted: true, ..off }, vec![Mute]),
+        ];
+        for (state, on) in table {
+            assert_eq!(stand(state)[2], on, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn names_say_what_choosing_does_now() {
+        let off = AppState::default();
+        let on = AppState { capturing: true, recording: true, paused: true, fullscreen: true, muted: true, ..off };
+        for (action, when_off, when_on) in [
+            (Action::Capture, "Start capture", "Stop capture"),
+            (Action::Record, "Start recording", "Stop recording"),
+            (Action::Pause, "Pause recording", "Resume recording"),
+            (Action::Fullscreen, "Enter full screen", "Exit full screen"),
+            (Action::Mute, "Mute", "Unmute"),
+            (Action::Stats, "Stats", "Stats"),
+            (Action::Screenshot, "Take a screenshot", "Take a screenshot"),
+            (Action::SaveReplay(None), "Save the whole replay", "Save the whole replay"),
+        ] {
+            assert_eq!((action.now(&off).name, action.now(&on).name), (when_off, when_on));
+        }
     }
 
     #[test]

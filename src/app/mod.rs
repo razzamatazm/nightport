@@ -15,7 +15,7 @@ use crate::capture::{self, Capture, CaptureState, ColorMatrix, Permission, Start
 use crate::inset::InsetSpec;
 use crate::record::{self, Recorder};
 use crate::settings::{self, Aspect, InsetShape, LevelsMode, Settings};
-use crate::shortcuts::{self, Action, Chord};
+use crate::shortcuts::{self, Action, AppState, Available, Chord};
 use crate::updates::{self, Updater};
 use crate::video::{self, Effect, Gpu, Inset, Levels, Look, Source};
 use tip::Tip;
@@ -482,9 +482,9 @@ impl App {
         }
     }
 
-    /// Do what a shortcut or a menu item stands for.
+    /// Do what a shortcut, a menu item or a toolbar button stands for.
     fn run(&mut self, action: Action, ctx: &egui::Context) {
-        if action.spec().live && self.main_active.is_none() {
+        if action.now(&self.action_state()).available == Available::No {
             return;
         }
         match action {
@@ -511,21 +511,36 @@ impl App {
         }
     }
 
-    fn menu_state(&self) -> menu::State {
-        let session = self.main_active.is_some();
-        let recording = self.recorder.elapsed().is_some();
-        menu::State {
-            session,
-            recording,
-            // Stopping is always possible; starting waits for a picture and
-            // for the last file to finish saving.
-            can_record: session && (recording || (self.main_src.size().is_some() && !self.recorder.busy())),
+    /// What the actions go by.
+    fn action_state(&self) -> AppState {
+        let s = &self.settings;
+        AppState {
+            capturing: self.want_running,
+            session: self.main_active.is_some(),
+            picture: self.main_src.size().is_some(),
+            recording: self.recorder.elapsed().is_some(),
             paused: self.recorder.paused(),
-            can_replay: self.settings.replay_on && session,
+            finishing: self.recorder.busy(),
+            replay_on: s.replay_on,
+            replay_saving: self.recorder.replay_saving(),
+            settings_open: self.settings_open,
+            shortcuts_open: self.shortcuts_open,
+            mixer_open: self.mixer_open,
             fullscreen: self.fullscreen,
+            inset: s.pip_on,
+            mirror: s.mirror,
+            sharpen: s.effect == Effect::Sharpen,
+            crt: s.effect == Effect::Crt,
+            stats: s.show_stats,
+            always_on_top: s.always_on_top,
+            muted: !s.audio_on,
+        }
+    }
+
+    fn menu_state(&self) -> menu::State {
+        menu::State {
+            app: self.action_state(),
             fullscreen_display: self.settings.fullscreen_display.clone(),
-            stats: self.settings.show_stats,
-            always_on_top: self.settings.always_on_top,
             shortcuts: self.settings.shortcuts.clone(),
             listening: self.listening.is_some(),
             #[cfg(target_os = "macos")]
@@ -702,9 +717,9 @@ impl App {
         self.settings.shortcuts.chords(action).iter().take(2).map(|c| c.label()).collect()
     }
 
-    /// A tooltip: what a button does, and its keys.
-    fn tip<'a>(&self, name: &'a str, action: Action) -> Tip<'a> {
-        Tip::new(name, self.keys(action))
+    /// A tooltip: what choosing `action` does now, and its keys.
+    fn tip(&self, action: Action, app: &AppState) -> Tip<'static> {
+        Tip::new(action.now(app).name, self.keys(action))
     }
 
     /// Further keys for a tooltip's second line, of the actions that have any.

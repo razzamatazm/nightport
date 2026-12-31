@@ -8,7 +8,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use egui::RichText;
 use egui_phosphor::regular as icon;
 
-use super::{Command, State};
+use super::{look, Command, Look, State};
 use crate::app::displays::{self, Display};
 use crate::app::tip::Tip;
 use crate::app::{panel_frame, FG, MUTED};
@@ -52,28 +52,23 @@ fn item(title: &str, command: Command, enabled: bool, checked: bool) -> Entry {
     Entry::Item { title: title.into(), action: Action::Send(command), enabled, checked }
 }
 
+/// The item of an action.
+fn doing(action: Do, state: &State) -> Entry {
+    let Look { title, enabled, checked } = look(action, &state.app);
+    Entry::Item { title, action: Action::Send(Command::Do(action)), enabled, checked }
+}
+
 /// The menus and what is in them, for this state and these displays.
 fn menus(state: &State, displays: &[Display]) -> Vec<(&'static str, Vec<Entry>)> {
-    let plain = |title: &str, command: Command| item(title, command, true, false);
     let file = vec![
-        item("Take Screenshot", Command::Do(Do::Screenshot), state.session, false),
-        item(
-            if state.recording { "Stop Recording" } else { "Start Recording" },
-            Command::Do(Do::Record),
-            state.can_record,
-            false,
-        ),
-        item(
-            if state.paused { "Resume Recording" } else { "Pause Recording" },
-            Command::Do(Do::Pause),
-            state.recording,
-            false,
-        ),
-        item("Save Replay", Command::Do(Do::SaveReplay(None)), state.can_replay, false),
-        plain("Show Recordings in File Explorer", Command::Do(Do::ShowRecordings)),
+        doing(Do::Screenshot, state),
+        doing(Do::Record, state),
+        doing(Do::Pause, state),
+        doing(Do::SaveReplay(None), state),
+        doing(Do::ShowRecordings, state),
         Entry::Separator,
-        plain("Settings…", Command::Do(Do::Settings)),
-        plain("Exit", Command::Quit),
+        doing(Do::Settings, state),
+        item("Exit", Command::Quit, true, false),
     ];
 
     let chosen = state.fullscreen_display.as_deref();
@@ -89,20 +84,20 @@ fn menus(state: &State, displays: &[Display]) -> Vec<(&'static str, Vec<Entry>)>
         on.push(item("Chosen Display (Not Connected)", Command::FullscreenOn(Some(id.into())), false, true));
     }
     let view = vec![
-        plain(if state.fullscreen { "Exit Full Screen" } else { "Enter Full Screen" }, Command::Do(Do::Fullscreen)),
+        doing(Do::Fullscreen, state),
         Entry::Submenu { title: "Full Screen On".into(), entries: on },
         Entry::Separator,
-        item("Stats Overlay", Command::Do(Do::Stats), true, state.stats),
-        item("Always on Top", Command::Do(Do::AlwaysOnTop), true, state.always_on_top),
+        doing(Do::Stats, state),
+        doing(Do::AlwaysOnTop, state),
     ];
     let help = vec![
-        plain("Keyboard Shortcuts", Command::Do(Do::Shortcuts)),
+        doing(Do::Shortcuts, state),
         Entry::Item { title: format!("About {APP_NAME}"), action: Action::About, enabled: true, checked: false },
     ];
     vec![("File", file), ("View", view), ("Help", help)]
 }
 
-/// Find an item by its path, such as "View>Stats Overlay".
+/// Find an item by its path, such as "View>Stats".
 fn find(menus: Vec<(&'static str, Vec<Entry>)>, path: &str) -> Result<Action, String> {
     let mut parts = path.split('>').peekable();
     let first = parts.next().unwrap_or_default();
@@ -161,7 +156,7 @@ impl MenuBar {
         out
     }
 
-    /// Choose an item as a click would, by path ("View>Stats Overlay").
+    /// Choose an item as a click would, by path ("View>Stats").
     /// For `--menu-click`.
     pub fn click(&self, path: &str) -> Result<(), String> {
         find(menus(&self.state, &displays::list()), path).map(|action| self.run(action))
@@ -264,6 +259,7 @@ fn describe(entries: &[Entry], depth: usize, shortcuts: &Shortcuts, out: &mut St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shortcuts::AppState;
 
     fn choose(state: &State, path: &str) -> Result<Action, String> {
         find(menus(state, &[]), path)
@@ -273,9 +269,10 @@ mod tests {
     fn items_follow_the_state() {
         let idle = State::default();
         assert_eq!(choose(&idle, "File>Start Recording"), Err("Start Recording is disabled".into()));
-        assert_eq!(choose(&idle, "File>Take Screenshot"), Err("Take Screenshot is disabled".into()));
+        assert_eq!(choose(&idle, "File>Take a Screenshot"), Err("Take a Screenshot is disabled".into()));
         assert_eq!(choose(&idle, "File>Settings…"), Ok(Action::Send(Command::Do(Do::Settings))));
-        let recording = State { session: true, recording: true, can_record: true, paused: true, ..State::default() };
+        let app = AppState { session: true, recording: true, paused: true, ..AppState::default() };
+        let recording = State { app, ..State::default() };
         assert_eq!(choose(&recording, "File>Stop Recording"), Ok(Action::Send(Command::Do(Do::Record))));
         assert_eq!(choose(&recording, "File>Resume Recording"), Ok(Action::Send(Command::Do(Do::Pause))));
         assert!(choose(&recording, "File>Start Recording").is_err());
