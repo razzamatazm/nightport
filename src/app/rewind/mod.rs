@@ -12,6 +12,7 @@ pub(super) struct Rewind {
     corner: Option<Vec2>,
     export: Option<std::thread::JoinHandle<()>>,
     audio_jobs: Vec<std::thread::JoinHandle<()>>,
+    helper: Arc<media::Helper>,
 }
 impl Rewind {
     pub fn active(&self) -> bool {
@@ -139,24 +140,21 @@ impl App {
         let width = w.min(1280) as usize;
         let size = [width, ((width as f64 / aspect).round() as usize).clamp(1, 1440)];
         let fps = opts.fps.clamp(1., 240.);
-        let dir = match tempfile::Builder::new().prefix("nightport-rewind-").tempdir() {
+        let dir = match media::temporary("nightport-rewind-") {
             Ok(d) => d,
             Err(e) => {
                 self.notify(e.to_string(), None, true);
                 return;
             }
         };
-        let executable = match media::executable(&dir) {
-            Ok(path) => path,
-            Err(e) => {
-                self.notify(e, None, true);
-                return;
-            }
-        };
+        let helper = self.rewind.helper.clone();
         let (tx, rx) = channel();
         let ctx = ctx.clone();
-        match self.recorder.save_replay(None, dir.path().join("buffer.mp4"), move |result| {
-            let _ = tx.send(result.map(|(_, seconds)| Arc::new(Movie { dir, seconds, fps, size, executable })));
+        match self.recorder.save_replay(None, dir.path().join(media::SOURCE), move |result| {
+            let _ = tx.send(result.and_then(|(_, seconds)| {
+                let executable = helper.executable()?;
+                Ok(Arc::new(Movie { dir, seconds, fps, size, executable }))
+            }));
             ctx.request_repaint();
         }) {
             Ok(()) => self.rewind.pending = Some(rx),

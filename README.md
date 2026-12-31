@@ -79,13 +79,27 @@ in the **?** panel.
   it writes the review copy. If you see “Still saving the last replay”,
   try again when “Preparing replay…” disappears.
 
-Nightport downloads include FFmpeg. Live rewind makes a temporary MP4
-while you review footage and removes it after review and export finish.
+Nightport downloads use only the included FFmpeg for Live rewind. If
+the helper is missing, reinstall Nightport.
 
 ## Where files go
 
 Recordings and replays go to `Movies/Nightport` on Mac or `Videos\Nightport`
 on Windows. Screenshots go to the Nightport folder in Pictures. Change
 either location in **Settings → Folders**.
+
+Live rewind puts a copy of the buffer in `nightport-rewind-*/buffer.mp4`
+in the system temporary folder. It removes the copy after review and
+export finish. On Mac, making the copy also uses temporary picture and
+sound files (`nightport-replay-*.mp4`). Portable Windows extracts
+`nightport-ffmpeg-*/ffmpeg.exe` there once and removes it on quit.
+A crash can leave these files behind. Test runs use `NIGHTPORT_DATA_DIR`
+for these files, or `nightport-test` in system temp for `--ui-shot` without it.
+
+Saved clips go to the recordings folder. While exporting, Nightport
+reserves the clip name with a `.Nightport Clip …mp4.lock` folder and
+writes `.nightport-export-*.mp4` beside a matching `.lock` file.
+After a crash, the next export to that folder removes abandoned pairs
+and leaves active exports alone. An empty reservation folder can remain.
 
 [Ultrawide setup](docs/reference.md#ultrawide) · [Build from source](docs/reference.md#build-and-run) · [Diagnostics](docs/reference.md#diagnostics) · [Privacy](docs/privacy.md) · [Code signing policy](docs/code-signing.md) · [GPL-3.0](LICENSE)

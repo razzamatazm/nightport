@@ -14,8 +14,10 @@ path = "src/main.rs"
 default = ["updates"]
 # The check for a newer version. Left out of the Microsoft Store's build.
 updates = []
-# Set by scripts/bundle.ps1: the Windows program opens no console window.
+# Use only the shipped helper. On Windows also open no console window.
 bundle = []
+# The portable Windows download carries FFmpeg inside the executable.
+embed-ffmpeg = ["bundle"]
 
 [dependencies]
 eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts"] }

@@ -22,11 +22,11 @@ try {
     & ./target/media/ffmpeg.exe -version | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'FFmpeg cannot run outside MSYS2' }
     # Built apart from the ordinary release build, which keeps its console for the test flags.
-    $features = $Store ? @('--no-default-features') : @()
+    $features = $Store ? @('--no-default-features', '--features', 'bundle') : @('--features', 'embed-ffmpeg')
     $previousHelper = $env:NIGHTPORT_FFMPEG
     try {
         $env:NIGHTPORT_FFMPEG = (Resolve-Path target/media/ffmpeg.exe).Path
-        cargo build --release @features --features bundle --target-dir target/bundle
+        cargo build --release @features --target-dir target/bundle
         if ($LASTEXITCODE -ne 0) { throw 'the build failed' }
     } finally {
         $env:NIGHTPORT_FFMPEG = $previousHelper
