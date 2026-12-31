@@ -16,6 +16,7 @@
 //! supplies a `Recorder` with the same methods, which the compiler holds it
 //! to: the app calls it by that name on both.
 
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::audio::MicSource;
@@ -29,6 +30,36 @@ pub use macos::*;
 mod windows;
 #[cfg(windows)]
 pub use windows::*;
+
+impl Recorder {
+    pub(crate) fn write_replay(
+        &self,
+        path: PathBuf,
+        save: impl FnOnce(&Path) -> Result<f64, String> + Send + 'static,
+        done: impl FnOnce(Result<(PathBuf, f64), String>) + Send + 'static,
+    ) -> Result<(), &'static str> {
+        use std::sync::atomic::Ordering;
+
+        if self.replay_saving.swap(true, Ordering::SeqCst) {
+            return Err("Still saving the last replay");
+        }
+        let saving = self.replay_saving.clone();
+        let spawned = std::thread::Builder::new().name("replay-save".into()).spawn(move || {
+            let began = Instant::now();
+            let result = save(&path);
+            log::info!("replay save took {} ms: {result:?}", began.elapsed().as_millis());
+            // On quit the rewind receiver is gone. The callback must drop
+            // its temporary directory before wait_until_finished can return.
+            done(result.map(|seconds| (path, seconds)));
+            saving.store(false, Ordering::SeqCst);
+        });
+        if spawned.is_err() {
+            self.replay_saving.store(false, Ordering::SeqCst);
+            return Err("Could not start the save");
+        }
+        Ok(())
+    }
+}
 
 /// An instant or a length of time on the capture clock, as the platform
 /// counts it. Exact, where seconds in floating point are not.

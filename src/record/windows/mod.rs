@@ -348,7 +348,7 @@ pub struct Recorder {
     /// Frames the buffer left to a recording whose encoder was behind.
     pub replay_yielded: AtomicU32,
     replay_failure: Mutex<Option<String>>,
-    replay_saving: Arc<AtomicBool>,
+    pub(super) replay_saving: Arc<AtomicBool>,
 }
 
 impl Recorder {
@@ -461,7 +461,7 @@ impl Recorder {
         self.replay.lock().buffer.as_ref().map(|buffer| buffer.tape.held())
     }
 
-    /// True while a replay is being written to its file.
+    /// True until the replay save and its completion callback have finished.
     pub fn replay_saving(&self) -> bool {
         self.replay_saving.load(Ordering::SeqCst)
     }
@@ -496,23 +496,8 @@ impl Recorder {
         if upto - tape.oldest() < 1.0 {
             return Err("Less than a second of replay so far");
         }
-        if self.replay_saving.swap(true, Ordering::SeqCst) {
-            return Err("Still saving the last replay");
-        }
         let last = f64::from(last.unwrap_or(keep).min(keep));
-        let saving = self.replay_saving.clone();
-        let spawned = std::thread::Builder::new().name("replay-save".into()).spawn(move || {
-            let began = Instant::now();
-            let result = replay::save(&tape, upto, last, frame, &path);
-            log::info!("replay save took {} ms: {result:?}", began.elapsed().as_millis());
-            saving.store(false, Ordering::SeqCst);
-            done(result.map(|seconds| (path, seconds)));
-        });
-        if spawned.is_err() {
-            self.replay_saving.store(false, Ordering::SeqCst);
-            return Err("Could not start the save");
-        }
-        Ok(())
+        self.write_replay(path, move |path| replay::save(&tape, upto, last, frame, path), done)
     }
 
     /// The tap to put on the webcam's capture, which supplies the inset.

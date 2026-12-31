@@ -141,13 +141,15 @@ impl Movie {
         cmd
     }
 
-    pub fn export(&self, from: f64, to: f64, path: &std::path::Path) -> Result<(), String> {
+    pub fn export(&self, from: f64, to: f64, path: &Path, quit: &Receiver<Instant>) -> Result<(), String> {
         // Decode across the initial GOP so In need not fall on a keyframe.
         // Keep failed or interrupted encodes out of the finished clips.
         let (scratch, _lock) =
             export_scratch(path.parent().ok_or("Missing output folder")?).map_err(|e| e.to_string())?;
-        let result = self
-            .input(from)
+        let mut cmd = self.input(from);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
             .args([
                 "-y",
                 "-t",
@@ -169,9 +171,8 @@ impl Movie {
                 "-movflags",
                 "+faststart",
             ])
-            .arg(&scratch)
-            .output()
-            .map_err(|e| e.to_string())?;
+            .arg(&scratch);
+        let result = run_export(&mut cmd, quit).map_err(|e| e.to_string())?;
         if result.status.success() {
             scratch.persist_noclobber(path).map_err(|e| e.to_string())
         } else {
@@ -219,6 +220,50 @@ impl Movie {
 
 fn decode_stereo(bytes: &[u8]) -> audio::Pcm {
     bytes.chunks_exact(4).map(|s| [i16::from_le_bytes([s[0], s[1]]), i16::from_le_bytes([s[2], s[3]])]).collect()
+}
+
+// There is no time limit during normal use. On quit the UI sends an
+// absolute deadline, even if the worker has not yet spawned the child.
+fn run_export(cmd: &mut Command, quit: &Receiver<Instant>) -> std::io::Result<std::process::Output> {
+    use std::sync::mpsc::RecvTimeoutError;
+
+    let mut child = cmd.spawn()?;
+    let mut pipe = child.stderr.take().unwrap();
+    // Drain errors while waiting so a full pipe cannot stall FFmpeg.
+    let errors = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = pipe.by_ref().take(4096).read_to_end(&mut bytes);
+        let _ = std::io::copy(&mut pipe, &mut std::io::sink());
+        bytes
+    });
+    let mut deadline: Option<Instant> = None;
+    let poll = Duration::from_millis(20);
+    let result = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {}
+            Err(e) => break Err(e),
+        }
+        if let Some(end) = deadline {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "Clip export timed out"));
+            }
+            std::thread::sleep(left.min(poll));
+        } else {
+            match quit.recv_timeout(poll) {
+                Ok(end) => deadline = Some(end),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => deadline = Some(Instant::now()),
+            }
+        }
+    };
+    let status = result.inspect_err(|_| {
+        let _ = child.kill();
+        let _ = child.wait();
+    })?;
+    let stderr = errors.join().unwrap_or_default();
+    Ok(std::process::Output { status, stdout: Vec::new(), stderr })
 }
 
 #[derive(Default)]
@@ -403,6 +448,116 @@ mod tests {
     }
 
     #[test]
+    fn quitting_during_replay_preparation_waits_for_the_temporary_copy() {
+        let recorder = Recorder::new();
+        let dir = temporary("nightport-rewind-").unwrap();
+        let replay = dir.path().to_owned();
+        let (movie, pending) = channel();
+        let rewind = Rewind { pending: Some(pending), ..Default::default() };
+        let helper = rewind.helper.clone();
+        let (entered, callback) = channel();
+        let (release, resume) = channel();
+        recorder
+            .write_replay(
+                replay.join(SOURCE),
+                |path| {
+                    fs::write(path, b"replay").unwrap();
+                    Ok(1.)
+                },
+                move |result| {
+                    let executable = helper.extract(b"test helper").unwrap();
+                    entered.send(executable.parent().unwrap().to_owned()).unwrap();
+                    resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                    let _ = movie
+                        .send(result.map(|(_, seconds)| {
+                            Arc::new(Movie { dir, seconds, fps: 30., size: [16, 16], executable })
+                        }));
+                },
+            )
+            .unwrap();
+
+        // Quit disconnects the receiver while the callback still owns both directories.
+        let helper_dir = callback.recv_timeout(Duration::from_secs(5)).unwrap();
+        rewind.finish(|| {}, &audio::Shared::new(1.), Duration::from_secs(2));
+        let busy = recorder.replay_saving();
+        release.send(()).unwrap();
+        recorder.wait_until_finished(Duration::from_secs(2));
+        assert!(busy, "quit can return with the callback still holding the replay");
+        assert!(!recorder.replay_saving());
+        assert!(!replay.exists());
+        assert!(!helper_dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quit_stops_recording_before_timing_out_a_stuck_export() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temporary("nightport-test-").unwrap();
+        let dir = temporary("nightport-rewind-").unwrap();
+        let replay = dir.path().to_owned();
+        let helper = Arc::new(Helper::default());
+        // Write to FFmpeg's last argument, then stop indefinitely, without a grandchild.
+        let executable = helper
+            .extract(
+                br#"#!/bin/sh
+for output do :; done
+printf partial > "$output"
+echo $$ > "$0.pid"
+kill -STOP $$
+"#,
+            )
+            .unwrap();
+        let helper_dir = executable.parent().unwrap().to_owned();
+        let pid_file = executable.with_extension("exe.pid");
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let movie = Movie { dir, executable, seconds: 1., fps: 30., size: [16, 16] };
+        File::create_new(movie.source()).unwrap();
+        let (clip, claim) = saving::movie(root.path(), "clip").unwrap();
+        let (result, exported) = channel();
+        let export = Export::start(move |quit| {
+            result.send(movie.export(0., 1., &clip, &quit)).unwrap();
+            drop(claim);
+        });
+        let rewind = Rewind { export: Some(export), helper, ..Default::default() };
+        let start = Instant::now();
+        let pid = loop {
+            if let Ok(pid) = fs::read_to_string(&pid_file) {
+                if !pid.trim().is_empty() {
+                    break pid.trim().to_owned();
+                }
+            }
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let signal = |sig: &str| Command::new("kill").args([sig, &pid]).output().unwrap().status.success();
+        let scratch: Vec<_> =
+            fs::read_dir(root.path()).unwrap().flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+        let limit = Duration::from_millis(100);
+        let (finished, exit) = channel();
+        let worker = std::thread::spawn(move || {
+            let mut stopped = None;
+            rewind.finish(|| stopped = Some(Instant::now()), &audio::Shared::new(1.), limit);
+            finished.send(stopped.unwrap().elapsed()).unwrap();
+        });
+        let Ok(wait) = exit.recv_timeout(Duration::from_secs(2)) else {
+            signal("-KILL");
+            panic!("quit blocked on the export");
+        };
+        worker.join().unwrap();
+        assert!(wait >= limit, "recording ran into the export wait");
+        assert!(wait < limit + Duration::from_millis(500), "quit took {wait:?}");
+        assert!(!signal("-0"), "child was not reaped");
+        assert_eq!(exported.recv().unwrap().unwrap_err(), "Clip export timed out");
+        assert_eq!(scratch.len(), 2);
+        assert!(scratch.contains(&scratch[0].with_extension("lock")));
+        assert!(scratch.contains(&scratch[0].with_extension("mp4")));
+        assert!(root.path().read_dir().unwrap().next().is_none(), "clip, scratch or lock survived");
+        assert!(!replay.exists());
+        assert!(!helper_dir.exists());
+    }
+
+    #[test]
     fn a_new_export_removes_only_abandoned_scratch_files() {
         if std::env::var_os("NIGHTPORT_TEST_REWIND_CHILD").is_some() {
             // Exit with an unfinished MP4 and a locked marker, without running their destructors.
@@ -431,7 +586,8 @@ mod tests {
         let recording = movie.dir.path().join("recording.mp4");
         crate::replay::write_test_recording(&movie.source(), &recording);
         let clip = movie.dir.path().join("clip.mp4");
-        movie.export(0., 0.8, &clip).unwrap();
+        let (_quit, rx) = channel();
+        movie.export(0., 0.8, &clip, &rx).unwrap();
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         eprintln!("recording {:04o}, clip {:04o}", mode(&recording), mode(&clip));
         assert_eq!(mode(&clip), mode(&recording));
@@ -571,7 +727,8 @@ mod tests {
             assert!(frames.process.lock().starts <= before + 1);
         }
         let clip = movie.dir.path().join("clip.mp4");
-        movie.export(2.4, 21.7, &clip).unwrap();
+        let (_quit, rx) = channel();
+        movie.export(2.4, 21.7, &clip, &rx).unwrap();
         let report = Command::new("ffprobe")
             .args(["-v", "error", "-show_entries", "stream=codec_type,duration", "-of", "json"])
             .arg(clip)
