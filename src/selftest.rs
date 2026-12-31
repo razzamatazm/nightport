@@ -52,8 +52,8 @@ fn aspect_arg() -> Option<f64> {
     Some(n.parse::<f64>().ok()? / d.parse::<f64>().ok()?)
 }
 
-/// `--quality compact|high`, for `--record` and `--ui-shot`.
-pub fn quality_arg() -> crate::settings::Quality {
+/// `--quality compact|high`.
+fn quality_arg() -> crate::settings::Quality {
     match arg("--quality").as_deref() {
         Some("compact") => crate::settings::Quality::Compact,
         Some("high") => crate::settings::Quality::High,
@@ -93,12 +93,14 @@ fn mic_arg(has_sound: bool) -> Result<Option<(crate::audio::Mic, crate::audio::M
 /// `--pause AT:FOR[,AT:FOR...]`: stretches to pause a test recording for,
 /// in seconds from its start. One that runs past the end stops the
 /// recording while paused.
-pub fn pauses_arg() -> Vec<(f32, f32)> {
-    let parse = |part: &str| {
-        let (at, len) = part.split_once(':')?;
-        Some((at.parse().ok()?, len.parse().ok()?))
-    };
-    arg("--pause").map(|list| list.split(',').filter_map(parse).collect()).unwrap_or_default()
+fn pauses_arg() -> Vec<(f32, f32)> {
+    arg("--pause").map(|list| list.split(',').filter_map(pause).collect()).unwrap_or_default()
+}
+
+/// One `AT:FOR` of `--pause`.
+pub fn pause(part: &str) -> Option<(f32, f32)> {
+    let (at, len) = part.split_once(':')?;
+    Some((at.parse().ok()?, len.parse().ok()?))
 }
 
 /// Whether a test recording `t` seconds old should be paused.

@@ -289,7 +289,8 @@ both systems for pull requests and pushes to main. Pushing a tag such as
 `v1.0.0` builds the Windows download and publishes a release
 (`.github/workflows/release.yml`).
 `docs/verifying.md` covers testing against a real card, including the
-`--ui-shot` flags that drive the actual window. `NIGHTPORT_DATA_DIR` moves
+`--ui-shot` flags that drive the actual window, and `--set NAME=VALUE`, which
+gives such a run any saved setting. `NIGHTPORT_DATA_DIR` moves
 settings, screenshots and recordings under one directory, and overrides the
 folders chosen in Settings.
 
@@ -297,8 +298,9 @@ folders chosen in Settings.
 recording level fix, the bitrate at each quality, where a pause cuts the
 picture and the sound, the order save folders resolve in, the inset's
 colour conversion and placement, how an encoded frame finds the files it
-is for, and the replay buffer: what it keeps, which part a save takes, and
-where a clip's sound goes against its picture.
+is for, the flags and timing of a test run, and the replay buffer: what it
+keeps, which part a save takes, and where a clip's sound goes against its
+picture.
 
 ## Layout
 
@@ -320,7 +322,8 @@ where a clip's sound goes against its picture.
                      (screenshots, recordings), overlay.rs (bars, inset, stats), tip.rs
                      (tooltips), panel.rs (which panel is open), mixer.rs, settings_panel.rs,
                      shortcuts_panel.rs, menu/ (the menu bar), displays/ (the fullscreen
-                     display), test_hook.rs
+                     display), test_script.rs (what a test run's flags ask for, and
+                     when), test_hook.rs (carries it out)
     src/power/       keeps the display awake while live
     src/folder/      the system folder chooser
     src/updates/     the check for a newer version

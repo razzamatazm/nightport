@@ -334,7 +334,7 @@ impl App {
     /// the dock and hides with it, so it never stays over the game, and makes
     /// way for the settings panel. Leaving it alone keeps the check off.
     pub(super) fn update_question(&mut self, ctx: &egui::Context, alpha: f32) {
-        let can_update = self.updater.is_some() || self.test_ask;
+        let can_update = self.updater.is_some() || self.test.as_ref().is_some_and(|test| test.script.update_ask);
         if !can_update || self.panel.which().is_some() || !self.settings.ask_about_updates() {
             return;
         }

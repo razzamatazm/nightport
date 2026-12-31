@@ -333,6 +333,36 @@ impl Settings {
             .unwrap_or_default()
     }
 
+    /// Set the setting saved as `name`. `value` is written as in the settings
+    /// file, or as plain text without quotes, and a name from a list may
+    /// start with a small letter (`h264`). Any setting that is saved can be
+    /// set, with no code of its own.
+    pub fn set(&mut self, name: &str, value: &str) -> Result<(), String> {
+        let saved = serde_json::to_value(&*self).map_err(|e| e.to_string())?;
+        if saved.get(name).is_none() {
+            return Err(format!("no setting is called {name}"));
+        }
+        let with = |value: serde_json::Value| {
+            let mut all = saved.clone();
+            all[name] = value;
+            serde_json::from_value::<Self>(all).map_err(|e| e.to_string())
+        };
+        let mut letters = value.chars();
+        let capital: String = letters.next().into_iter().flat_map(char::to_uppercase).chain(letters).collect();
+        let text = || with(value.into()).or_else(|refused| with(capital.into()).map_err(|_| refused));
+        // Text such as a device's id can read as a number too, so what is
+        // refused as one is tried as the other.
+        let new = match serde_json::from_str(value) {
+            Ok(json) => with(json).or_else(|refused| text().map_err(|_| refused))?,
+            Err(_) => text()?,
+        };
+        if new.shortcuts != self.shortcuts {
+            new.shortcuts.check()?;
+        }
+        *self = new;
+        Ok(())
+    }
+
     pub fn save(&self) {
         let Some(path) = path() else {
             return;
@@ -526,5 +556,76 @@ mod tests {
         assert_eq!(old.codec, Codec::Hevc);
         assert_eq!(old.quality, Quality::Standard);
         assert_eq!((old.recordings_dir, old.screenshots_dir), (None, None));
+    }
+
+    fn with(sets: &[(&str, &str)]) -> Result<Settings, String> {
+        let mut s = Settings::default();
+        sets.iter().try_for_each(|(name, value)| s.set(name, value)).map(|()| s)
+    }
+
+    #[test]
+    fn any_setting_is_set_by_the_name_it_is_saved_under() {
+        let s = with(&[
+            ("codec", "H264"),
+            ("replay_seconds", "30"),
+            ("replay_on", "true"),
+            ("mic_gain", "0.5"),
+            ("fps", "120"),
+            ("recordings_dir", "/tmp/My clips"),
+            ("shortcuts", r#"{"record": ["F9", "Shift+J"]}"#),
+        ])
+        .unwrap();
+        let shortcuts = serde_json::from_str(r#"{"record": ["F9", "Shift+J"]}"#).unwrap();
+        let expected = Settings {
+            codec: Codec::H264,
+            replay_seconds: 30,
+            replay_on: true,
+            mic_gain: 0.5,
+            fps: 120.0,
+            recordings_dir: Some("/tmp/My clips".into()),
+            shortcuts,
+            ..Settings::default()
+        };
+        assert_eq!(s, expected);
+    }
+
+    #[test]
+    fn a_name_from_a_list_may_start_with_a_small_letter() {
+        let s = with(&[("codec", "h264"), ("aspect", "ultrawide"), ("effect", "none")]).unwrap();
+        assert_eq!((s.codec, s.aspect, s.effect), (Codec::H264, Aspect::Ultrawide, Effect::None));
+        // Text is taken as it is.
+        assert_eq!(with(&[("video_device", "card")]).unwrap().video_device.as_deref(), Some("card"));
+    }
+
+    #[test]
+    fn text_needs_no_quotes_and_null_clears() {
+        let device = |value| with(&[("video_device", "card"), ("video_device", value)]).unwrap().video_device;
+        assert_eq!(device("null"), None);
+        assert_eq!(device(r#""null""#).as_deref(), Some("null"));
+        // Text that would also read as something else.
+        assert_eq!(device("1234").as_deref(), Some("1234"));
+        assert_eq!(device("true").as_deref(), Some("true"));
+        assert_eq!(device("a=b").as_deref(), Some("a=b"));
+    }
+
+    #[test]
+    fn an_unknown_setting_or_a_bad_value_is_refused() {
+        let refusal = |name, value| with(&[(name, value)]).unwrap_err();
+        assert_eq!(refusal("replay_length", "30"), "no setting is called replay_length");
+        assert_eq!(refusal("codec", "h265"), "unknown variant `h265`, expected one of `Auto`, `H264`, `Hevc`");
+        assert_eq!(refusal("volume", "loud"), "invalid type: string \"loud\", expected f32");
+        assert_eq!(refusal("width", "-1"), "invalid value: integer `-1`, expected u32");
+        assert_eq!(refusal("volume", "null"), "invalid type: null, expected f32");
+        // The settings file may hold these, and the app passes over them.
+        assert_eq!(refusal("shortcuts", r#"{"recrod": ["F9"]}"#), "no action is called recrod");
+        assert_eq!(refusal("shortcuts", r#"{"record": ["F99"]}"#), "F99 cannot be a shortcut");
+        assert_eq!(refusal("shortcuts", r#"{"record": ["Escape"]}"#), "Escape cannot be a shortcut");
+    }
+
+    #[test]
+    fn a_refused_value_leaves_the_settings_alone() {
+        let mut s = with(&[("volume", "0.5")]).unwrap();
+        assert!(s.set("volume", "loud").is_err());
+        assert_eq!(s, Settings { volume: 0.5, ..Settings::default() });
     }
 }
