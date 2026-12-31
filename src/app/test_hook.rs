@@ -158,6 +158,38 @@ impl App {
         if let Some(pos) = self.test_hover.take_if(|_| due) {
             input.events.push(egui::Event::PointerMoved(pos));
         }
+        self.test_click(input);
+    }
+
+    /// `--click X,Y[/X,Y...]` clicks at those points, one every half second
+    /// from the first second on.
+    fn test_click(&mut self, input: &mut egui::RawInput) {
+        let Some((_, at, _)) = &self.ui_shot else {
+            return;
+        };
+        let elapsed = self.test_length.saturating_sub(at.saturating_duration_since(Instant::now()));
+        let due = Duration::from_millis(1000 + 500 * self.test_clicked as u64);
+        if elapsed < due {
+            return;
+        }
+        let Some(list) = crate::selftest::arg("--click") else {
+            return;
+        };
+        let Some(point) = list.split('/').nth(self.test_clicked) else {
+            return;
+        };
+        self.test_clicked += 1;
+        let Some((Ok(x), Ok(y))) = point.split_once(',').map(|(x, y)| (x.parse(), y.parse())) else {
+            say!("no such point: {point}");
+            return;
+        };
+        say!("clicked {point}");
+        let pos = egui::pos2(x, y);
+        input.events.push(egui::Event::PointerMoved(pos));
+        for pressed in [true, false] {
+            let (button, modifiers) = (egui::PointerButton::Primary, egui::Modifiers::NONE);
+            input.events.push(egui::Event::PointerButton { pos, button, pressed, modifiers });
+        }
     }
 
     /// Test hook. `--press CHORD[,CHORD...]` hands the app key presses as the

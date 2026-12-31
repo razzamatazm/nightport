@@ -13,7 +13,8 @@ use crate::updates::{self, Status};
 use crate::video::Scaling;
 
 impl App {
-    pub(super) fn settings_window(&mut self, ctx: &egui::Context) {
+    /// With `click_closes`, a click anywhere off the panel closes it.
+    pub(super) fn settings_window(&mut self, ctx: &egui::Context, click_closes: bool) {
         let picture = self.choice().picture;
         let mode = picture.map(|p| (p.width, p.height, p.fps));
         let signal = picture.and_then(|p| p.mode).map(VideoMode::signal);
@@ -48,7 +49,7 @@ impl App {
             );
             format!("up to about {:.0} MB", (bytes / 1e6 / 10.0).ceil() * 10.0)
         };
-        egui::Area::new(egui::Id::unique("settings"))
+        let panel = egui::Area::new(egui::Id::unique("settings"))
             .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -84.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
@@ -377,6 +378,9 @@ impl App {
                 });
                 });
             });
+        if click_closes && panel.response.clicked_elsewhere() {
+            self.settings_open = false;
+        }
         if shortcuts {
             self.toggle_shortcuts();
         }

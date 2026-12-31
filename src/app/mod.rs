@@ -236,6 +236,8 @@ pub struct App {
     test_mic_peak: f32,
     /// `--hover X,Y`, until the pointer has been put there.
     test_hover: Option<egui::Pos2>,
+    /// `--click`s made so far.
+    test_clicked: usize,
 }
 
 impl App {
@@ -349,6 +351,7 @@ impl App {
             test_scroll: None,
             test_mic_peak: 0.0,
             test_hover: None,
+            test_clicked: 0,
         };
         if app.apply_test_args() {
             return app;
@@ -674,7 +677,7 @@ impl App {
             return;
         }
         let focused = ctx.egui_wants_keyboard_input();
-        let covered = egui::Popup::is_any_open(ctx) || ctx.memory(|m| m.top_modal_layer().is_some());
+        let covered = covered(ctx);
         for (chord, repeat) in ctx.input(|i| shortcuts::pressed(&i.events)) {
             if focused && !chord.is_command() {
                 continue;
@@ -736,6 +739,13 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // The panels a click elsewhere closes. Taken before anything handles
+        // this frame's click: one that opens a panel, or closes a dropdown or
+        // menu over it, does no more.
+        let clear = !covered(&ctx);
+        let close_settings = clear && self.settings_open;
+        let close_mixer = clear && self.mixer_open;
+        let close_shortcuts = clear && self.shortcuts_open;
         self.pump(&ctx);
         self.press_hook(&ctx);
         self.hotkeys(&ctx);
@@ -750,10 +760,6 @@ impl eframe::App for App {
         let stage = ui.interact(full, ui.scope_id().with("stage"), Sense::click());
         if stage.double_clicked() && self.main_active.is_some() {
             self.toggle_fullscreen(&ctx);
-        }
-
-        if stage.clicked() {
-            self.mixer_open = false;
         }
 
         let state = self.main.state();
@@ -810,13 +816,13 @@ impl eframe::App for App {
             self.stats(&ctx, &state);
         }
         if self.settings_open {
-            self.settings_window(&ctx);
+            self.settings_window(&ctx, close_settings);
         }
         if self.mixer_open {
-            self.mixer(&ctx);
+            self.mixer(&ctx, close_mixer);
         }
         if self.shortcuts_open {
-            self.shortcuts_window(&ctx);
+            self.shortcuts_window(&ctx, close_shortcuts);
         }
         self.toast_ui(&ctx);
         #[cfg(windows)]
@@ -835,6 +841,11 @@ impl eframe::App for App {
             self.settings.save();
         }
     }
+}
+
+/// A dropdown, menu or dialog is open, and takes Esc and clicks first.
+fn covered(ctx: &egui::Context) -> bool {
+    egui::Popup::is_any_open(ctx) || ctx.memory(|m| m.top_modal_layer().is_some())
 }
 
 fn fit(area: Rect, aspect: f32) -> Rect {
