@@ -649,6 +649,10 @@ pub fn capture_still(
 /// Write RGBA pixels out as a PNG.
 pub fn write_png(path: &str, w: u32, h: u32, pixels: &[u8]) -> Result<(), String> {
     let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    encode_png(file, w, h, pixels)
+}
+
+pub fn encode_png(file: std::fs::File, w: u32, h: u32, pixels: &[u8]) -> Result<(), String> {
     let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Eight);

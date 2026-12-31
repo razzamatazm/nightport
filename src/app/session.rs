@@ -69,10 +69,12 @@ impl App {
         let uses = Uses {
             recording: self.recorder.elapsed().is_some(),
             finishing: self.recorder.busy(),
-            replay: self.replay_set.as_ref().is_some_and(|replay| replay.with_audio),
+            replay: self.recorder.replay_needs_mic(),
             meter: self.panel.meters_mic() && self.mic_permission() == Permission::Granted,
         };
-        self.mic.follow(wanted, uses);
+        if self.mic.follow(wanted, uses) {
+            self.notify("Microphone disconnected. Trying to reconnect.", None, true);
+        }
     }
 
     /// What should run now, and what the panels show of it.
@@ -120,40 +122,12 @@ impl App {
         if running != self.awake.is_some() {
             self.awake = running.then(crate::power::Awake::hold);
         }
-        let key = if running {
-            sound.map(|input| {
-                // A chosen output that is unplugged drops out of the list,
-                // which falls back to the default; it is taken up again
-                // when the list shows it once more.
-                let audio = &self.devices.audio;
-                let chosen_output =
-                    self.settings.audio_output.clone().filter(|id| audio.outputs.iter().any(|d| &d.id == id));
-                // The default's id comes from the device watcher's list.
-                // Asking the system here would cost a call every frame.
-                let default_output = if chosen_output.is_none() { audio.default_output.clone() } else { None };
-                MonitorKey { input, chosen_output, default_output }
-            })
-        } else {
-            None
-        };
-        // A stream that lost its device stays silent until it is reopened.
-        if self.monitor.as_ref().is_some_and(Monitor::needs_restart) {
-            self.monitor_key = None;
-        }
-        if key != self.monitor_key {
-            self.monitor = None;
-            self.monitor_error = None;
-            if let Some(key) = &key {
-                // The default is opened as the default, not by its id, so
-                // the system carries the sound across a change by itself
-                // until the watcher notices and the monitor is reopened.
-                match Monitor::start(Some(&key.input), key.chosen_output.as_deref(), self.audio_shared.clone()) {
-                    Ok(m) => self.monitor = Some(m),
-                    Err(e) => self.monitor_error = Some(e),
-                }
-            }
-            self.monitor_key = key;
-        }
+        let route = sound
+            .filter(|_| running)
+            .map(|input| monitor::Route::new(input, self.settings.audio_output.as_deref(), &self.devices.audio));
+        self.monitor.follow(route, Instant::now(), Monitor::needs_restart, |route| {
+            Monitor::start(Some(&route.input), route.chosen_output.as_deref(), self.audio_shared.clone())
+        });
         self.sync_replay();
         self.sync_mic();
         self.recorder.set_levels(self.settings.levels);
@@ -161,6 +135,7 @@ impl App {
         let mic_gain = if self.settings.mic_on { self.settings.mic_gain } else { 0.0 };
         self.mic_gain.store(mic_gain.to_bits(), std::sync::atomic::Ordering::Relaxed);
         if let Some(reason) = self.recorder.take_failure() {
+            self.rec_destination = None;
             self.notify(format!("Recording stopped: {reason}"), None, true);
         }
         if let Some(reason) = self.recorder.take_replay_failure() {

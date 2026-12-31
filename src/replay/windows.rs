@@ -165,8 +165,8 @@ pub fn save(tape: &Tape, upto: f64, last: f64, frame: f64, path: &Path) -> Resul
     }
     log::info!("replay clip of {} fragments, from {:.4} to {upto:.4} s", clip.fragments.len(), end(from));
 
+    let mut file = Mp4::create(path, tape.format).map_err(|e| e.to_string())?;
     let write = || -> std::io::Result<()> {
-        let mut file = Mp4::create(path, tape.format)?;
         file.parameters(&clip.header);
         let (packets, trim) = tape.sound_for(from, to);
         file.trim_sound(trim);
@@ -247,6 +247,10 @@ mod tests {
         assert!((length - 2.6).abs() < 1e-6, "{length}");
         // The group in progress is there once the tape is closed.
         assert!(save(&tape, 3609.9, 60.0, 0.1, &path).is_ok_and(|length| length < 9.95));
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(save(&tape, 3609.9, 60.0, 0.1, &path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        std::fs::remove_file(&path).unwrap();
         tape.close();
         let whole = save(&tape, 3609.9, 60.0, 0.1, &path).unwrap();
         let _ = std::fs::remove_file(&path);

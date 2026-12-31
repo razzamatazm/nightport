@@ -403,15 +403,15 @@ impl App {
                 count(&self.recorder.replay_skipped)
             ));
         }
-        match (&self.monitor, &self.monitor_error) {
-            (Some(m), _) => lines.push(format!(
+        match &self.monitor {
+            monitor::Monitoring::Playing(_, m) => lines.push(format!(
                 "audio buffer {:.1} ms  path ≈ {:.0} ms  underruns {}",
                 self.audio_shared.buffered_ms(),
                 m.nominal_latency_ms,
                 self.audio_shared.underruns.load(std::sync::atomic::Ordering::Relaxed)
             )),
-            (None, Some(e)) => lines.push(format!("audio: {e}")),
-            (None, None) => lines.push("audio: no input for this device".into()),
+            monitor::Monitoring::Retry { error, .. } => lines.push(format!("audio: {error}")),
+            monitor::Monitoring::Off => lines.push("audio: no input for this device".into()),
         }
         egui::Area::new(egui::Id::unique("stats"))
             .anchor(Align2::LEFT_TOP, vec2(14.0, 62.0))

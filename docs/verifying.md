@@ -22,8 +22,10 @@ frames low.
 
     target/release/nightport --ui-shot OUT.png [flags]
 
-Opens the app, waits four seconds, saves the window contents to OUT.png and
-quits. Settings start from defaults and are not saved; output goes to
+Opens the app, saves the window contents to OUT.png after four seconds and
+quits. Longer scripts extend the run. The window gets at least a quarter
+second to redraw after the last input. Settings start from defaults and
+are not saved. Output goes to
 `$NIGHTPORT_DATA_DIR`, or `$TMPDIR/nightport-test` when unset. Each saved file is
 printed as `saved PATH`, and each notice the window shows as `notice: TEXT`.
 
@@ -135,6 +137,8 @@ In zsh, pass flags as separate words. A variable holding several
 and the headless checks silently ignore.
 
 ## Instant replay
+
+Give `--replay` a fresh output path. It refuses to replace an existing clip.
 
     target/release/nightport --replay /tmp/r.mp4 --mode 3840x2160@60 --seconds 70 --buffer 60
     scripts/verify-recording.sh /tmp/r.mp4 /tmp/r-frame.png

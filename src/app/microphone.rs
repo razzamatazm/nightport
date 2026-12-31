@@ -4,6 +4,7 @@
 
 use std::sync::atomic::AtomicU32;
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::audio::{self, Mic, MicSource};
 use crate::record::Recorder;
@@ -15,6 +16,7 @@ pub(super) trait Backend {
     type Stream;
     /// Its reading end, for the recorder.
     type Source;
+    fn lost(&self, stream: &Self::Stream) -> bool;
     fn open(&self, id: &str) -> Result<(Self::Stream, Self::Source), String>;
     /// Mix `source` over the capture's sound in place of any before it, or
     /// stop mixing with `None`. Recordings and the replay buffer both get it.
@@ -31,6 +33,10 @@ pub(super) struct Engines {
 impl Backend for Engines {
     type Stream = Mic;
     type Source = MicSource;
+
+    fn lost(&self, stream: &Mic) -> bool {
+        stream.lost()
+    }
 
     fn open(&self, id: &str) -> Result<(Mic, MicSource), String> {
         audio::open_mic(id, self.gain.clone())
@@ -61,6 +67,7 @@ pub(super) struct Microphone<B: Backend = Engines> {
     device: Option<String>,
     /// Why the last attempt to open a microphone failed.
     error: Option<String>,
+    retry_at: Option<Instant>,
     /// True while a recording is holding `stream` open.
     recording: bool,
     /// True while the replay buffer is holding `stream` open.
@@ -69,7 +76,7 @@ pub(super) struct Microphone<B: Backend = Engines> {
 
 impl<B: Backend> Microphone<B> {
     pub fn new(backend: B) -> Self {
-        Self { backend, stream: None, device: None, error: None, recording: false, replay: false }
+        Self { backend, stream: None, device: None, error: None, retry_at: None, recording: false, replay: false }
     }
 
     /// The microphone while it is open, whoever has it.
@@ -84,25 +91,38 @@ impl<B: Backend> Microphone<B> {
 
     /// Whether files get the microphone: a recording, a replay or both.
     pub fn mixed_in(&self) -> bool {
-        self.recording || self.replay
+        self.stream.is_some() && (self.recording || self.replay)
     }
 
     /// Whether the replay buffer has the microphone.
     pub fn in_replay(&self) -> bool {
-        self.replay
+        self.stream.is_some() && self.replay
     }
 
     /// Hand the microphone to a recording that is about to start. On an
     /// error the recording has to do without.
     pub fn record(&mut self, id: &str) -> Result<(), String> {
-        if self.replay && self.device.as_deref() == Some(id) && self.stream.is_some() {
+        if self.replay
+            && self.device.as_deref() == Some(id)
+            && self.stream.as_ref().is_some_and(|stream| !self.backend.lost(stream))
+        {
             // The replay buffer already mixes this microphone in, and the
             // recording gets the sound it is mixed into.
             self.recording = true;
             return Ok(());
         }
         // Replaces the one a level meter may have open.
-        let source = self.open(id)?;
+        let source = match self.open(id) {
+            Ok(source) => source,
+            Err(error) => {
+                self.retry_at = Some(Instant::now() + audio::REOPEN_INTERVAL);
+                if self.replay {
+                    self.backend.mix(None);
+                    self.replay = false;
+                }
+                return Err(error);
+            }
+        };
         self.backend.mix(Some(source));
         self.recording = true;
         Ok(())
@@ -113,53 +133,60 @@ impl<B: Backend> Microphone<B> {
     /// the mixer and the settings panel. A recording that mixes the
     /// microphone in holds it open whatever else happens, until the file has
     /// its last sound. Called every frame.
-    pub fn follow(&mut self, wanted: Option<String>, uses: Uses) {
-        if self.recording && (uses.recording || uses.finishing) {
-            return;
-        }
-        if self.stream.is_some() && !uses.recording {
-            // Why a recording went without the microphone. That recording is
-            // over, and the meter's stream works.
-            self.error = None;
-        }
-        // A recording that has just finished leaves its microphone open and mixing.
-        let was_mixing = std::mem::take(&mut self.recording) || self.replay;
-        // The buffer takes the microphone up between recordings, not part
-        // way through one that began without it.
-        let for_replay = uses.replay && (self.replay || !uses.recording);
-        if let Some(id) = wanted.as_deref().filter(|_| for_replay) {
-            let same = self.device.as_deref() == Some(id);
-            if same && was_mixing && self.stream.is_some() {
-                // Mixing it already: carry on with the same stream.
-                self.replay = true;
-                return;
-            }
-            if same && self.stream.is_none() && self.error.is_some() {
-                // It would not open, and nothing has changed since.
-                return;
-            }
+    pub fn follow(&mut self, wanted: Option<String>, uses: Uses) -> bool {
+        self.follow_at(wanted, uses, Instant::now())
+    }
+
+    /// Return true once when a live stream is lost. The callback only sets
+    /// a flag. Detaching and reopening both happen on the UI thread.
+    fn follow_at(&mut self, wanted: Option<String>, uses: Uses, now: Instant) -> bool {
+        let was_mixing = self.mixed_in();
+        let file = uses.recording || uses.finishing;
+        self.recording &= file;
+        // A recording pins its original input, including the absence of one.
+        let wanted = if self.recording { self.device.clone() } else { wanted };
+        self.replay = uses.replay && (!file || self.recording) && wanted.is_some();
+        let mix = self.recording || self.replay;
+        let wanted = wanted.filter(|_| mix || uses.meter);
+        let same = wanted == self.device;
+        let lost = same && self.stream.as_ref().is_some_and(|stream| self.backend.lost(stream));
+        if was_mixing && (!mix || !same || lost) {
             self.backend.mix(None);
-            self.close();
-            if let Ok(source) = self.open(id) {
-                self.backend.mix(Some(source));
-                self.replay = true;
-            }
-            return;
         }
-        if was_mixing {
-            // The file has its last sound, or the buffer is off: stop mixing.
-            self.backend.mix(None);
+        if !same {
             self.close();
         }
-        let wanted = wanted.filter(|_| uses.meter);
-        if wanted == self.device {
-            return;
+        let Some(id) = wanted else { return false };
+        if lost {
+            self.stream = None;
+            self.error = Some("Microphone disconnected. Trying to reconnect.".into());
+            self.retry_at = Some(now + audio::REOPEN_INTERVAL);
+            return true;
         }
-        self.close();
-        if let Some(id) = &wanted {
-            // Only the level is wanted here; the reading end is dropped.
-            let _ = self.open(id);
+        if same {
+            if self.stream.is_some() {
+                if !file {
+                    self.error = None;
+                }
+                // A meter's unread source was discarded. Open a fresh one
+                // when playback of its samples is needed for a file.
+                if !mix || was_mixing {
+                    return false;
+                }
+                self.stream = None;
+            } else if self.retry_at.is_none_or(|at| now < at) {
+                return false;
+            }
         }
+        match self.open(&id) {
+            Ok(source) if mix => self.backend.mix(Some(source)),
+            Ok(_) => {}
+            Err(_) => {
+                self.retry_at = Some(now + audio::REOPEN_INTERVAL);
+                self.replay = false;
+            }
+        }
+        false
     }
 
     /// The one place a microphone is opened. It takes the place of the one
@@ -167,6 +194,7 @@ impl<B: Backend> Microphone<B> {
     fn open(&mut self, id: &str) -> Result<B::Source, String> {
         match self.backend.open(id) {
             Ok((stream, source)) => {
+                self.retry_at = None;
                 self.stream = Some(stream);
                 self.device = Some(id.to_string());
                 self.error = None;
@@ -186,7 +214,7 @@ impl<B: Backend> Microphone<B> {
         self.stream = None;
         self.device = None;
         self.error = None;
-        self.replay = false;
+        self.retry_at = None;
     }
 }
 
@@ -208,6 +236,7 @@ mod tests {
         /// How many times a device was asked for, whether it opened or not.
         asked: Cell<u32>,
         refuses: Cell<bool>,
+        invalid: Cell<Option<usize>>,
     }
 
     struct FakeStream(usize, Rc<RefCell<Vec<usize>>>);
@@ -221,6 +250,10 @@ mod tests {
     impl Backend for Fake {
         type Stream = FakeStream;
         type Source = usize;
+
+        fn lost(&self, stream: &FakeStream) -> bool {
+            self.invalid.get() == Some(stream.0)
+        }
 
         fn open(&self, id: &str) -> Result<(FakeStream, usize), String> {
             self.asked.set(self.asked.get() + 1);
@@ -255,6 +288,102 @@ mod tests {
     /// The streams that are open, and the one that is being mixed in.
     fn state(mic: &Microphone<Fake>) -> (Vec<usize>, Option<usize>) {
         (mic.backend.running.borrow().clone(), mic.backend.mixed.get())
+    }
+
+    #[test]
+    fn a_failed_replay_releases_only_its_own_claim_until_options_change() {
+        for other in [NOTHING, RECORDING, METER] {
+            let recorder = Recorder::new();
+            let mut options = crate::record::ReplayOptions {
+                seconds: 30,
+                with_audio: true,
+                fps: 60.0,
+                display_aspect: None,
+                codec: Default::default(),
+                quality: Default::default(),
+            };
+            let mut mic = microphone();
+            let sync = |mic: &mut Microphone<Fake>, uses: Uses| {
+                follow(mic, "headset", Uses { replay: recorder.replay_needs_mic(), ..uses });
+            };
+            recorder.set_replay(Some(options.clone()));
+            sync(&mut mic, NOTHING);
+            assert_eq!(state(&mic), (vec![0], Some(0)));
+            if other.recording {
+                mic.record("headset").unwrap();
+            }
+            recorder.simulate_replay_failure();
+            sync(&mut mic, other);
+            assert!(!mic.in_replay());
+            assert!(recorder.take_replay_failure().is_some());
+            recorder.set_replay(Some(options.clone()));
+            sync(&mut mic, other);
+            assert!(recorder.take_replay_failure().is_none());
+            assert!(!recorder.replay_needs_mic());
+            if other.recording {
+                sync(&mut mic, FINISHING);
+                assert_eq!(state(&mic), (vec![0], Some(0)));
+            } else if other.meter {
+                assert_eq!(state(&mic), (vec![0], None));
+            }
+            sync(&mut mic, NOTHING);
+            assert_eq!(state(&mic), (vec![], None));
+            options.seconds = 60;
+            recorder.set_replay(Some(options));
+            sync(&mut mic, NOTHING);
+            assert_eq!(state(&mic), (vec![1], Some(1)));
+        }
+    }
+
+    #[test]
+    fn lost_streams_warn_once_and_retry_only_the_selected_input() {
+        for recording in [false, true] {
+            let mut mic = microphone();
+            follow(&mut mic, "headset", REPLAY);
+            if recording {
+                mic.record("headset").unwrap();
+            }
+            let uses = Uses { recording, ..REPLAY };
+            let now = Instant::now();
+            let tick = |mic: &mut Microphone<Fake>, ms| {
+                let id = if recording { "another" } else { "headset" };
+                mic.follow_at(Some(id.into()), uses, now + std::time::Duration::from_millis(ms))
+            };
+            mic.backend.invalid.set(Some(0));
+            mic.backend.refuses.set(true);
+            assert!(tick(&mut mic, 0));
+            assert_eq!(state(&mic), (vec![], None));
+            assert!(!tick(&mut mic, 999));
+            assert_eq!(mic.backend.asked.get(), 1);
+            assert!(!tick(&mut mic, 1000));
+            assert!(mic.error().is_some());
+            mic.backend.refuses.set(false);
+            assert!(!tick(&mut mic, 1999));
+            assert_eq!(mic.backend.asked.get(), 2);
+            assert!(!tick(&mut mic, 2000));
+            assert!(!tick(&mut mic, 3000));
+            assert_eq!(*mic.backend.opened.borrow(), ["headset", "headset"]);
+            assert_eq!(state(&mic), (vec![1], Some(1)));
+            assert_eq!(mic.error(), None);
+        }
+    }
+
+    #[test]
+    fn recovering_replay_cannot_add_audio_to_a_recording_that_started_without_it() {
+        let mut mic = microphone();
+        follow(&mut mic, "headset", REPLAY);
+        mic.backend.invalid.set(Some(0));
+        follow(&mut mic, "headset", REPLAY);
+        mic.backend.refuses.set(true);
+        mic.record("headset").unwrap_err();
+        mic.backend.refuses.set(false);
+        for uses in [RECORDING, FINISHING] {
+            follow(&mut mic, "headset", Uses { replay: true, meter: true, ..uses });
+            assert_eq!(mic.backend.mixed.get(), None);
+        }
+        follow(&mut mic, "headset", NOTHING);
+        follow(&mut mic, "headset", REPLAY);
+        assert_eq!(state(&mic), (vec![1], Some(1)));
     }
 
     #[test]
@@ -363,7 +492,7 @@ mod tests {
     }
 
     #[test]
-    fn a_microphone_that_will_not_open_is_not_tried_again_until_something_changes() {
+    fn a_failed_open_is_not_repeated_each_frame_and_a_new_choice_is_immediate() {
         for uses in [METER, REPLAY] {
             let mut mic = microphone();
             mic.backend.refuses.set(true);

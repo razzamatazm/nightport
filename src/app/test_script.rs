@@ -14,6 +14,8 @@ use crate::shortcuts::{Action, Chord, Panel, ALL};
 
 /// How long a run lasts when nothing in it needs longer.
 const LENGTH: Duration = Duration::from_secs(4);
+/// Leave time for the window to repaint after the last input.
+const SETTLE: Duration = Duration::from_millis(250);
 /// How long the test recording is without `--rec-seconds`.
 const RECORDING: Duration = Duration::from_millis(1800);
 
@@ -84,6 +86,12 @@ pub(super) enum Lane {
     Menu,
     Panel,
     Window,
+}
+
+impl Lane {
+    fn is_input(self) -> bool {
+        matches!(self, Self::Hover | Self::Click | Self::Keys | Self::Menu | Self::Panel)
+    }
 }
 
 impl Step {
@@ -217,11 +225,14 @@ impl Script {
         let saves = self.replay_saves.iter().map(|(at, _)| at.saturating_sub(ms(1000))).max().unwrap_or_default();
         // The run lasts long enough for the last menu click to settle.
         let clicks = ms((1500 * self.menu_clicks.len() as u64).saturating_sub(2500));
-        let length = LENGTH + extra.max(saves) + clicks;
+        // Clicks and keys run side by side, starting at one second.
+        let input_at = |n: usize| ms(1000 + 500 * n as u64);
+        let last = self.clicks.len().max(self.presses.len()).saturating_sub(1);
+        let length = (LENGTH + extra.max(saves) + clicks).max(input_at(last) + SETTLE);
 
         let mut steps = Vec::new();
         steps.extend(self.hover.map(|pos| (length - ms(2000), Step::Hover(pos))));
-        let half_seconds = || (0..).map(|n| ms(1000 + 500 * n));
+        let half_seconds = || (0..).map(input_at);
         steps.extend(half_seconds().zip(self.clicks.iter().map(|pos| Step::Click(*pos))));
         steps.extend(half_seconds().zip(self.presses.iter().map(|(name, chord)| Step::Press(name.clone(), *chord))));
         if self.record {
@@ -243,22 +254,33 @@ impl Script {
 }
 
 /// The steps of a run that are still to come.
-pub(super) struct Steps(VecDeque<(Duration, Step)>);
+pub(super) struct Steps {
+    pending: VecDeque<(Duration, Step)>,
+    settled: Duration,
+}
 
 impl Steps {
     pub fn new(script: &Script) -> Self {
-        Self(script.steps().into())
+        Self { pending: script.steps().into(), settled: Duration::ZERO }
     }
 
     /// Take the next step in `lane` if it is due `elapsed` into the run.
     /// One that `can` turns down stays, and is asked about again.
     pub fn due(&mut self, lane: Lane, elapsed: Duration, can: impl Fn(&Step) -> bool) -> Option<Step> {
-        let next = self.0.iter().position(|(_, step)| step.lane() == lane)?;
-        let (at, step) = &self.0[next];
+        let next = self.pending.iter().position(|(_, step)| step.lane() == lane)?;
+        let (at, step) = &self.pending[next];
         if elapsed < *at || !can(step) {
             return None;
         }
-        self.0.remove(next).map(|(_, step)| step)
+        // A slow frame can leave several inputs overdue. Wait for their
+        // delivery, never for a recording that may have no capture frames.
+        if lane == Lane::Window && (elapsed < self.settled || self.pending.iter().any(|(_, s)| s.lane().is_input())) {
+            return None;
+        }
+        if lane.is_input() {
+            self.settled = elapsed + SETTLE;
+        }
+        self.pending.remove(next).map(|(_, step)| step)
     }
 }
 
@@ -398,6 +420,32 @@ mod tests {
                 (4000, Step::Picture),
             ]
         );
+    }
+
+    #[test]
+    fn the_picture_follows_the_last_click_or_press() {
+        for line in ["--idle --press A,B,C,D,E,F,G,H", "--click 1,1/2,2/3,3/4,4/5,5/6,6/7,7/8,8"] {
+            let steps = times(line);
+            assert_eq!(steps[7].0, 4500);
+            assert_eq!(steps[8], (4750, Step::Picture));
+        }
+        let mixed = "--menu-click A --menu-click B --click 1,1/2,2/3,3/4,4/5,5/6,6/7,7/8,8";
+        assert_eq!(times(mixed).last(), Some(&(4750, Step::Picture)));
+        assert_eq!(times(&format!("{mixed} --menu-click C")).last(), Some(&(6000, Step::Picture)));
+    }
+
+    #[test]
+    fn late_input_gets_time_to_render_even_without_capture_frames() {
+        let mut steps = Steps::new(&script("--rec --click 1,2/3,4 --press A --menu-click B"));
+        let mut due = |lane, ms| steps.due(lane, Duration::from_millis(ms), |s| *s != Step::Record);
+        assert_eq!(due(Lane::Recording, 4000), None);
+        for lane in [Lane::Click, Lane::Keys, Lane::Menu] {
+            assert!(due(lane, 4000).is_some());
+        }
+        assert_eq!(due(Lane::Window, 4500), None);
+        assert_eq!(due(Lane::Click, 4500), Some(Step::Click(pos2(3.0, 4.0))));
+        assert_eq!(due(Lane::Window, 4749), None);
+        assert_eq!(due(Lane::Window, 4750), Some(Step::Picture));
     }
 
     #[test]

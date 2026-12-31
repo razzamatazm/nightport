@@ -27,6 +27,7 @@ mod displays;
 mod menu;
 mod microphone;
 mod mixer;
+mod monitor;
 mod overlay;
 mod panel;
 mod saving;
@@ -96,19 +97,6 @@ struct Devices {
     audio: AudioDevices,
 }
 
-/// What the running monitor was opened with. A change in any part restarts
-/// it.
-#[derive(PartialEq)]
-struct MonitorKey {
-    input: String,
-    /// The user's output, while it is connected.
-    chosen_output: Option<String>,
-    /// The system's default output when the monitor plays through that, so
-    /// the monitor moves with it. `None` while a chosen output is in use:
-    /// the default changing is then no reason to interrupt the sound.
-    default_output: Option<String>,
-}
-
 /// The two save folders that Settings can move.
 #[derive(Clone, Copy, PartialEq)]
 enum Folder {
@@ -162,15 +150,13 @@ pub struct App {
     want_running: bool,
 
     audio_shared: Arc<audio::Shared>,
-    monitor: Option<Monitor>,
-    monitor_key: Option<MonitorKey>,
+    monitor: monitor::Monitoring<Monitor>,
     /// Held while live video is on screen, so the display stays on.
     awake: Option<crate::power::Awake>,
     /// Shape the picture had when the current recording began.
     rec_aspect: Option<f32>,
-    /// The chosen folder the current recording could not be written to.
-    rec_instead_of: Option<PathBuf>,
-    monitor_error: Option<String>,
+    /// The name held for this recording and any folder it had to fall back from.
+    rec_destination: Option<(saving::MovieClaim, Option<PathBuf>)>,
     level: f32,
 
     recorder: Arc<Recorder>,
@@ -272,12 +258,10 @@ impl App {
             pip,
             pip_active: None,
             want_running: false,
-            monitor: None,
-            monitor_key: None,
+            monitor: monitor::Monitoring::Off,
             awake: None,
             rec_aspect: None,
-            rec_instead_of: None,
-            monitor_error: None,
+            rec_destination: None,
             level: 0.0,
             recorder,
             mic,
@@ -545,8 +529,7 @@ impl App {
                     if self.main_active.is_some() && capture::microphone_permission() == Permission::Granted {
                         self.main.stop();
                         self.main_active = None;
-                        self.monitor = None;
-                        self.monitor_key = None;
+                        self.monitor = monitor::Monitoring::Off;
                     }
                 }
             }
