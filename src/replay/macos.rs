@@ -3,7 +3,7 @@
 //! frames a recording gets, and one for the sound. Neither writes a file.
 //! Each hands back its output a second at a time, as fragments of a
 //! fragmented MP4, the picture's each beginning on a keyframe, and the
-//! `Ring` here keeps the newest of them. They are two writers because one
+//! `Ring` keeps the newest of them. They are two writers because one
 //! writer will not make fragments from a picture it is handed compressed
 //! and a sound it compresses itself.
 //!
@@ -12,10 +12,9 @@
 //! samples are copied into an ordinary MP4, stopping at the frame that was
 //! on screen at the press.
 
-use std::collections::VecDeque;
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -31,176 +30,12 @@ use objc2_av_foundation::{
 use objc2_core_foundation::CFRetained;
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_foundation::{NSData, NSString, NSURL};
-use parking_lot::Mutex;
 
-use super::{pick, Held, FRAGMENT_SECONDS, SLACK_SECONDS};
+use super::{Kind, FRAGMENT_SECONDS};
 
+type Ring = super::Ring<Vec<u8>>;
+type Clip = super::Clip<Vec<u8>>;
 type Fragment = super::Fragment<Vec<u8>>;
-
-/// Which of the buffer's two writers a fragment came from.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Kind {
-    Picture,
-    Sound,
-}
-
-/// The newest fragments of the replay writers' output.
-pub struct Ring {
-    inner: Mutex<Inner>,
-    /// Set when the writers feeding this ring are gone: nothing more will come.
-    closed: AtomicBool,
-}
-
-/// One writer's output.
-#[derive(Default)]
-struct Lane {
-    /// The part of the file that describes the track. Every clip starts with it.
-    header: Option<Arc<Vec<u8>>>,
-    fragments: VecDeque<Fragment>,
-    /// What to add to the writer's fragment times to get capture clock times.
-    offset: Option<f64>,
-    bytes: usize,
-}
-
-struct Inner {
-    picture: Lane,
-    sound: Lane,
-    /// Seconds a clip may hold at most: the Length setting.
-    keep: f64,
-    /// When the buffer began, on the capture clock.
-    start: f64,
-}
-
-/// What a save writes: fragments in order, and the instant to stop at.
-pub struct Clip {
-    header: Arc<Vec<u8>>,
-    fragments: Vec<Fragment>,
-    /// The sound's header and the fragments of it that overlap the picture's.
-    sound: Option<(Arc<Vec<u8>>, Vec<Fragment>)>,
-    upto: f64,
-}
-
-impl Ring {
-    pub fn new(start: f64, keep: u32) -> Arc<Self> {
-        Arc::new(Self {
-            inner: Mutex::new(Inner { picture: Lane::default(), sound: Lane::default(), keep: f64::from(keep), start }),
-            closed: AtomicBool::new(false),
-        })
-    }
-
-    /// Change how much is kept. Shortening lets go of the oldest at once.
-    pub fn set_keep(&self, keep: u32) {
-        let mut inner = self.inner.lock();
-        inner.keep = f64::from(keep);
-        inner.trim();
-    }
-
-    /// Say when the buffer's first picture was taken, once it is known.
-    pub fn begin(&self, start: f64) {
-        self.inner.lock().start = start;
-    }
-
-    pub fn close(&self) {
-        self.closed.store(true, Ordering::Relaxed);
-    }
-
-    fn set_header(&self, kind: Kind, data: Vec<u8>) {
-        self.inner.lock().lane(kind).header = Some(Arc::new(data));
-    }
-
-    /// Take in a fragment that runs `from..to` on its writer's clock.
-    fn push(&self, kind: Kind, from: f64, to: f64, data: Vec<u8>) {
-        let mut inner = self.inner.lock();
-        // A writer may count from the capture clock or from zero. Its
-        // first fragment begins where the buffer did, which tells the two apart.
-        let start = inner.start;
-        let lane = inner.lane(kind);
-        let offset = *lane.offset.get_or_insert(if (from - start).abs() < 5.0 { 0.0 } else { start - from });
-        lane.bytes += data.len();
-        lane.fragments.push_back(Fragment { from: from + offset, to: to + offset, data: Arc::new(data) });
-        inner.trim();
-    }
-
-    /// Where the newest whole fragment of picture ends, on the capture clock.
-    #[cfg(test)]
-    fn newest(&self) -> Option<f64> {
-        self.inner.lock().picture.fragments.back().map(|f| f.to)
-    }
-
-    /// True once the fragments in progress at `upto` have arrived: the
-    /// picture's, and the sound's when the buffer carries sound.
-    fn holds(&self, upto: f64) -> bool {
-        let inner = self.inner.lock();
-        let reaches = |lane: &Lane| lane.fragments.back().is_some_and(|f| f.to >= upto);
-        reaches(&inner.picture) && (inner.sound.header.is_none() || reaches(&inner.sound))
-    }
-
-    /// When the oldest picture that could be saved was taken.
-    pub fn oldest(&self) -> f64 {
-        let inner = self.inner.lock();
-        inner.picture.fragments.front().map_or(inner.start, |f| f.from)
-    }
-
-    /// What is held, for the stats overlay and the memory figure. The
-    /// seconds are what a save could give, so never more than the length kept.
-    pub fn held(&self) -> Held {
-        let inner = self.inner.lock();
-        let seconds = match (inner.picture.fragments.front(), inner.picture.fragments.back()) {
-            (Some(first), Some(last)) => (last.to - first.from).min(inner.keep),
-            _ => 0.0,
-        };
-        let bytes = |lane: &Lane| lane.bytes + lane.header.as_ref().map_or(0, |h| h.len());
-        Held { seconds, bytes: bytes(&inner.picture) + bytes(&inner.sound) }
-    }
-
-    /// The fragments for a clip of at most `last` seconds ending at `upto`.
-    fn clip(&self, upto: f64, last: f64) -> Option<Clip> {
-        let inner = self.inner.lock();
-        let header = inner.picture.header.clone()?;
-        let fragments: Vec<Fragment> = pick(&inner.picture.fragments, upto, last.min(inner.keep)).cloned().collect();
-        let begins = fragments.first()?.from;
-        // The sound's fragments are cut where its writer chose, not where the picture's are.
-        let sound = inner.sound.header.clone().and_then(|header| {
-            let overlapping = inner.sound.fragments.iter().filter(|f| f.to > begins && f.from <= upto);
-            let fragments: Vec<Fragment> = overlapping.cloned().collect();
-            (!fragments.is_empty()).then_some((header, fragments))
-        });
-        Some(Clip { header, fragments, sound, upto })
-    }
-}
-
-impl Inner {
-    fn lane(&mut self, kind: Kind) -> &mut Lane {
-        match kind {
-            Kind::Picture => &mut self.picture,
-            Kind::Sound => &mut self.sound,
-        }
-    }
-
-    fn trim(&mut self) {
-        let Some(newest) = self.picture.fragments.back().map(|f| f.to) else {
-            return;
-        };
-        let horizon = newest - self.keep - SLACK_SECONDS;
-        self.picture.drop_while(|f| f.to <= horizon);
-        // Sound is no use without the picture it goes with.
-        let Some(oldest) = self.picture.fragments.front().map(|f| f.from) else {
-            return;
-        };
-        self.sound.drop_while(|f| f.to <= oldest);
-    }
-}
-
-impl Lane {
-    /// Let go of the oldest fragments for as long as `gone` says so.
-    fn drop_while(&mut self, gone: impl Fn(&Fragment) -> bool) {
-        while self.fragments.front().is_some_and(&gone) {
-            if let Some(fragment) = self.fragments.pop_front() {
-                self.bytes -= fragment.data.len();
-            }
-        }
-    }
-}
 
 /// The boxes of an MP4 laid end to end in `data`: each one's four-letter
 /// type and its contents.
@@ -651,127 +486,6 @@ fn copy_samples(from: &Path, sound: Option<&Path>, to: &Path, clip: &Clip, frame
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A ring fed one-second fragments of `bytes` each, `seconds` of them, from 100.0.
-    fn filled(keep: u32, seconds: usize, bytes: usize) -> Arc<Ring> {
-        let ring = Ring::new(100.0, keep);
-        ring.set_header(Kind::Picture, vec![0; 10]);
-        for i in 0..seconds {
-            ring.push(Kind::Picture, 100.0 + i as f64, 101.0 + i as f64, vec![0; bytes]);
-        }
-        ring
-    }
-
-    fn span(clip: &Clip) -> (f64, f64) {
-        (clip.fragments[0].from, clip.fragments[clip.fragments.len() - 1].to)
-    }
-
-    #[test]
-    fn the_ring_stops_growing_once_it_is_full() {
-        let ring = filled(60, 50, 1000);
-        assert_eq!(ring.held(), Held { seconds: 50.0, bytes: 50_010 });
-        // Past its length it holds that length and the slack, however long it runs.
-        let full = filled(60, 70, 1000).held();
-        assert_eq!(full.seconds, 60.0);
-        assert_eq!(filled(60, 600, 1000).held(), full);
-        assert!(full.bytes <= (60 + SLACK_SECONDS.ceil() as usize) * 1000 + 10, "{full:?}");
-    }
-
-    #[test]
-    fn a_clip_ends_at_the_press_and_starts_on_a_keyframe_inside_the_length() {
-        // Three minutes in, pressed 0.4 s into the fragment in progress.
-        let ring = filled(60, 180, 1);
-        let upto = 280.4;
-        // That fragment has not arrived: the clip waits for it. Once it has:
-        ring.push(Kind::Picture, 280.0, 281.0, vec![0; 1]);
-        for (last, from) in [(15.0, 266.0), (30.0, 251.0), (60.0, 221.0)] {
-            let clip = ring.clip(upto, last).expect("a clip");
-            assert_eq!(span(&clip), (from, 281.0), "last {last}");
-            // Shorter than asked by less than a fragment, never longer.
-            let length = upto - from;
-            assert!(length <= last && length > last - FRAGMENT_SECONDS as f64, "last {last}: {length}");
-        }
-        // Asking for more than the buffer keeps gives the buffer's length.
-        assert_eq!(span(&ring.clip(upto, 120.0).expect("a clip")), (221.0, 281.0));
-        // A later fragment that slipped in before the clip was cut is left out.
-        ring.push(Kind::Picture, 281.0, 282.0, vec![0; 1]);
-        assert_eq!(span(&ring.clip(upto, 15.0).expect("a clip")), (266.0, 281.0));
-    }
-
-    #[test]
-    fn a_short_buffer_gives_what_it_has() {
-        let ring = filled(60, 8, 1);
-        assert_eq!(span(&ring.clip(107.9, 15.0).expect("a clip")), (100.0, 108.0));
-        assert_eq!(span(&ring.clip(107.9, 60.0).expect("a clip")), (100.0, 108.0));
-        assert_eq!(ring.oldest(), 100.0);
-        // Nothing can be cut before the writer has said what the tracks are.
-        assert!(Ring::new(100.0, 60).clip(100.5, 15.0).is_none());
-    }
-
-    #[test]
-    fn shortening_the_length_lets_go_of_the_oldest() {
-        let ring = filled(120, 130, 1000);
-        assert_eq!(ring.held().seconds, 120.0);
-        ring.set_keep(15);
-        assert_eq!(ring.held().seconds, 15.0);
-        assert!(ring.held().bytes <= 18_010);
-        // Lengthening keeps what is there and grows from it.
-        ring.set_keep(60);
-        assert_eq!(span(&ring.clip(230.0, 60.0).expect("a clip")).1, 230.0);
-    }
-
-    #[test]
-    fn fragment_times_counted_from_zero_are_moved_to_the_capture_clock() {
-        let ring = Ring::new(5000.25, 60);
-        ring.set_header(Kind::Picture, vec![0; 10]);
-        ring.push(Kind::Picture, 0.0, 1.0, vec![0; 1]);
-        ring.push(Kind::Picture, 1.0, 2.0, vec![0; 1]);
-        assert_eq!(ring.oldest(), 5000.25);
-        assert_eq!(ring.newest(), Some(5002.25));
-    }
-
-    #[test]
-    fn a_clip_takes_the_sound_that_overlaps_its_picture() {
-        // The sound comes in fragments of its own, a second each like the
-        // picture's but cut 0.3 s later, and arriving a little behind.
-        let ring = filled(15, 40, 1000);
-        ring.set_header(Kind::Sound, vec![0; 5]);
-        for i in 0..39 {
-            ring.push(Kind::Sound, 100.3 + i as f64, 101.3 + i as f64, vec![0; 100]);
-        }
-        // The picture in 125.0..140.0; the sound from the fragment that holds 125.0
-        // through the last one that has arrived.
-        let clip = ring.clip(139.9, 15.0).expect("a clip");
-        assert_eq!(span(&clip), (125.0, 140.0));
-        let (_, sound) = clip.sound.as_ref().expect("sound");
-        assert_eq!((sound[0].from, sound[sound.len() - 1].to), (124.3, 139.3));
-        // A shorter clip takes less of both.
-        let clip = ring.clip(130.5, 5.0).expect("a clip");
-        let (_, sound) = clip.sound.as_ref().expect("sound");
-        assert_eq!((span(&clip), sound[0].from, sound[sound.len() - 1].to), ((126.0, 131.0), 125.3, 131.3));
-        // Sound older than any picture a clip could show is let go with it,
-        // and both count towards what is held.
-        let held = ring.held();
-        assert_eq!(held.seconds, 15.0);
-        let pictures = 18;
-        assert_eq!(held.bytes, pictures * 1000 + 10 + pictures * 100 + 5);
-        // A buffer with no sound gives a clip with none.
-        assert!(filled(15, 40, 1).clip(139.9, 15.0).expect("a clip").sound.is_none());
-    }
-
-    #[test]
-    fn a_save_waits_for_the_sound_as_well_as_the_picture() {
-        let ring = filled(15, 10, 1);
-        assert!(ring.holds(109.5));
-        assert!(!ring.holds(110.5));
-        // With sound, the fragment of each that holds the press must be in.
-        ring.set_header(Kind::Sound, vec![0; 5]);
-        assert!(!ring.holds(109.5));
-        ring.push(Kind::Sound, 100.3, 109.3, vec![0; 1]);
-        assert!(!ring.holds(109.5));
-        ring.push(Kind::Sound, 109.3, 110.3, vec![0; 1]);
-        assert!(ring.holds(109.5));
-    }
 
     /// A box: its size, its type, its contents.
     fn boxed(kind: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {

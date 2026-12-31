@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
-use super::{Held, Payload, FRAGMENT_SECONDS};
+use super::{Held, Kind, Payload, FRAGMENT_SECONDS};
 use crate::capture::{Ticks, AUDIO_RATE};
 use crate::record::{units_of_parameters, Coded, Format, Item, Mp4, Time, PACKET, PRIMING};
 
@@ -67,7 +67,7 @@ impl Tape {
                 let mut group = self.group.lock();
                 if frame.key {
                     self.close_group(&mut group, Some(frame.time));
-                    self.ring.set_header(units_of_parameters(&frame.data, self.format.hevc));
+                    self.ring.set_header(Kind::Picture, units_of_parameters(&frame.data, self.format.hevc));
                 } else if group.is_empty() {
                     // Nothing can be made of a frame with no keyframe before it.
                     return;
@@ -98,7 +98,7 @@ impl Tape {
         let to = next.unwrap_or(last.time.plus(Ticks((self.format.frame * 1e7) as i64)));
         let at = |time: Ticks| self.start.plus(time).seconds();
         let (from, to) = (at(first.time), at(to));
-        self.ring.push(from, to, Group(std::mem::take(group)));
+        self.ring.push(Kind::Picture, from, to, Group(std::mem::take(group)));
     }
 
     /// Nothing more will come.
@@ -147,7 +147,7 @@ pub fn save(tape: &Tape, upto: f64, last: f64, frame: f64, path: &Path) -> Resul
     let closed = || ring.closed.load(Ordering::Relaxed);
     // The group holding the press closes at the next keyframe.
     let deadline = Instant::now() + Duration::from_millis(1000 * FRAGMENT_SECONDS as u64 + 2000);
-    while ring.newest().is_none_or(|newest| newest < upto) && !closed() && Instant::now() < deadline {
+    while !ring.holds(upto) && !closed() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
     let clip = ring.clip(upto, last).ok_or("nothing was buffered")?;
