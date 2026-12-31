@@ -297,7 +297,7 @@ impl App {
                     count(&self.recorder.replay_skipped),
                     held.seconds,
                     held.bytes as f64 / 1e6,
-                    if self.replay_has_mic { "mixed in" } else { "not mixed in" }
+                    if self.mic.in_replay() { "mixed in" } else { "not mixed in" }
                 );
                 // Windows runs the buffer on an encoder of its own, which stands back for a recording.
                 #[cfg(windows)]
@@ -306,7 +306,7 @@ impl App {
             if has("--mic-meter") {
                 say!(
                     "microphone {} at the end; loudest peak {:.4} ({:.0}% of the meter)",
-                    if self.mic.is_some() { "open" } else { "closed" },
+                    if self.mic.stream().is_some() { "open" } else { "closed" },
                     self.test_mic_peak,
                     crate::audio::meter_position(self.test_mic_peak) * 100.0
                 );

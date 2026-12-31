@@ -316,10 +316,10 @@ where a clip's sound goes against its picture.
     src/inset/       the webcam inset as drawn into recordings
     src/app/         the UI: mod.rs (window, frame loop, hotkeys), choice.rs (which device,
                      mode and sound should run), session.rs (keeps the engines in step with
-                     that), saving.rs (screenshots, recordings), overlay.rs (bars, inset,
-                     stats), tip.rs (tooltips), mixer.rs, settings_panel.rs, shortcuts_panel.rs,
-                     menu/ (the menu bar), displays/ (the
-                     fullscreen display), test_hook.rs
+                     that), microphone.rs (who has the microphone), saving.rs
+                     (screenshots, recordings), overlay.rs (bars, inset, stats), tip.rs
+                     (tooltips), mixer.rs, settings_panel.rs, shortcuts_panel.rs, menu/ (the
+                     menu bar), displays/ (the fullscreen display), test_hook.rs
     src/power/       keeps the display awake while live
     src/folder/      the system folder chooser
     src/updates/     the check for a newer version

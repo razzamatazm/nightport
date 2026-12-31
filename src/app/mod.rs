@@ -18,11 +18,13 @@ use crate::settings::{self, Aspect, InsetShape, LevelsMode, Settings};
 use crate::shortcuts::{self, Action, AppState, Available, Chord};
 use crate::updates::{self, Updater};
 use crate::video::{self, Effect, Gpu, Inset, Levels, Look, Source};
+use microphone::Microphone;
 use tip::Tip;
 
 mod choice;
 mod displays;
 mod menu;
+mod microphone;
 mod mixer;
 mod overlay;
 mod saving;
@@ -168,16 +170,7 @@ pub struct App {
     level: f32,
 
     recorder: Arc<Recorder>,
-    /// The microphone, open while a recording mixes it in or the settings
-    /// panel shows its level.
-    mic: Option<audio::Mic>,
-    /// The device `mic` was opened for, or the last one that failed to open.
-    mic_for: Option<String>,
-    mic_error: Option<String>,
-    /// True while the current recording is the one holding `mic` open.
-    rec_has_mic: bool,
-    /// True while the replay buffer is the one holding `mic` open.
-    replay_has_mic: bool,
+    mic: Microphone,
     /// What the recorder was last told about the replay buffer.
     replay_set: Option<record::ReplayOptions>,
     /// Options the buffer is about to be given, and since when they have
@@ -287,6 +280,9 @@ impl App {
         // Have the list ready for the first frame.
         let devices = Devices { video: capture::video_devices(), audio: audio::devices() };
 
+        let mic_gain = Arc::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits()));
+        let mic = Microphone::new(microphone::Engines { recorder: recorder.clone(), gain: mic_gain.clone() });
+
         let (events_tx, events_rx) = channel();
         let mut app = Self {
             main_src: Source::new(gpu.clone()),
@@ -312,17 +308,13 @@ impl App {
             monitor_error: None,
             level: 0.0,
             recorder,
-            mic: None,
-            mic_for: None,
-            mic_error: None,
-            rec_has_mic: false,
-            replay_has_mic: false,
+            mic,
             replay_set: None,
             replay_next: None,
             mic_level: 0.0,
             mic_access: std::cell::Cell::new((capture::microphone_permission(), Instant::now())),
             mic_asked: false,
-            mic_gain: Arc::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits())),
+            mic_gain,
             events_tx,
             events_rx,
             toast: None,
@@ -648,11 +640,11 @@ impl App {
 
         let peak = self.audio_shared.take_peak();
         self.level = peak.max(self.level * 0.85);
-        match &self.mic {
+        match self.mic.stream() {
             Some(mic) => self.mic_level = mic.take_peak().max(self.mic_level * 0.85),
             None => self.mic_level = 0.0,
         }
-        if (self.settings_open || self.mixer_open) && self.mic.is_some() {
+        if (self.settings_open || self.mixer_open) && self.mic.stream().is_some() {
             // Keeps the meter moving on the idle screen, where nothing else repaints.
             ctx.request_repaint_after(Duration::from_millis(33));
         }
