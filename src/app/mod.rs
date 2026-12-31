@@ -10,7 +10,7 @@ use egui::{vec2, Align2, Color32, CornerRadius, FontId, Key, Rect, RichText, Sen
 use egui_phosphor::regular as icon;
 use parking_lot::Mutex;
 
-use crate::audio::{self, AudioDevice, AudioDevices, Monitor};
+use crate::audio::{self, AudioDevices, Monitor};
 use crate::capture::{self, Capture, CaptureState, ColorMatrix, Permission, StartRequest, VideoDevice};
 use crate::inset::InsetSpec;
 use crate::record::{self, Recorder};
@@ -20,6 +20,7 @@ use crate::updates::{self, Updater};
 use crate::video::{self, Effect, Gpu, Inset, Levels, Look, Source};
 use tip::Tip;
 
+mod choice;
 mod displays;
 mod menu;
 mod mixer;
@@ -43,15 +44,8 @@ const BORDER: Color32 = Color32::from_rgb(0x26, 0x26, 0x2b);
 const CORAL: Color32 = Color32::from_rgb(0xf8, 0x64, 0x61);
 const TEAL: Color32 = Color32::from_rgb(0x27, 0xd4, 0xb3);
 
-const VIRTUAL_HINTS: [&str; 8] = ["camo", "virtual", "obs", "snap camera", "ndi", "manycam", "xsplit", "desk view"];
-
 /// How far the inset can zoom into the camera's picture.
 const MAX_INSET_ZOOM: f32 = 6.0;
-
-fn is_virtual(name: &str) -> bool {
-    let n = name.to_lowercase();
-    VIRTUAL_HINTS.iter().any(|h| n.contains(h))
-}
 
 /// Levels to decode a frame with. Frames straight off the wire carry colour
 /// tags and are read as delivered. Untagged frames came through the system
@@ -370,7 +364,7 @@ impl App {
         app.updater = Updater::start(&app.settings, wake);
         // Start straight away when a capture card, or the device the user
         // chose, is waiting and access was granted before.
-        if app.settings.auto_start && app.camera_permission() == Permission::Granted && app.main_device().is_some() {
+        if app.settings.auto_start && app.camera_permission() == Permission::Granted && app.choice().picture.is_some() {
             app.want_running = true;
             app.ask_for_audio();
         }

@@ -34,7 +34,7 @@ impl App {
                 capture::MICROPHONE_SETTINGS
             )),
             Permission::NotDetermined => Some("Waiting for microphone access.".to_string()),
-            Permission::Granted if self.mic_id().is_none() => Some("The webcam has no microphone.".to_string()),
+            Permission::Granted if self.choice().mic.is_none() => Some("The webcam has no microphone.".to_string()),
             Permission::Granted => self.mic_error.clone(),
         }
     }
@@ -43,7 +43,7 @@ impl App {
         let problem = self.mic_problem();
         let recording = self.recorder.elapsed().is_some();
         let left_out = recording && !self.rec_has_mic && !self.replay_has_mic;
-        let webcam = self.webcam_mic().map(|d| d.name.clone());
+        let webcam = self.choice().webcam_mic.map(|d| d.name.clone());
         let inputs = self.devices.audio.inputs.clone();
         // The game's meter shows what the speakers get.
         let heard = if self.settings.audio_on { self.level * self.settings.volume } else { 0.0 };
