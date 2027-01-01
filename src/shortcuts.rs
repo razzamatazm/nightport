@@ -13,7 +13,7 @@ const MAC: bool = cfg!(target_os = "macos");
 
 /// Commands shared by the timeline buttons and review shortcuts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Command {
+pub enum ReviewCommand {
     Back,
     Forward,
     StepBack,
@@ -35,7 +35,7 @@ pub enum Action {
     Pause,
     Screenshot,
     Rewind,
-    Review(Command),
+    Review(ReviewCommand),
     LiveView,
     /// Save this many of the last seconds, or all the replay buffer holds.
     SaveReplay(Option<u32>),
@@ -117,15 +117,15 @@ pub static ALL: [Spec; 34] = [
     spec(Action::Mute, "mute", "Mute or unmute", Group::Sound, "A"),
     spec(Action::VolumeUp, "volume-up", "Volume up", Group::Sound, "Up"),
     spec(Action::VolumeDown, "volume-down", "Volume down", Group::Sound, "Down"),
-    spec(Action::Review(Command::Back), "back", "Back 10 seconds", Group::Review, "Left J"),
-    spec(Action::Review(Command::Forward), "forward", "Forward 10 seconds", Group::Review, "Right"),
-    spec(Action::Review(Command::StepBack), "step-back", "Back one frame", Group::Review, "Comma"),
-    spec(Action::Review(Command::StepForward), "step-forward", "Forward one frame", Group::Review, "Period"),
-    spec(Action::Review(Command::TogglePlay), "play", "Play or pause", Group::Review, "Space"),
-    spec(Action::Review(Command::MarkIn), "mark-in", "Mark In", Group::Review, "I"),
-    spec(Action::Review(Command::MarkOut), "mark-out", "Mark Out", Group::Review, "O"),
-    spec(Action::Review(Command::Clear), "clear", "Clear marks", Group::Review, "X"),
-    spec(Action::Review(Command::Preview), "preview", "Preview selection", Group::Review, "V"),
+    spec(Action::Review(ReviewCommand::Back), "back", "Back 10 seconds", Group::Review, "Left J"),
+    spec(Action::Review(ReviewCommand::Forward), "forward", "Forward 10 seconds", Group::Review, "Right"),
+    spec(Action::Review(ReviewCommand::StepBack), "step-back", "Back one frame", Group::Review, "Comma"),
+    spec(Action::Review(ReviewCommand::StepForward), "step-forward", "Forward one frame", Group::Review, "Period"),
+    spec(Action::Review(ReviewCommand::TogglePlay), "play", "Play or pause", Group::Review, "Space"),
+    spec(Action::Review(ReviewCommand::MarkIn), "mark-in", "Mark In", Group::Review, "I"),
+    spec(Action::Review(ReviewCommand::MarkOut), "mark-out", "Mark Out", Group::Review, "O"),
+    spec(Action::Review(ReviewCommand::Clear), "clear", "Clear marks", Group::Review, "X"),
+    spec(Action::Review(ReviewCommand::Preview), "preview", "Preview selection", Group::Review, "V"),
     spec(Action::LiveView, "live-view", "Show or hide live view", Group::Review, "L"),
 ];
 
@@ -306,7 +306,9 @@ impl Action {
             self,
             Action::VolumeUp
                 | Action::VolumeDown
-                | Action::Review(Command::Back | Command::Forward | Command::StepBack | Command::StepForward)
+                | Action::Review(
+                    ReviewCommand::Back | ReviewCommand::Forward | ReviewCommand::StepBack | ReviewCommand::StepForward
+                )
         )
     }
 
@@ -747,7 +749,7 @@ mod tests {
     #[test]
     fn review_defaults_only_take_over_during_review() {
         use Action::{Mixer, Record, Review, Rewind, Settings, Stats};
-        use Command::*;
+        use ReviewCommand::*;
         let s = Shortcuts::default();
         for (key, live, review) in [
             ("Left", Rewind, Review(Back)),
@@ -772,12 +774,12 @@ mod tests {
     fn moving_a_shared_key_reports_both_conflicts_and_honours_the_new_owner() {
         use Action::{Record, Review, Rewind};
         let mut s = Shortcuts::default();
-        let back = Review(Command::Back);
+        let back = Review(ReviewCommand::Back);
         assert_eq!(s.assign(Record, Some(chord("R")), chord("J")), [Rewind, back]);
         assert_eq!(s.chords(Rewind), [chord("Left")]);
         assert_eq!(s.chords(back), [chord("Left")]);
         assert_eq!(s.action(chord("J"), true), Some(Record));
-        assert_eq!(s.action(chord("Space"), true), Some(Review(Command::TogglePlay)));
+        assert_eq!(s.action(chord("Space"), true), Some(Review(ReviewCommand::TogglePlay)));
         s.remove(Record, chord("J"));
         assert_eq!(s.action(chord("J"), false), Some(Rewind));
         assert_eq!(s.action(chord("J"), true), Some(back));
@@ -803,15 +805,15 @@ mod tests {
     fn rewind_and_review_bindings_move_independently_and_survive_reload() {
         use Action::{Review, Rewind};
         let mut s = Shortcuts::default();
-        let clear = Review(Command::Clear);
+        let clear = Review(ReviewCommand::Clear);
         assert_eq!(s.assign(Rewind, Some(chord("Left")), chord("X")), [clear]);
         assert_eq!(s.assign(clear, None, chord("Shift+J")), []);
         let s: Shortcuts = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(s.chords(Rewind), [chord("X"), chord("J")]);
         assert_eq!(s.action(chord("X"), false), Some(Rewind));
         assert_eq!(s.action(chord("Left"), false), None);
-        assert_eq!(s.action(chord("Left"), true), Some(Review(Command::Back)));
-        assert_eq!(s.action(chord("J"), true), Some(Review(Command::Back)));
+        assert_eq!(s.action(chord("Left"), true), Some(Review(ReviewCommand::Back)));
+        assert_eq!(s.action(chord("J"), true), Some(Review(ReviewCommand::Back)));
         assert_eq!(s.action(chord("Shift+J"), true), Some(clear));
         assert_eq!(s.action(chord("Shift+J"), false), Some(Rewind));
     }

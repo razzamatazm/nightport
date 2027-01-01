@@ -67,25 +67,17 @@ impl Drop for MovieClaim {
 }
 
 #[cfg(windows)]
-const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
-
-#[cfg(windows)]
 fn hide_marker(marker: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
+    use windows::core::HSTRING;
+    use windows::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN};
 
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn SetFileAttributesW(path: *const u16, attributes: u32) -> i32;
-    }
-    let path: Vec<_> = marker.as_os_str().encode_wide().chain([0]).collect();
-    // SAFETY: path is a live, nul-terminated UTF-16 string for the duration of the call.
-    if unsafe { SetFileAttributesW(path.as_ptr(), FILE_ATTRIBUTE_HIDDEN) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    // SAFETY: the path is a live, nul-terminated UTF-16 string for the duration of the call.
+    unsafe { SetFileAttributesW(&HSTRING::from(marker.as_os_str()), FILE_ATTRIBUTE_HIDDEN) }.map_err(io::Error::from)
 }
 
-fn abandoned(marker: PathBuf) -> Option<MovieClaim> {
+/// Take over the marker of a save that died, if that is what this is.
+/// Dropping the claim removes it, as it would for a save that finished.
+fn claim_abandoned(marker: PathBuf) -> Option<MovieClaim> {
     let path = marker.join(OWNER);
     // An empty marker could belong to an older Nightport or a save just starting.
     let meta = path.symlink_metadata().ok()?;
@@ -97,10 +89,10 @@ fn abandoned(marker: PathBuf) -> Option<MovieClaim> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
         // Allow unlink, but never hold a second handle across another
         // owner's removal and reuse of the same name.
-        const FILE_SHARE_DELETE: u32 = 4;
-        options.share_mode(FILE_SHARE_DELETE);
+        options.share_mode(FILE_SHARE_DELETE.0);
     }
     lock_abandoned(marker, options.open(path).ok()?)
 }
@@ -126,28 +118,29 @@ fn lock_abandoned(marker: PathBuf, mut owner: File) -> Option<MovieClaim> {
     Some(MovieClaim { marker, owner: Some(owner) })
 }
 
-fn remove_abandoned(dir: &Path) {
+fn remove_abandoned_markers(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let name = entry.file_name();
         if name.to_str().is_some_and(|s| s.starts_with(".Nightport ") && s.ends_with(".mp4.lock"))
             && entry.file_type().is_ok_and(|t| t.is_dir())
         {
-            drop(abandoned(entry.path()));
+            let released = claim_abandoned(entry.path());
+            drop(released);
         }
     }
 }
 
 fn sweep_once(dir: &Path) {
-    static USED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
-    let mut used = USED.lock();
-    if used.iter().any(|path| path == dir) {
+    static SWEPT: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    let mut swept = SWEPT.lock();
+    if swept.iter().any(|path| path == dir) {
         return;
     }
     // A large recordings folder must never hold up the recorder.
     let folder = dir.to_owned();
-    if std::thread::Builder::new().spawn(move || remove_abandoned(&folder)).is_ok() {
-        used.push(dir.to_owned());
+    if std::thread::Builder::new().spawn(move || remove_abandoned_markers(&folder)).is_ok() {
+        swept.push(dir.to_owned());
     }
 }
 
@@ -163,6 +156,15 @@ pub(super) fn movie(dir: &Path, stem: &str) -> io::Result<(PathBuf, MovieClaim)>
     })?;
     sweep_once(dir);
     Ok(output)
+}
+
+/// A movie's name, held for one save.
+pub(super) struct Reserved {
+    pub path: PathBuf,
+    pub claim: MovieClaim,
+    /// The folder the user chose, when it could not be used and the movie
+    /// goes to the default one.
+    pub instead_of: Option<PathBuf>,
 }
 
 pub(super) enum MovieKind {
@@ -270,10 +272,10 @@ impl App {
         }
     }
 
-    pub(super) fn reserve_movie(&mut self, kind: MovieKind) -> Option<(PathBuf, MovieClaim, settings::SaveDir)> {
+    pub(super) fn reserve_movie(&mut self, kind: MovieKind) -> Option<Reserved> {
         let dir = settings::movies_dir(self.settings.recordings_dir.as_deref());
         match kind.reserve(&dir.path) {
-            Ok((path, claim)) => Some((path, claim, dir)),
+            Ok((path, claim)) => Some(Reserved { path, claim, instead_of: dir.unavailable }),
             Err(notice) => {
                 self.notify(notice, None, true);
                 None
@@ -287,16 +289,16 @@ impl App {
         } else if self.recorder.busy() {
             self.notify("Still saving the last recording", None, false);
         } else if self.main_src.size().is_some() {
-            let Some((path, claim, dir)) = self.reserve_movie(MovieKind::Recording) else { return };
+            let Some(Reserved { path, claim, instead_of }) = self.reserve_movie(MovieKind::Recording) else { return };
             let mut notices = Vec::new();
-            if let Some(lost) = &dir.unavailable {
+            if let (Some(lost), Some(dir)) = (&instead_of, path.parent()) {
                 notices.push(format!(
                     "{} is not available. Recording to {}.",
                     settings::display_path(lost),
-                    settings::display_path(&dir.path)
+                    settings::display_path(dir)
                 ));
             }
-            self.rec_destination = Some((claim, dir.unavailable));
+            self.rec_destination = Some((claim, instead_of));
             let req = self.main_active.as_ref();
             let with_audio = req.is_some_and(|r| r.audio_device_id.is_some())
                 && capture::microphone_permission() == Permission::Granted;
@@ -347,8 +349,7 @@ impl App {
         }
         // A tail longer than the buffer gives the whole buffer, and the notification says so.
         let asked = last.unwrap_or(self.settings.replay_length());
-        let Some((path, claim, dir)) = self.reserve_movie(MovieKind::Replay) else { return };
-        let instead_of = dir.unavailable;
+        let Some(Reserved { path, claim, instead_of }) = self.reserve_movie(MovieKind::Replay) else { return };
         let (tx, ctx) = (self.events_tx.clone(), ctx.clone());
         let started = self.recorder.save_replay(last, path, move |result| {
             drop(claim);
@@ -474,9 +475,9 @@ mod tests {
     #[test]
     fn first_save_clears_a_crashed_save_marker_but_keeps_the_movie_and_live_claims() {
         const STEM: &str = "Nightport Clip 2026-01-01 at 12.00.00";
-        if std::env::var_os("NIGHTPORT_TEST_SAVE_CHILD").is_some() {
+        if settings::in_test_child() {
             let dir = settings::data_dir().unwrap();
-            remove_abandoned(&dir);
+            remove_abandoned_markers(&dir);
             let (path, claim) = movie(&dir, STEM).unwrap();
             assert_eq!(path, dir.join(format!("{STEM} (2).mp4")));
             fs::write(path, b"partial movie").unwrap();
@@ -488,13 +489,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path();
         let live = MovieClaim::new(dir.join(format!(".{STEM}.mp4.lock"))).unwrap();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", std::thread::current().name().unwrap(), "--test-threads=4"])
-            .env("NIGHTPORT_TEST_SAVE_CHILD", "1")
-            .env("NIGHTPORT_DATA_DIR", dir)
-            .status()
-            .unwrap();
-        assert!(status.success());
+        settings::rerun_test_in_child(dir, None);
         let stale = dir.join(format!(".{STEM} (2).mp4.lock"));
         assert!(stale.is_dir());
         let (_, _claim) = movie(dir, "Nightport Replay 2026-01-01 at 12.00.00").unwrap();
@@ -513,22 +508,22 @@ mod tests {
         let dir = root.path();
         let marker = dir.join(".Nightport 2026-01-01 at 12.00.00.mp4.lock");
         fs::create_dir(&marker).unwrap();
-        remove_abandoned(dir);
+        remove_abandoned_markers(dir);
         assert!(marker.is_dir());
         let path = marker.join(OWNER);
         let mut file = File::create_new(&path).unwrap();
-        remove_abandoned(dir);
+        remove_abandoned_markers(dir);
         assert!(path.is_file());
         file.lock().unwrap();
         file.write_all(SIGNATURE).unwrap();
-        remove_abandoned(dir);
+        remove_abandoned_markers(dir);
         assert!(path.is_file());
         drop(file);
         let other = dir.join(".other.mp4.lock");
         fs::create_dir(&other).unwrap();
         fs::write(other.join(OWNER), SIGNATURE).unwrap();
         fs::write(&path, [0; SIGNATURE.len()]).unwrap();
-        remove_abandoned(dir);
+        remove_abandoned_markers(dir);
         assert!(other.join(OWNER).is_file());
         assert!(path.is_file());
     }
@@ -550,9 +545,10 @@ mod tests {
     #[test]
     fn a_save_marker_is_hidden_in_explorer() {
         use std::os::windows::fs::MetadataExt;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
         let root = tempfile::tempdir().unwrap();
         let (_, claim) = movie(root.path(), "Nightport 2026-01-01 at 12.00.00").unwrap();
-        assert_ne!(claim.marker.metadata().unwrap().file_attributes() & FILE_ATTRIBUTE_HIDDEN, 0);
+        assert_ne!(claim.marker.metadata().unwrap().file_attributes() & FILE_ATTRIBUTE_HIDDEN.0, 0);
     }
 
     #[test]

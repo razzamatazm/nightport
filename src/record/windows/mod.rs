@@ -10,12 +10,13 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use parking_lot::Mutex;
 
+use super::shown::{ShownTape, TapeNews};
 use super::*;
 use crate::capture::{AudioBlock, ColorMatrix, Frame, SampleTap, Ticks, AUDIO_CHANNELS, AUDIO_RATE};
 use crate::inset::{self, Canvas, InsetFeed, InsetSpec, Want};
@@ -334,6 +335,12 @@ pub struct Recorder {
     /// Buffers for prepared frames. Only the capture's thread takes this.
     pictures: Mutex<picture::Pool>,
     pub(super) replay: Mutex<Replay>,
+    /// The running buffer's tape again, for the UI. The capture's thread
+    /// only sends news of it and never takes `replay_tape`, so it cannot
+    /// wait there on the UI. Neither holds the tape: the UI stops asking
+    /// when replay is turned off, and the footage must go all the same.
+    replay_news: Sender<TapeNews<Tape>>,
+    replay_tape: Mutex<ShownTape<Tape>>,
     /// The same counts for the replay buffer.
     pub replay_frames: AtomicU32,
     pub replay_skipped: AtomicU32,
@@ -355,8 +362,11 @@ impl Recorder {
         });
     }
 
+    /// Take the replay buffer down. Every buffer that leaves `replay`
+    /// comes through here.
     fn close_later(&self, buffer: Option<Buffer>) {
         if let Some(buffer) = buffer {
+            let _ = self.replay_news.send(TapeNews::closed(&buffer.tape));
             self.later(move || {
                 buffer.stream.close();
                 buffer.tape.close();
@@ -365,6 +375,7 @@ impl Recorder {
     }
 
     pub fn new() -> Arc<Self> {
+        let (replay_news, replay_tape) = ShownTape::new();
         let recorder = Arc::new(Self {
             written: AtomicU32::new(0),
             skipped: AtomicU32::new(0),
@@ -381,6 +392,8 @@ impl Recorder {
             heard: Mutex::new(0.0),
             pictures: Mutex::default(),
             replay: Mutex::default(),
+            replay_news,
+            replay_tape: Mutex::new(replay_tape),
             replay_frames: AtomicU32::new(0),
             replay_skipped: AtomicU32::new(0),
             replay_yielded: AtomicU32::new(0),
@@ -437,7 +450,9 @@ impl Recorder {
 
     /// How much the replay buffer holds, while it runs.
     pub fn replay_held(&self) -> Option<Held> {
-        self.replay.lock().buffer.as_ref().map(|buffer| buffer.tape.held())
+        // The lock is let go before the tape is read.
+        let tape = self.replay_tape.lock().current();
+        tape.map(|tape| tape.held())
     }
 
     /// True until the replay save and its completion callback have finished.
@@ -671,6 +686,7 @@ impl Recorder {
                 self.replay_frames.store(0, Ordering::Relaxed);
                 self.replay_skipped.store(0, Ordering::Relaxed);
                 self.replay_yielded.store(0, Ordering::Relaxed);
+                let _ = self.replay_news.send(TapeNews::opened(&tape));
                 replay.buffer = Some(Buffer { stream, tape });
             }
             Err(e) => self.lose_replay(replay, e),

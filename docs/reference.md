@@ -278,7 +278,8 @@ one row leaves the other alone. Giving Space to a third action moves it
 from both rows. Esc closes a panel first, then leaves review, then exits
 full screen.
 
-The Mac menu bar uses these shortcuts by default.
+The Mac menu bar uses these shortcuts by default. A bare key pressed
+with Cmd held does nothing unless it is listed here.
 
 | Shortcut | Action |
 | --- | --- |
@@ -357,7 +358,8 @@ picture.
     src/record/      recording: mod.rs (codec, bitrate, where pauses cut, microphone mix),
                      macos.rs (AVAssetWriter, the replay buffer's writers), windows/ (mod.rs
                      the recorder, picture.rs frames for the encoder, encoder.rs, sound.rs
-                     AAC, mp4.rs the file)
+                     AAC, mp4.rs the file),
+                     shown.rs (the buffer's tape as the Windows UI reads it)
     src/replay/      instant replay: the buffer in memory and saving from it
     src/inset/       the webcam inset as drawn into recordings
     src/app/         the UI: mod.rs (window, frame loop, hotkeys), choice.rs (which device,

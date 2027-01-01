@@ -1,6 +1,6 @@
 //! Review a snapshot while capture, recording and the rolling buffer continue.
 use super::*;
-use crate::shortcuts::Command;
+use crate::shortcuts::ReviewCommand;
 mod media;
 use media::{Movie, Pictures};
 
@@ -11,13 +11,31 @@ pub(super) struct Rewind {
     monitor_hidden: bool,
     monitor_position_fraction: Option<Vec2>,
     export: Option<Export>,
-    audio_jobs: Vec<std::thread::JoinHandle<()>>,
+    sound_jobs: Vec<SoundJob>,
     helper: Arc<media::Helper>,
 }
 
 struct Export {
     quit: Sender<Instant>,
     worker: std::thread::JoinHandle<()>,
+}
+
+/// One review's sound being decoded. It can outlast the review.
+struct SoundJob {
+    process: Arc<Mutex<media::Process>>,
+    worker: std::thread::JoinHandle<()>,
+}
+
+impl SoundJob {
+    fn start(movie: Arc<Movie>) -> (Self, Receiver<audio::Pcm>) {
+        let (tx, sound) = channel();
+        let process = Arc::new(Mutex::new(media::Process::default()));
+        let decoding = process.clone();
+        let worker = std::thread::spawn(move || {
+            let _ = tx.send(movie.sound(&decoding));
+        });
+        (Self { process, worker }, sound)
+    }
 }
 
 impl Export {
@@ -43,6 +61,32 @@ impl Rewind {
         }
     }
 
+    /// Start a review of a copy of the buffer. `write` is the replay
+    /// writer: it fills the path it is given and then calls back, on its
+    /// own thread, where the helper is made ready too.
+    fn prepare(
+        &mut self,
+        fps: f64,
+        size: [usize; 2],
+        ctx: egui::Context,
+        write: impl FnOnce(PathBuf, Copied) -> Result<(), &'static str>,
+    ) -> Result<(), Refused> {
+        let dir = media::temporary("nightport-rewind-").map_err(Refused::NoFolder)?;
+        let source = dir.path().join(media::SOURCE);
+        let helper = self.helper.clone();
+        let (tx, rx) = channel();
+        let copied: Copied = Box::new(move |result| {
+            let _ = tx.send(result.and_then(|(_, seconds)| {
+                let executable = helper.executable()?;
+                Ok(Arc::new(Movie { dir, duration_secs: seconds, fps, size, executable }))
+            }));
+            ctx.request_repaint();
+        });
+        write(source, copied).map_err(Refused::Writer)?;
+        self.pending = Some(rx);
+        Ok(())
+    }
+
     pub fn finish(mut self, stop_recording: impl FnOnce(), audio: &audio::Shared, limit: Duration) {
         stop_recording();
         if let Some(export) = &self.export {
@@ -53,10 +97,24 @@ impl Rewind {
         if let Some(export) = self.export {
             let _ = export.worker.join();
         }
-        for job in self.audio_jobs {
-            let _ = job.join();
+        // Nothing will play the sound now, so its decode is not waited for.
+        for job in self.sound_jobs {
+            job.process.lock().stop();
+            let _ = job.worker.join();
         }
     }
+}
+
+/// What the replay writer calls with the copy's path and length.
+type Copied = Box<dyn FnOnce(Result<(PathBuf, f64), String>) + Send>;
+
+/// Why a review did not start.
+#[derive(Debug)]
+enum Refused {
+    /// The temporary folder could not be made.
+    NoFolder(std::io::Error),
+    /// The replay writer is busy or has nothing yet.
+    Writer(&'static str),
 }
 
 #[derive(Clone, Copy)]
@@ -71,9 +129,31 @@ struct Player {
     texture: Option<egui::TextureHandle>,
     sound: Receiver<audio::Pcm>,
     timeline: Timeline,
+    /// Where playback last left the playhead. Anywhere else is a jump.
+    played_to: f64,
     last_tick: Instant,
     drag: Option<Handle>,
 }
+/// The playback speeds and their labels, in the order the speed button
+/// steps through them.
+const RATES: [(f64, &str); 4] = [(1., "1×"), (2., "2×"), (0.25, "¼×"), (0.5, "½×")];
+
+/// One of `RATES`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Rate(usize);
+
+impl Rate {
+    fn factor(self) -> f64 {
+        RATES[self.0].0
+    }
+    fn label(self) -> &'static str {
+        RATES[self.0].1
+    }
+    fn next(self) -> Self {
+        Self((self.0 + 1) % RATES.len())
+    }
+}
+
 struct Timeline {
     length: f64,
     frame_secs: f64,
@@ -81,8 +161,10 @@ struct Timeline {
     start: Option<f64>,
     end: Option<f64>,
     playing: bool,
-    preview: bool,
-    rate: f64,
+    /// Where the preview stops, while one plays. It holds Out there
+    /// without marking it.
+    preview_until: Option<f64>,
+    rate: Rate,
 }
 impl Timeline {
     fn new(length: f64, fps: f64) -> Self {
@@ -93,12 +175,12 @@ impl Timeline {
             start: None,
             end: None,
             playing: false,
-            preview: false,
-            rate: 1.,
+            preview_until: None,
+            rate: Rate::default(),
         }
     }
     fn range(&self) -> (f64, f64) {
-        let end = self.end.unwrap_or(self.pos);
+        let end = self.end.or(self.preview_until).unwrap_or(self.pos);
         let start = self.start.unwrap_or((end - 15.).max(0.));
         (start, end.max(start))
     }
@@ -123,19 +205,19 @@ impl Timeline {
     fn seek(&mut self, t: f64) {
         self.pos = t.clamp(0., self.length);
         self.playing = false;
-        self.preview = false;
+        self.preview_until = None;
     }
     fn advance(&mut self, dt: f64) {
         if self.playing {
-            let limit = if self.preview { self.range().1 } else { self.length };
-            self.pos += dt * self.rate;
+            let limit = self.preview_until.unwrap_or(self.length);
+            self.pos += dt * self.rate.factor();
             if self.pos >= limit {
                 self.seek(limit)
             }
         }
     }
-    fn apply(&mut self, command: Command) {
-        use Command::*;
+    fn apply(&mut self, command: ReviewCommand) {
+        use ReviewCommand::*;
         match command {
             Back => self.seek(self.pos - 10.),
             Forward => self.seek(self.pos + 10.),
@@ -161,18 +243,17 @@ impl Timeline {
             Clear => {
                 self.start = None;
                 self.end = None;
-                self.preview = false;
+                self.preview_until = None;
             }
             Preview => {
-                if self.preview {
+                if self.preview_until.is_some() {
                     self.seek(self.pos)
                 } else if self.selection_valid() {
                     // Hold Out while the playhead moves. An unmarked In still follows Out.
                     let (start, end) = self.range();
-                    self.end = Some(end);
                     self.pos = start;
                     self.playing = true;
-                    self.preview = true;
+                    self.preview_until = Some(end);
                 }
             }
             MarkOut => {}
@@ -186,25 +267,12 @@ impl App {
         let width = w.min(1280) as usize;
         let size = [width, ((width as f64 / aspect).round() as usize).clamp(1, 1440)];
         let fps = opts.fps.clamp(1., 240.);
-        let dir = match media::temporary("nightport-rewind-") {
-            Ok(d) => d,
-            Err(e) => {
-                self.notify(e.to_string(), None, true);
-                return;
-            }
-        };
-        let helper = self.rewind.helper.clone();
-        let (tx, rx) = channel();
-        let ctx = ctx.clone();
-        match self.recorder.save_replay(None, dir.path().join(media::SOURCE), move |result| {
-            let _ = tx.send(result.and_then(|(_, seconds)| {
-                let executable = helper.executable()?;
-                Ok(Arc::new(Movie { dir, duration_secs: seconds, fps, size, executable }))
-            }));
-            ctx.request_repaint();
-        }) {
-            Ok(()) => self.rewind.pending = Some(rx),
-            Err(e) => self.notify(e, None, false),
+        let prepared =
+            self.rewind.prepare(fps, size, ctx.clone(), |path, done| self.recorder.save_replay(None, path, done));
+        match prepared {
+            Ok(()) => {}
+            Err(Refused::NoFolder(e)) => self.notify(e.to_string(), None, true),
+            Err(Refused::Writer(e)) => self.notify(e, None, false),
         }
     }
     pub(super) fn leave_rewind(&mut self) {
@@ -218,17 +286,16 @@ impl App {
         match result {
             Err(e) => self.notify(e, None, true),
             Ok(movie) => {
-                let (tx, sound) = channel();
-                let source = movie.clone();
-                self.rewind.audio_jobs.retain(|job| !job.is_finished());
-                self.rewind.audio_jobs.push(std::thread::spawn(move || {
-                    let _ = tx.send(source.sound());
-                }));
+                let (job, sound) = SoundJob::start(movie.clone());
+                self.rewind.sound_jobs.retain(|job| !job.worker.is_finished());
+                self.rewind.sound_jobs.push(job);
                 let playback = self.audio_shared.playback();
                 playback.follow(0., 0.);
                 playback.load(Vec::new());
+                let timeline = Timeline::new(movie.duration_secs, movie.fps);
                 self.rewind.player = Some(Player {
-                    timeline: Timeline::new(movie.duration_secs, movie.fps),
+                    played_to: timeline.pos,
+                    timeline,
                     pictures: Pictures::new(movie.clone(), ctx.clone()),
                     movie,
                     sound,
@@ -239,7 +306,7 @@ impl App {
             }
         }
     }
-    pub(super) fn review(&mut self, command: Command) {
+    pub(super) fn review(&mut self, command: ReviewCommand) {
         if let Some(player) = &mut self.rewind.player {
             player.timeline.apply(command);
         }
@@ -256,8 +323,9 @@ impl App {
         let Some(p) = &self.rewind.player else { return };
         let (a, b) = p.timeline.range();
         let movie = p.movie.clone();
-        let Some((path, claim, dir)) = self.reserve_movie(saving::MovieKind::Clip) else { return };
-        let instead_of = dir.unavailable;
+        let Some(saving::Reserved { path, claim, instead_of }) = self.reserve_movie(saving::MovieKind::Clip) else {
+            return;
+        };
         let tx = self.events_tx.clone();
         let ctx = ctx.clone();
         self.rewind.export = Some(Export::start(move |quit| {
@@ -368,37 +436,31 @@ impl Player {
             chip(ui, id, rect, text, style)
         };
         if button("back", "−10", 44., Standard(FG)) {
-            t.apply(Command::Back)
+            t.apply(ReviewCommand::Back)
         }
         if button("play", if t.playing { "Pause" } else { "Play" }, 52., Standard(FG)) {
-            t.apply(Command::TogglePlay)
+            t.apply(ReviewCommand::TogglePlay)
         }
         if button("next", "+10", 44., Standard(FG)) {
-            t.apply(Command::Forward)
+            t.apply(ReviewCommand::Forward)
         }
-        let (speed, next_rate) = match t.rate {
-            1. => ("1×", 2.),
-            2. => ("2×", 0.25),
-            0.25 => ("¼×", 0.5),
-            _ => ("½×", 1.),
-        };
-        if button("rate", speed, 52., Standard(FG)) {
-            t.rate = next_rate;
+        if button("rate", t.rate.label(), 52., Standard(FG)) {
+            t.rate = t.rate.next();
         }
         if button("in", "Mark In", 65., Standard(if t.start.is_some() { GOLD } else { FG })) {
-            t.apply(Command::MarkIn)
+            t.apply(ReviewCommand::MarkIn)
         }
         if button("out", "Mark Out", 74., Standard(if t.end.is_some() { GOLD } else { FG })) {
-            t.apply(Command::MarkOut)
+            t.apply(ReviewCommand::MarkOut)
         }
         let (a, b) = t.range();
         let valid = t.selection_valid();
-        let preview = if t.preview { "Stop" } else { "Preview" };
+        let preview = if t.preview_until.is_some() { "Stop" } else { "Preview" };
         if button("preview", preview, 68., Standard(if valid { FG } else { MUTED })) {
-            t.apply(Command::Preview)
+            t.apply(ReviewCommand::Preview)
         }
         if button("clear", "Clear", 48., Standard(MUTED)) {
-            t.apply(Command::Clear)
+            t.apply(ReviewCommand::Clear)
         }
         let label = if saving { "Saving…".to_owned() } else { format!("Save {:.2}s", b - a) };
         let can_save = valid && !saving;
@@ -440,11 +502,13 @@ impl App {
         let dt = p.last_tick.elapsed().as_secs_f64();
         p.last_tick = Instant::now();
         let t = &mut p.timeline;
+        let jumped = t.pos != p.played_to;
         if p.texture.is_some() {
             t.advance(dt);
         }
+        p.played_to = t.pos;
         let frame = (t.pos.min((t.length - t.frame_secs).max(0.)) * p.movie.fps).round() as u64;
-        if let Some(result) = p.pictures.picture(frame) {
+        if let Some(result) = p.pictures.picture(frame, jumped) {
             match result {
                 Ok(image) => {
                     if let Some(texture) = &mut p.texture {
@@ -470,7 +534,7 @@ impl App {
             );
         }
         let playback = self.audio_shared.playback();
-        playback.follow(t.pos, if t.playing && p.texture.is_some() { t.rate } else { 0. });
+        playback.follow(t.pos, if t.playing && p.texture.is_some() { t.rate.factor() } else { 0. });
         if let Ok(pcm) = p.sound.try_recv() {
             playback.load(pcm);
         }
@@ -540,19 +604,19 @@ mod tests {
     fn moving_out_keeps_the_default_start_relative_to_out() {
         let mut t = Timeline::new(120., 60.);
         t.seek(25.);
-        t.apply(Command::MarkOut);
+        t.apply(ReviewCommand::MarkOut);
         assert_eq!(t.start, None);
         assert_eq!(t.range(), (10., 25.));
         t.seek(90.);
-        t.apply(Command::MarkOut);
+        t.apply(ReviewCommand::MarkOut);
         assert_eq!(t.range(), (75., 90.));
-        t.apply(Command::Preview);
+        t.apply(ReviewCommand::Preview);
         assert_eq!(t.pos, 75.);
         t.advance(16.);
         assert_eq!(t.pos, 90.);
         assert_eq!(t.start, None);
         t.seek(7.);
-        t.apply(Command::MarkOut);
+        t.apply(ReviewCommand::MarkOut);
         assert_eq!(t.range(), (0., 7.));
         assert_eq!(t.start, None);
     }
@@ -560,7 +624,7 @@ mod tests {
     #[test]
     fn dragging_out_after_preview_only_respects_an_explicit_in() {
         let mut t = Timeline::new(120., 60.);
-        t.apply(Command::Preview);
+        t.apply(ReviewCommand::Preview);
         t.drag_handle(Handle::Out, 20.);
         assert_eq!(t.start, None);
         assert_eq!(t.range(), (5., 20.));
@@ -572,13 +636,36 @@ mod tests {
     }
 
     #[test]
+    fn preview_with_nothing_marked_holds_out_without_marking_it() {
+        let mut t = Timeline::new(120., 60.);
+        t.seek(40.);
+        t.apply(ReviewCommand::Preview);
+        assert_eq!((t.pos, t.end), (25., None));
+        t.advance(5.);
+        assert_eq!(t.range(), (25., 40.));
+        // Stopped part way, Out follows the playhead again.
+        t.apply(ReviewCommand::Preview);
+        assert_eq!((t.end, t.range()), (None, (15., 30.)));
+        t.apply(ReviewCommand::Preview);
+        t.advance(20.);
+        assert_eq!((t.pos, t.end, t.range()), (30., None, (15., 30.)));
+    }
+
+    #[test]
+    fn the_speed_button_steps_through_every_rate_and_back() {
+        let rates: Vec<_> = std::iter::successors(Some(Rate::default()), |r| Some(r.next())).take(5).collect();
+        assert_eq!(rates.iter().map(|r| r.label()).collect::<Vec<_>>(), ["1×", "2×", "¼×", "½×", "1×"]);
+        assert_eq!(rates.iter().map(|r| r.factor()).collect::<Vec<_>>(), [1., 2., 0.25, 0.5, 1.]);
+    }
+
+    #[test]
     fn selection_must_cover_at_least_one_frame() {
         let mut t = Timeline::new(120., 60.);
-        t.apply(Command::MarkIn);
+        t.apply(ReviewCommand::MarkIn);
         let start = t.pos;
         for (frames, valid) in [(0.99, false), (1., true), (1.01, true)] {
             t.seek(start + frames * t.frame_secs);
-            t.apply(Command::MarkOut);
+            t.apply(ReviewCommand::MarkOut);
             assert_eq!(t.selection_valid(), valid, "{frames} frames");
         }
     }
@@ -587,36 +674,37 @@ mod tests {
     fn preview_holds_both_ends_after_a_seek_and_stops_at_out() {
         let mut t = Timeline::new(120., 60.);
         t.seek(23.);
-        t.apply(Command::MarkIn);
+        t.apply(ReviewCommand::MarkIn);
         t.seek(87.);
-        t.apply(Command::MarkOut);
+        t.apply(ReviewCommand::MarkOut);
         t.seek(104.);
         assert_eq!(t.range(), (23., 87.));
-        t.apply(Command::Preview);
+        t.apply(ReviewCommand::Preview);
         assert_eq!(t.pos, 23.);
-        t.rate = 0.5;
+        t.rate = Rate(3);
+        assert_eq!(t.rate.factor(), 0.5);
         t.advance(64.);
         assert_eq!(t.pos, 55.);
         t.advance(66.);
         assert_eq!(t.pos, 87.);
         assert!(!t.playing);
-        t.apply(Command::Clear);
+        t.apply(ReviewCommand::Clear);
         assert_eq!(t.range(), (72., 87.));
     }
 
     #[test]
     fn stepping_stays_in_bounds_and_replacing_in_clears_an_earlier_out() {
         let mut t = Timeline::new(6., 30.);
-        t.apply(Command::StepBack);
+        t.apply(ReviewCommand::StepBack);
         assert_eq!(t.pos, 0.);
-        t.apply(Command::StepForward);
+        t.apply(ReviewCommand::StepForward);
         assert_eq!(t.pos, 1. / 30.);
-        t.apply(Command::MarkOut);
-        t.apply(Command::Forward);
+        t.apply(ReviewCommand::MarkOut);
+        t.apply(ReviewCommand::Forward);
         assert_eq!(t.pos, 6.);
-        t.apply(Command::MarkIn);
+        t.apply(ReviewCommand::MarkIn);
         assert_eq!(t.end, None);
-        t.apply(Command::Preview);
+        t.apply(ReviewCommand::Preview);
         assert!(!t.playing);
     }
 }
