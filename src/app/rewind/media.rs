@@ -752,10 +752,10 @@ mod tests {
         let swept_dir = dir.path().to_owned();
         let sweep = std::thread::spawn(move || finished.send(remove_abandoned_scratch(&swept_dir)));
         let result = swept.recv_timeout(Duration::from_secs(2));
-        if result.is_err() {
-            // Opening the pipe waits for a writer. Be one, so the thread can end.
-            drop(fs::OpenOptions::new().write(true).open(&pipe));
-        }
+        // A stuck reader needs a writer, but a slow sweep may never open the pipe.
+        // Open both ends so we don't wait for a reader, and keep them open through join.
+        let _pipe = matches!(result, Err(std::sync::mpsc::RecvTimeoutError::Timeout))
+            .then(|| fs::OpenOptions::new().read(true).write(true).open(&pipe).unwrap());
         sweep.join().unwrap().unwrap();
         result.expect("the sweep waited on the pipe").unwrap();
         assert_eq!(fs::read(mp4).unwrap(), b"somebody's movie");
